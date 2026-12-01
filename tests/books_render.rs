@@ -1,0 +1,584 @@
+//! Non-network design/compare book rendering tests, ported from the Bun suite
+//! (src/appbook.test.ts). Thumbs/CDP/server and book-structure browser cases are
+//! intentionally not here.
+
+use appbook::books::{boards, compare_book, design_book, desktop_images};
+use appbook::detect::{HttpGet, HttpResponse};
+use appbook::spec::{load, Spec};
+use appbook::store::fetch_store;
+use std::fs;
+use std::path::PathBuf;
+use tempfile::TempDir;
+
+fn yaml(x: &str) -> Spec {
+    serde_norway::from_str(x).unwrap()
+}
+fn tmp() -> TempDir {
+    tempfile::tempdir().unwrap()
+}
+/// hay.slice(hay.indexOf(start), hay.indexOf(end))
+fn section<'a>(hay: &'a str, start: &str, end: &str) -> &'a str {
+    let a = hay
+        .find(start)
+        .unwrap_or_else(|| panic!("no {start} in output"));
+    let b = hay
+        .find(end)
+        .unwrap_or_else(|| panic!("no {end} in output"));
+    &hay[a..b]
+}
+
+struct Mock<F: Fn(&str) -> HttpResponse>(F);
+impl<F: Fn(&str) -> HttpResponse> HttpGet for Mock<F> {
+    fn get(&self, url: &str) -> Result<HttpResponse, String> {
+        Ok((self.0)(url))
+    }
+}
+
+// "design: reference renders competitor URL captures by page, beside folder captures"
+#[test]
+fn design_reference_renders_url_captures_beside_folder_captures() {
+    let t = tmp();
+    let dir = t.path();
+    fs::create_dir_all(dir.join("cap/rival/landing")).unwrap();
+    fs::create_dir_all(dir.join("book/shots/reference/rival")).unwrap();
+    fs::create_dir_all(dir.join("book/shots/reference/only")).unwrap();
+    fs::write(dir.join("cap/rival/landing/manual.jpg"), "").unwrap();
+    fs::write(dir.join("book/shots/reference/rival/home-390.jpg"), "").unwrap();
+    fs::write(dir.join("book/shots/reference/rival/pricing-1280.jpg"), "").unwrap();
+    fs::write(dir.join("book/shots/reference/only/home-1280.jpg"), "").unwrap();
+    let s = yaml(
+        "competitors:\n  - name: Rival\n    url: [https://rival.example, https://rival.example/pricing]\n    captures:\n      landing: cap/rival/landing\n  - name: Only\n    url: https://only.example\n    captures: {}\nparts:\n  reference: {}\n",
+    );
+    let d = design_book(&s, dir);
+    assert!(d.contains("<h2 class=\"g\" id=\"r-rival\">Rival</h2>"));
+    assert!(d.contains("<h2 class=\"g\" id=\"r-only\">Only</h2>"));
+    assert!(d.find("manual.jpg").unwrap() < d.find("home-390.jpg").unwrap());
+    assert!(d.contains("src=\"./shots/reference/rival/home-390.jpg\""));
+    assert!(d.contains("src=\"./shots/reference/rival/pricing-1280.jpg\""));
+    assert!(d.contains("Home · 390 px"));
+    assert!(d.contains("pricing · 1280 px"));
+    assert!(d.contains("<h3 class=\"rs\" id=\"r-only-landing\">Landing</h3>"));
+}
+
+// "compare book: the app's own row renders from yaml without an App Store id"
+#[test]
+fn compare_own_row_renders_from_yaml_without_store_id() {
+    let t = tmp();
+    let dir = t.path();
+    let prices = [
+        "€9.99/month",
+        "€79/year",
+        "€149 one-time for 1.x",
+        "14-day free trial without a card",
+        "30-day money-back guarantee",
+    ];
+    fs::create_dir_all(dir.join("store/forthtap/us")).unwrap();
+    fs::write(
+        dir.join("store/forthtap/us/meta.json"),
+        r#"{"id":"1","name":"ForthTap","rating":4.9,"ratings":10,"price":"$9","description":"stale store description","screenshots":[]}"#,
+    )
+    .unwrap();
+    let s = yaml(&format!(
+        "app:\n  name: ForthTap\n  pitch: macOS companion for Lightroom Classic that syncs new edits to a whole series\n  app_store_id: ''\nmarket:\n  price_points: [{}]\ncompetitors:\n  - name: Rival\n    claims: [claim]\n",
+        prices
+            .iter()
+            .map(|p| format!("\"{p}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    let c = compare_book(&s, dir);
+    let glance = section(&c, "id=\"glance\"", "id=\"sources\"");
+    let row_start = glance.find("<b>ForthTap").expect("no ForthTap row");
+    let row = &glance[row_start..row_start + glance[row_start..].find("</tr>").unwrap()];
+    assert!(row.contains("<b>ForthTap</b> (you)"));
+    assert!(row
+        .contains("macOS companion for Lightroom Classic that syncs new edits to a whole series"));
+    assert_eq!(row.matches("<li>").count(), 5);
+    for p in prices {
+        assert!(row.contains(&format!("<li>{p}</li>")), "missing {p}");
+    }
+    assert!(!row.contains("4.9"));
+    assert!(!row.contains("$9"));
+    assert!(!row.contains("stale store description"));
+    assert!(glance.find("<b>ForthTap</b>").unwrap() < glance.find("<b>Rival</b>").unwrap());
+}
+
+// "fetch/compare: an empty app_store_id means not on the App Store"
+#[test]
+fn empty_app_store_id_means_not_on_the_app_store() {
+    let t = tmp();
+    let dir = t.path();
+    let hits = std::cell::RefCell::new(0u32);
+    let http = Mock(|_| {
+        *hits.borrow_mut() += 1;
+        HttpResponse {
+            status: 200,
+            body: vec![],
+        }
+    });
+    let s = yaml(
+        "market:\n  countries: [US, DE]\ncompetitors:\n  - name: WebOnly\n    app_store_id: ''\n",
+    );
+    let failed = fetch_store(&s, dir, &http, false, &mut |_| {});
+    assert!(failed.is_empty());
+    assert_eq!(*hits.borrow(), 0);
+    let c = compare_book(&s, dir);
+    let store = section(&c, "id=\"store\"", "id=\"reviews\"");
+    let rev = section(&c, "id=\"reviews\"", "id=\"creatives\"");
+    for sec in [store, rev] {
+        assert!(sec.contains("<h3>WebOnly</h3><p class=\"none\">Not on the App Store.</p>"));
+        assert_eq!(sec.matches("<h3>WebOnly").count(), 1);
+        assert!(!sec.contains("None yet."));
+    }
+}
+
+// "compare book: Reviews counts the stars, lowest-rated and five-star reviews per app and country, escaped"
+#[test]
+fn compare_reviews_counts_stars_lowest_and_five_star() {
+    let t = tmp();
+    let dir = t.path();
+    let rv = |rating: u8, title: &str| serde_json::json!({"rating": rating, "title": title, "body": format!("body {title}"), "date": "2026-11-01", "version": "1.0"});
+    let mut all: Vec<serde_json::Value> = (1..=7).map(|i| rv(5, &format!("P{i}"))).collect();
+    for (r, ti) in [
+        (1, "L1"),
+        (2, "L2"),
+        (1, "L3"),
+        (3, "L4"),
+        (4, "L5"),
+        (2, "<i>L6</i>"),
+    ] {
+        all.push(rv(r, ti));
+    }
+    fs::create_dir_all(dir.join("store/rival/us")).unwrap();
+    fs::write(
+        dir.join("store/rival/us/reviews.json"),
+        serde_json::to_string(&all).unwrap(),
+    )
+    .unwrap();
+    fs::create_dir_all(dir.join("store/rival/gb")).unwrap();
+    fs::write(dir.join("store/rival/gb/reviews.json"), "[]").unwrap();
+    let s =
+        yaml("market:\n  countries: [US, GB]\ncompetitors:\n  - name: Rival\n  - name: Quiet\n");
+    let c = compare_book(&s, dir);
+    let sec = section(&c, "id=\"reviews\"", "id=\"creatives\"");
+    assert!(sec.contains("5★ 7 · 4★ 1 · 3★ 1 · 2★ 2 · 1★ 2 of 13 recent"));
+    // the five lowest below five stars, lowest first, newest first among equals; the 4★ is the sixth
+    let lows: Vec<&str> = sec
+        .match_indices("<li><b>")
+        .filter_map(|(i, _)| {
+            let rest = &sec[i + 7..];
+            let end = rest.find("</b>")?;
+            let title = &rest[..end];
+            (title.starts_with('L') || title.contains("L6")).then_some(title)
+        })
+        .collect();
+    assert_eq!(
+        lows,
+        vec!["L1", "L3", "L2", "&#60;i&#62;L6&#60;/i&#62;", "L4"]
+    );
+    assert!(!sec.contains("<i>L6"));
+    // the first five five-star reviews, title and body
+    let fives: Vec<&str> = sec
+        .match_indices("<b>P")
+        .filter_map(|(i, _)| {
+            let rest = &sec[i + 3..];
+            let end = rest.find("</b>")?;
+            Some(&rest[..end])
+        })
+        .collect();
+    assert_eq!(fives, vec!["P1", "P2", "P3", "P4", "P5"]);
+    assert!(sec.contains("body P1"));
+    // one block per app and country under the country filter; no file is None yet.
+    assert!(sec.contains("data-country=\"us\""));
+    assert!(sec.contains("data-country=\"gb\""));
+    assert_eq!(sec.matches("None yet.").count(), 2); // Quiet US, Quiet GB: not fetched
+    assert_eq!(sec.matches("No reviews in this store.").count(), 1); // Rival GB: fetched, empty
+    assert!(c.find("data-flt=\"country\"").unwrap() < c.find("id=\"reviews\"").unwrap());
+}
+
+// "compare book: Creatives shows saved images, URL chips, a Meta Ad Library search per country, and None yet."
+#[test]
+fn compare_creatives_images_chips_meta_search() {
+    let t = tmp();
+    let dir = t.path();
+    fs::create_dir_all(dir.join("creatives/rival")).unwrap();
+    for f in ["b ad.jpg", "a.png", "notes.txt"] {
+        fs::write(dir.join("creatives/rival").join(f), "").unwrap();
+    }
+    let s = yaml(
+        "market:\n  countries: [US, GB]\ncompetitors:\n  - name: Rival & Co\n    sources:\n      creatives: [https://ads.example/rival, 'Meta Ad Library: Rival', 'javascript:x']\n  - name: Rival\n    sources:\n      creatives: [https://ads.example/rival, 'Meta Ad Library: Rival', 'javascript:x']\n  - name: Empty\n",
+    );
+    let c = compare_book(&s, dir);
+    let sec = section(&c, "id=\"creatives\"", "</div></body>");
+    let row = |n: &str| {
+        let a = sec
+            .find(&format!("<h3>{n}</h3>"))
+            .unwrap_or_else(|| panic!("no row {n}"));
+        let rest = &sec[a..];
+        let b = rest.find("<div class=\"row\"").unwrap_or(rest.len());
+        rest[..b].to_string()
+    };
+    let rival = row("Rival");
+    assert!(rival.find("a.png").is_some());
+    assert!(rival.find("a.png").unwrap() < rival.find("b%20ad.jpg").unwrap());
+    assert!(rival.contains("src=\"../creatives/rival/a.png\""));
+    assert!(!rival.contains("notes.txt"));
+    assert!(rival.contains("<a href=\"https://ads.example/rival\""));
+    assert!(!rival.contains("href=\"javascript"));
+    assert!(rival.contains("<a href=\"https://www.facebook.com/ads/library/?active_status=all&#38;ad_type=all&#38;country=US&#38;q=Rival&#38;search_type=keyword_unordered\" target=\"_blank\" data-country=\"us\">"));
+    assert!(rival.contains("country=GB&#38;q=Rival&#38;"));
+    assert!(!rival.contains("None yet."));
+    // the name is URL-encoded in the query, then escaped for HTML
+    assert!(row("Rival &#38; Co").contains("q=Rival%20%26%20Co&#38;"));
+    // nothing saved and no URL of its own: None yet., the generated searches still offered
+    assert!(row("Empty").contains("None yet."));
+    assert!(row("Empty").contains("q=Empty&#38;"));
+}
+
+// "boards: a suffix is a locale only when market.locales declares it"
+#[test]
+fn boards_suffix_is_locale_only_when_declared() {
+    let t = tmp();
+    let dir = t.path();
+    fs::create_dir_all(dir.join("boards")).unwrap();
+    for f in [
+        "paywall",
+        "paywall-de",
+        "paywall-ES-mx",
+        "onboarding-2-goal",
+    ] {
+        fs::write(dir.join("boards").join(format!("{f}.html")), "").unwrap();
+    }
+    let s = yaml("market:\n  locales: [en, de, es-MX]\nscreens:\n  - section: All\n    boards: boards/*.html\n");
+    let loc = |s: &Spec| -> Vec<(String, Option<String>)> {
+        boards(s, dir)
+            .iter()
+            .map(|b| {
+                (
+                    b.file.file_name().unwrap().to_string_lossy().to_string(),
+                    b.locale.clone(),
+                )
+            })
+            .collect()
+    };
+    let got = loc(&s);
+    let find = |got: &[(String, Option<String>)], f: &str| {
+        got.iter()
+            .find(|(n, _)| n == f)
+            .and_then(|(_, l)| l.clone())
+    };
+    assert_eq!(find(&got, "onboarding-2-goal.html"), Some("en".into()));
+    assert_eq!(find(&got, "paywall-ES-mx.html"), Some("es-MX".into()));
+    assert_eq!(find(&got, "paywall-de.html"), Some("de".into()));
+    assert_eq!(find(&got, "paywall.html"), Some("en".into()));
+    let bare = yaml("screens:\n  - section: All\n    boards: boards/*.html\n");
+    assert!(loc(&bare).iter().all(|(_, l)| l.is_none()));
+}
+
+// "design: steps order a section as numbered rows and pull boards outside its glob"
+#[test]
+fn design_steps_order_numbered_rows() {
+    let t = tmp();
+    let dir = t.path();
+    fs::create_dir_all(dir.join("boards")).unwrap();
+    fs::create_dir_all(dir.join("elsewhere")).unwrap();
+    fs::write(dir.join("boards/a.html"), "").unwrap();
+    fs::write(dir.join("elsewhere/z.html"), "").unwrap();
+    let s = yaml(
+        "parts:\n  mobile:\n    sections:\n      - section: Onboarding\n        boards: boards/*.html\n        steps:\n          - title: Last step\n            boards: elsewhere/z.html\n          - title: First step\n            boards: boards/a.html\n",
+    );
+    let d = design_book(&s, dir);
+    assert!(d.contains("<h3>1 · Last step</h3>"));
+    assert!(d.contains("<h3>2 · First step</h3>"));
+    assert!(d.find("<h3>1 · Last step</h3>").unwrap() < d.find("<h3>2 · First step</h3>").unwrap());
+}
+
+// "design: an empty web section says it is not on the web"
+#[test]
+fn design_empty_web_section_not_on_web() {
+    let t = tmp();
+    let dir = t.path();
+    fs::write(dir.join("web-map.json"), "[]").unwrap();
+    let s = yaml(
+        "parts:\n  web:\n    map: web-map.json\n    sections:\n      - section: Phone break\n        screens: [focus]\n",
+    );
+    let d = design_book(&s, dir);
+    assert!(d.contains("<h3>Not on the web</h3>"));
+    assert!(d.contains("This section has no tile on the web."));
+}
+
+// "design: brand icons accept explicit labels"
+#[test]
+fn design_brand_icons_explicit_labels() {
+    let t = tmp();
+    let dir = t.path();
+    fs::create_dir_all(dir.join("assets")).unwrap();
+    fs::write(dir.join("assets/icon.png"), "").unwrap();
+    let s =
+        yaml("parts:\n  brand:\n    icons:\n      - file: assets/icon.png\n        label: Light\n");
+    let d = design_book(&s, dir);
+    assert!(d.contains("alt=\"Light\""));
+    assert!(!d.contains(">Icon</figure>"));
+}
+
+// "design: a store locale keeps its declared casing in the section id"
+#[test]
+fn design_store_locale_keeps_declared_casing() {
+    let t = tmp();
+    let dir = t.path();
+    fs::create_dir_all(dir.join("frames/es-MX")).unwrap();
+    fs::write(dir.join("frames/es-MX/01.jpg"), "").unwrap();
+    let s =
+        yaml("market:\n  locales: [es-MX]\nparts:\n  store:\n    frames: frames/{locale}/*.jpg\n");
+    let d = design_book(&s, dir);
+    assert!(d.contains("id=\"as-es-MX\""));
+    assert!(d.contains("value=\"es-MX\""));
+    assert!(d.contains("data-l=\"es-MX\" data-k=\"store\""));
+    assert!(d.contains(">Español (es-MX)</h2>"));
+    assert!(d.contains(">Español (es-MX)</a>"));
+}
+
+// "design: a store locale uses its native name and an unlisted locale says so"
+#[test]
+fn design_store_locale_native_name_and_unlisted() {
+    let t = tmp();
+    let dir = t.path();
+    fs::create_dir_all(dir.join("frames/id")).unwrap();
+    fs::create_dir_all(dir.join("frames/ru")).unwrap();
+    fs::write(dir.join("frames/id/01.jpg"), "").unwrap();
+    fs::write(dir.join("frames/ru/01.jpg"), "").unwrap();
+    let s = yaml(
+        "market:\n  locales: [id, ru]\nparts:\n  store:\n    frames: frames/{locale}/*.jpg\n    unlisted: [ru]\n",
+    );
+    let d = design_book(&s, dir);
+    assert!(d.contains(">Bahasa Indonesia (id)</a>"));
+    assert!(d.contains(">Bahasa Indonesia (id)</h2>"));
+    assert!(d.contains(">Русский (ru · no store listing yet)</a>"));
+    assert!(d.contains(">Русский (ru · no store listing yet)</h2>"));
+}
+
+// "design: nested store frames keep distinct logical tile keys"
+#[test]
+fn design_nested_store_frames_distinct_keys() {
+    let t = tmp();
+    let dir = t.path();
+    fs::create_dir_all(dir.join("frames/en/duo")).unwrap();
+    fs::write(dir.join("frames/en/01.jpg"), "").unwrap();
+    fs::write(dir.join("frames/en/duo/01.jpg"), "").unwrap();
+    let s = yaml("market:\n  locales: [en]\nparts:\n  store:\n    frames: frames/{locale}/*.jpg\n");
+    let d = design_book(&s, dir);
+    assert!(d.contains("data-key=\"store-01.jpg\""));
+    assert!(d.contains("data-key=\"store-duo/01.jpg\""));
+}
+
+// "design: a flow is one arrow-joined row and its boards leave the plain grid"
+#[test]
+fn design_flow_arrow_joined_row() {
+    let t = tmp();
+    let dir = t.path();
+    fs::create_dir_all(dir.join("boards")).unwrap();
+    fs::write(dir.join("boards/a.html"), "").unwrap();
+    fs::write(dir.join("boards/b.html"), "").unwrap();
+    let s = yaml(
+        "parts:\n  mobile:\n    sections:\n      - section: Paywall\n        boards: boards/*.html\n    flows:\n      - section: Paywall\n        title: A → B\n        boards: [boards/a.html, boards/b.html]\n",
+    );
+    let d = design_book(&s, dir);
+    assert!(d.contains("<h3>A → B</h3>"));
+    assert!(d.contains("<span class=\"arr\">→</span>"));
+    assert!(!d.contains("<h3>A</h3>"));
+    let names: Vec<String> = boards(&s, dir)
+        .iter()
+        .map(|b| b.file.file_name().unwrap().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(names, vec!["a.html", "b.html"]);
+}
+
+// "design: the desktop part renders wide boards between web and store"
+#[test]
+fn design_desktop_part_wide_boards_between_web_and_store() {
+    let t = tmp();
+    let dir = t.path();
+    fs::create_dir_all(dir.join("boards/desktop")).unwrap();
+    fs::create_dir_all(dir.join("frames/en")).unwrap();
+    fs::write(dir.join("boards/web.html"), "").unwrap();
+    fs::write(dir.join("boards/desktop/editor.html"), "").unwrap();
+    fs::write(dir.join("frames/en/01.jpg"), "").unwrap();
+    let s = yaml(
+        "market:\n  locales: [en]\nparts:\n  web:\n    sections:\n      - section: Web\n        boards: boards/web.html\n  desktop:\n    sections:\n      - section: Editor\n        boards: boards/desktop/*.html\n  store:\n    frames: frames/{locale}/*.jpg\n",
+    );
+    let d = design_book(&s, dir);
+    let radio = |part: &str| {
+        d.find(&format!("name=\"part\" value=\"{part}\""))
+            .unwrap_or(usize::MAX)
+    };
+    assert!(radio("web") < radio("desktop"));
+    assert!(radio("desktop") < radio("store"));
+    assert!(d.contains("<div class=\"pane pd\">"));
+    assert!(d.contains("id=\"d-editor\""));
+    assert!(d.contains("<figure class=\"wb\""));
+    assert!(d.contains("width=\"1280\" height=\"800\""));
+    let b = boards(&s, dir)
+        .into_iter()
+        .find(|b| b.file.ends_with("desktop/editor.html"))
+        .expect("no desktop board");
+    assert_eq!((b.w, b.h), (1280, 800));
+    let off = yaml("parts:\n  desktop: false\n");
+    assert!(!design_book(&off, dir).contains("value=\"desktop\""));
+    let absent = yaml("parts: {}\n");
+    assert!(!design_book(&absent, dir).contains("value=\"desktop\""));
+}
+
+// "desktop image URLs that share a file name download under distinct stable names"
+#[test]
+fn desktop_image_urls_sharing_a_name_get_distinct_stable_names() {
+    let t = tmp();
+    let dir = t.path();
+    let s = yaml(
+        "parts:\n  desktop:\n    sections:\n      - section: Editor\n        boards: [https://a.example/x/active.jpg, https://b.example/y/active.jpg, https://a.example/x/active.jpg]\n",
+    );
+    let names: Vec<String> = desktop_images(&s, dir, None)
+        .iter()
+        .map(|x| x.name.clone())
+        .collect();
+    assert_eq!(names[0], "active.jpg");
+    let re = regex_lite(names[1].clone());
+    assert!(re, "name {} is not active-<8 hex>.jpg", names[1]);
+    assert_eq!(names.len(), 2);
+}
+fn regex_lite(name: String) -> bool {
+    // manual check: active-[0-9a-f]{8}.jpg
+    if let Some(rest) = name.strip_prefix("active-") {
+        if let Some(hex) = rest.strip_suffix(".jpg") {
+            return hex.len() == 8
+                && hex
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase());
+        }
+    }
+    false
+}
+
+// "design: a locale live capture overlays the default and sits beside the board in its own locale"
+#[test]
+fn design_locale_live_capture_overlays_default() {
+    let t = tmp();
+    let dir = t.path();
+    fs::create_dir_all(dir.join("boards")).unwrap();
+    fs::create_dir_all(dir.join("now")).unwrap();
+    fs::write(dir.join("boards/paywall.html"), "<p>x</p>").unwrap();
+    fs::write(dir.join("now/en-paywall.jpg"), "").unwrap();
+    fs::write(dir.join("now/de-paywall.jpg"), "").unwrap();
+    let s = yaml(
+        "market:\n  locales: [en, de]\nparts:\n  mobile:\n    sections:\n      - section: Paywall\n        boards: boards/*.html\n        now: now/*.jpg\n",
+    );
+    let d = design_book(&s, dir);
+    assert!(d.contains("class=\"cap\" href=\"../now/en-paywall.jpg\""));
+    assert!(d.contains("data-l=\"de\" data-k=\"live\" data-kinds=\"live\""));
+    assert!(d.contains("Paywall · DE"));
+}
+
+// "boards: the thumbs inventory includes part sections and web-map targets once" (mealmark fixture)
+#[test]
+fn boards_inventory_includes_parts_and_web_map_targets_once() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/mealmark/product/appbook");
+    let s = load(&dir.join("appbook.yaml"));
+    let bs = boards(&s, &dir);
+    let at = |f: &str| -> Vec<u32> {
+        bs.iter()
+            .filter(|b| b.file.ends_with(f))
+            .map(|b| b.w)
+            .collect()
+    };
+    assert_eq!(at("boards/paywall.html"), vec![390]);
+    assert_eq!(at("boards/web-home.html"), vec![1280, 390]);
+    let keys: Vec<String> = bs
+        .iter()
+        .map(|b| format!("{}\0{}", b.file.display(), b.w))
+        .collect();
+    let mut deduped = keys.clone();
+    deduped.sort();
+    deduped.dedup();
+    let mut sorted = keys.clone();
+    sorted.sort();
+    assert_eq!(sorted, deduped, "duplicate (file, width) in inventory");
+}
+
+// "filters: absent with one country or locale, present with two, default checked, boards and stores tagged"
+#[test]
+fn filters_absent_with_one_present_with_two() {
+    let t = tmp();
+    let dir = t.path();
+    fs::create_dir_all(dir.join("boards")).unwrap();
+    for f in ["paywall", "paywall-de"] {
+        fs::write(dir.join("boards").join(format!("{f}.html")), "").unwrap();
+    }
+    let base = "app:\n  name: D\ncompetitors:\n  - name: Rival\nscreens:\n  - section: Paywall\n    boards: boards/*.html\n";
+    let s = yaml(base);
+    assert!(!compare_book(&s, dir).contains("data-flt"));
+    assert!(!design_book(&s, dir).contains("data-flt"));
+    let one_loc = yaml(&format!("{base}market:\n  locales: [en]\n"));
+    assert!(!design_book(&one_loc, dir).contains("data-flt"));
+    let two_c = yaml(&format!("{base}market:\n  countries: [US, GB]\n"));
+    let c = compare_book(&two_c, dir);
+    assert!(c.contains("data-flt=\"country\""));
+    assert!(c.contains("<input type=\"radio\" name=\"country\" value=\"us\" checked>"));
+    assert!(c.contains("<input type=\"radio\" name=\"country\" value=\"gb\">"));
+    assert!(c.contains("<input type=\"radio\" name=\"country\" value=\"\">"));
+    assert!(c.contains("data-country=\"gb\""));
+    let two_l = yaml(&format!("{base}market:\n  locales: [en, de]\n"));
+    let d = design_book(&two_l, dir);
+    assert!(d.contains("<input type=\"radio\" name=\"loc\" value=\"en\" checked>"));
+    assert!(d.contains("<input type=\"radio\" name=\"loc\" value=\"de\">"));
+    assert!(d.contains("<figure class=\"b\" data-l=\"de\""));
+    assert!(d.contains("Paywall · de"));
+    assert!(!d.contains("paywall · en"));
+}
+
+// compare-book "Where this comes from" rendering for flat and grouped sources
+// (from the big "books: both pages from one spec" test — the parts not already in core.rs)
+#[test]
+fn compare_sources_flat_and_grouped_rendering() {
+    let t = tmp();
+    let dir = t.path();
+    let flat = yaml(
+        "competitors:\n  - name: R\n    sources: [https://r.app/x, reviews]\n    prices:\n      - a: 1\n",
+    );
+    assert!(compare_book(&flat, dir).contains(
+        "<li><a href=\"https://r.app/x\" target=\"_blank\">r.app/x</a></li><li>reviews</li>"
+    ));
+    let grouped = yaml(
+        "competitors:\n  - name: R\n    sources:\n      store: [https://r.app/s]\n      creatives: ['Meta Ad Library: R', 'javascript:x']\n",
+    );
+    let g = compare_book(&grouped, dir);
+    assert!(g.contains("Where this comes from"));
+    assert!(g.contains(
+        "<b>creatives</b><ul class=\"t\"><li>Meta Ad Library: R</li><li>javascript:x</li></ul>"
+    ));
+    assert!(g.contains("<b>store</b><ul class=\"t\"><li><a href=\"https://r.app/s\" target=\"_blank\">r.app/s</a></li></ul>"));
+    assert!(!g.contains("href=\"javascript"));
+}
+
+// design book style-injection guard, from the big books test (not in core.rs):
+// dangerous css values must never reach a style attribute
+#[test]
+fn design_book_never_inline_style_url() {
+    let t = tmp();
+    let dir = t.path();
+    fs::create_dir_all(dir.join("boards")).unwrap();
+    fs::write(dir.join("boards/paywall.html"), "<p>x</p>").unwrap();
+    let s = yaml(
+        "screens:\n  - section: Paywall\n    boards: boards/*.html\ndirection:\n  colours: ['#1E6B3C', 'red;background:url(//x)']\n  type: \"x';background:url(//x)\"\n",
+    );
+    let d = design_book(&s, dir);
+    assert!(d.contains("--bg:#1E6B3C"));
+    let re_find = |hay: &str| -> bool {
+        // style="...url(
+        hay.match_indices("style=\"").any(|(i, _)| {
+            let rest = &hay[i..];
+            let end = rest.find('"').unwrap_or(rest.len());
+            let attr_end = rest[7..].find('"').map(|x| x + 7).unwrap_or(end);
+            rest[..attr_end].contains("url(")
+        })
+    };
+    assert!(!re_find(&d), "style attribute with url() found");
+}

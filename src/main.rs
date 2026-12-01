@@ -1,0 +1,199 @@
+use appbook::books::build;
+use appbook::detect::{detect_now, ReqwestGet};
+use appbook::interview::interview;
+use appbook::project::{locate, LocateOptions};
+use appbook::run::run;
+use appbook::skill::{link_skill, materialize_skill};
+use appbook::spec::{load, missing, save};
+use appbook::store::fetch_store;
+use appbook::thumbs::thumbs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+const USAGE: &str = "usage: appbook [appbook.yaml] [--project <dir>] [--dir <path>] | interview | missing | fetch [--refresh] | build | thumbs [appbook.yaml] | skill";
+
+fn parse_args() -> (String, Option<String>, Option<String>, bool, Vec<String>) {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let commands = ["interview", "missing", "fetch", "build", "thumbs", "skill"];
+    let cmd = if args
+        .first()
+        .map(|x| commands.contains(&x.as_str()))
+        .unwrap_or(false)
+    {
+        args.remove(0)
+    } else {
+        "run".into()
+    };
+    let mut project = None;
+    let mut dir = None;
+    let mut refresh = false;
+    let mut pos = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--project" if i + 1 < args.len() => {
+                project = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--dir" if i + 1 < args.len() => {
+                dir = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--refresh" => {
+                refresh = true;
+                i += 1;
+            }
+            x => {
+                pos.push(x.to_string());
+                i += 1;
+            }
+        }
+    }
+    (cmd, project, dir, refresh, pos)
+}
+
+fn main() {
+    let (cmd, project, dirflag, refresh, pos) = parse_args();
+    let file = pos.first();
+    if cmd == "run" {
+        if let Some(file) = file {
+            if !(file.ends_with(".yaml") || file.ends_with(".yml")) {
+                eprintln!("{USAGE}");
+                std::process::exit(2);
+            }
+        }
+    }
+    let path: PathBuf = if let Some(file) = file {
+        PathBuf::from(file)
+            .canonicalize()
+            .unwrap_or_else(|_| PathBuf::from(file))
+    } else if cmd == "skill" {
+        PathBuf::new()
+    } else {
+        let ask_needed = cmd == "run" || cmd == "interview";
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let result = if ask_needed {
+            locate(
+                &cwd,
+                LocateOptions {
+                    project: project.as_deref(),
+                    dir: dirflag.as_deref(),
+                    ask: Some(Box::new(appbook::prompt)),
+                    root: None,
+                },
+            )
+        } else {
+            locate(
+                &cwd,
+                LocateOptions {
+                    project: project.as_deref(),
+                    dir: dirflag.as_deref(),
+                    ask: None,
+                    root: None,
+                },
+            )
+        };
+        match result {
+            Ok(dir) => dir.join("appbook.yaml"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+        }
+    };
+    let dir = path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    if !["run", "interview", "missing", "skill"].contains(&cmd.as_str()) && !path.exists() {
+        eprintln!(
+            "{}: no such file; `appbook interview` creates it",
+            path.display()
+        );
+        std::process::exit(2);
+    }
+    if cmd == "skill" {
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let result = materialize_skill().and_then(|skill_dir| link_skill(&home, &skill_dir));
+        match result {
+            Ok(line) => {
+                println!("{line}");
+                return;
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if cmd == "run" {
+        std::process::exit(if run(&path).is_empty() { 0 } else { 1 });
+    }
+    let mut spec = load(&path);
+    let http = ReqwestGet::default();
+    match cmd.as_str() {
+        "interview" => {
+            let mut quiet = |_: &str| {};
+            let detection = detect_now(&spec, &dir, &http, &mut quiet);
+            {
+                let mut ask = |q: &str| appbook::prompt(q);
+                interview(
+                    &mut spec,
+                    &mut ask,
+                    |s| save(&path, s),
+                    Some(&detection.parts),
+                );
+            }
+            println!(
+                "saved {}; still missing: {}",
+                path.display(),
+                missing(&spec, Some(&detection.parts)).len()
+            );
+        }
+        "missing" => {
+            let mut quiet = |_: &str| {};
+            let detection = detect_now(&spec, &dir, &http, &mut quiet);
+            let m = missing(&spec, Some(&detection.parts));
+            if !m.is_empty() {
+                println!("{}", m.join("\n"));
+            }
+            std::process::exit(if m.is_empty() { 0 } else { 1 });
+        }
+        "fetch" => {
+            let t = Instant::now();
+            let mut log = |line: &str| println!("{line}");
+            let failed = fetch_store(&spec, &dir, &http, refresh, &mut log);
+            println!("({} ms)", t.elapsed().as_millis());
+            if !failed.is_empty() {
+                eprintln!("failed:\n{}", failed.join("\n"));
+                std::process::exit(1);
+            }
+        }
+        "build" => {
+            let t = Instant::now();
+            let mut quiet = |_: &str| {};
+            detect_now(&spec, &dir, &http, &mut quiet);
+            let out = build(&spec, &dir);
+            println!(
+                "{}/compare.html\n{}/design.html\n({} ms)",
+                out.display(),
+                out.display(),
+                t.elapsed().as_millis()
+            );
+        }
+        "thumbs" => {
+            let t = Instant::now();
+            let mut log = |line: &str| println!("{line}");
+            let failed = thumbs(&spec, &dir, &mut log, &http);
+            println!("({} ms)", t.elapsed().as_millis());
+            if !failed.is_empty() {
+                eprintln!("{} captures failed:\n{}", failed.len(), failed.join("\n"));
+                std::process::exit(1);
+            }
+        }
+        _ => {
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        }
+    }
+}

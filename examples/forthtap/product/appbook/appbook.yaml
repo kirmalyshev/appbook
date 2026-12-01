@@ -1,0 +1,98 @@
+app:
+  name: ForthTap
+  pitch: macOS companion app (plugin + floating widget) for Lightroom Classic that syncs just your new edits, one slider, panel or mask to a whole photo series, plus mouse-driven exposure and a key remapper
+  app_store_id: ""
+market:
+  category: Photo & Video
+  countries: [DE, US]
+  locales: [en, de, ru]
+  price_points: [€9.99/month, €79/year, €149 one-time for 1.x, 14-day free trial without a card, 30-day money-back guarantee]
+  audience: Working photographers and retouchers who edit large series (weddings, ~1,500 photos each) in Lightroom Classic on a Mac, often after an AI first pass in Aftershoot or Imagen
+discovery:
+  - forthtap.com FAQ names Aftershoot and Imagen as the AI editors it works alongside
+  - forthtap.com comparison table names Lightroom Classic's own Sync, Copy Settings and Auto Sync as the baseline
+  - Mac App Store search "forthtap", "aftershoot", "imagen", "tourbox", "lightroom" in US: only Adobe Lightroom is listed
+  - Lightroom speed-editing controllers known to the category (TourBox)
+competitors:
+  - name: Adobe Lightroom
+    app_store_id: "1451544217"
+    url: https://www.adobe.com/products/photoshop-lightroom-classic.html
+    sources:
+      store: [https://apps.apple.com/us/app/id1451544217]
+      screens: [Store screenshots via appbook fetch]
+      creatives: [https://www.facebook.com/ads/library/?q=adobe%20lightroom&search_type=keyword_unordered]
+      reviews: ["Mac App Store reviews DE/US: complaints about batch editing and sync"]
+      pricing: [Store in-app purchase list]
+    prices: []
+    claims: []
+    captures: {}
+    notes: Lightroom Classic, the app ForthTap plugs into, is not on the Mac App Store; this is the store listing of Adobe's cloud Lightroom, the nearest listed proxy
+  - name: Aftershoot
+    app_store_id: ""
+    url:
+      - https://aftershoot.com
+      - https://aftershoot.com/pricing
+    sources:
+      store: []
+      screens: [https://aftershoot.com]
+      creatives:
+        - https://www.facebook.com/ads/library/?q=aftershoot&search_type=keyword_unordered
+        - https://adstransparency.google.com/?region=anywhere&query=aftershoot
+      reviews: []
+      pricing: [https://aftershoot.com/pricing]
+    prices: [$10/month, $20/month, $30/month, $45/month, 30-day free trial without a card]
+    claims:
+      - "You shoot. Aftershoot handles the rest."
+      - Cull, edit, retouch, and deliver in one platform
+      - Reclaim 39+ hours a month
+      - Works offline; one subscription, unlimited usage, no per-image fees
+    captures: {}
+  - name: Imagen
+    app_store_id: ""
+    url: https://imagen-ai.com
+    sources:
+      store: []
+      screens: [https://imagen-ai.com]
+      creatives: [https://www.facebook.com/ads/library/?q=imagen%20ai&search_type=keyword_unordered]
+      reviews: []
+      pricing: [https://imagen-ai.com/pricing]
+    prices: []
+    claims: []
+    captures: {}
+    notes: imagen-ai.com answers automated requests with a Cloudflare challenge (HTTP 403); not read
+  - name: TourBox
+    app_store_id: ""
+    url: https://www.tourboxtech.com/en/
+    sources:
+      store: []
+      screens: [https://www.tourboxtech.com/en/]
+      creatives: [https://www.facebook.com/ads/library/?q=tourbox&search_type=keyword_unordered]
+      reviews: []
+      pricing: [https://www.tourboxtech.com/en/]
+    prices: []
+    claims:
+      - Map any keyboard or mouse shortcut to TourBox
+      - Deep integration with Adobe Suite, DaVinci Resolve, Final Cut Pro and Capture One
+      - Freeing you from repetitive operations
+    captures: {}
+direction:
+  mood: Calm product-manual site, light grey ground, dark navy text, one blue accent, live Lightroom-like demos over prose
+  references: [https://forthtap.com]
+  colours: ["#F6F7F9", "#FFFFFF", "#17212E", "#526172", "#086ED8"]
+  type: System UI (-apple-system, Helvetica Neue)
+  avoid: []
+parts:
+  landing:
+    url:
+      - https://forthtap.com
+      - https://forthtap.com/help.html
+  mobile: false
+  web: false
+  desktop:
+    sections:
+      - section: In Lightroom Classic
+        boards:
+          - https://forthtap.com/assets/hero-loop-frontal-poster.jpg
+          - https://forthtap.com/assets/lightroom/active.jpg
+  store: false
+  reference: {}

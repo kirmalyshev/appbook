@@ -1,0 +1,24 @@
+# AGENTS.md — appbook
+
+A CLI (`src/`) and a Claude Code skill (`skill/`) that interview a person about an App Store app (competitors and
+where to find info on them, the market, the visual direction) into ONE file, `appbook.yaml`, and build two pages
+from it: `book/compare.html` (competitors side by side) and `book/design.html` (the six filterable app parts).
+
+- **Runtime:** one Rust binary. `cargo install --path .` installs `appbook`; `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` are the checks. `appbook thumbs` downloads a pinned Chrome for Testing build on first run when no Chromium is already available.
+- **Product data lives in the product's project, never here.** `appbook` run from a project writes to
+  `<project>/product/appbook/` (`src/project.rs`); it exits 2 rather than write inside this repo. An explicit yaml path still works.
+- **appbook.yaml is the only input.** Every command reads it; nothing else holds an answer. The interview asks only
+  what `missing` names, so a re-run is incremental. Detection (`src/detect.rs`) infers the product kind from cached
+  store/landing signals and fills only absent parts; explicit `parts.<x>` objects or `false` always win, and detection
+  is never written back to yaml.
+- **book/ and store/ are output and gitignored.** Store listings, board captures and both pages are regenerated, never committed.
+- **No app-specific content in `src/` or `skill/`.** An app's answers and boards live next to its own appbook.yaml;
+  `examples/mealmark/` is the fictional demo fixture, in the #12 layout, run by explicit path (`locate` refuses inside this repo).
+- **No secrets, no keys.** Store data comes from Apple's public lookup API; nothing here logs in anywhere.
+
+| Where | What |
+|---|---|
+| `src/` | the CLI and the generators |
+| `skill/` | the Claude Code skill that runs the interview in conversation |
+| `examples/` | demo fixtures (`mealmark/`: fictional answers, small stand-in media, and seven sample boards, one in German) |
+| `.agent-fleet/` | fleet config: profiles + routing rules, `ready.sh` (installs, trusts the worktree for agy and claude), the worker brief, the merge gate |

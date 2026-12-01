@@ -1,0 +1,47 @@
+base = "origin/main"
+ready = ".agent-fleet/ready.sh"
+brief = "brief.md"
+
+[profiles.opus]
+kind = "claude"
+args = ["--model", "opus", "--permission-mode", "auto"]
+unset_env = ["CLAUDE_CONFIG_DIR"]
+prefix = "o-"
+
+# First match wins. sonnet is never routed to: pick it with --profile (Kirill 28 Nov 10:55).
+[[rules]]
+match = ["research", "audit", "review", "label:research", "label:audit", "label:review"]
+profile = "opus"
+host = "kir"
+
+# Implementation: devin or agy only, least-loaded under their caps.
+[[rules]]
+profile = ["devin", "agy"]
+host = "kir"
+
+[merge]
+gate = ".agent-fleet/merge-gate.sh"
+host = "kir"
+
+# cap 1 each: kir's devin/agy seats are shared with other fleets on this host.
+[profiles.devin]
+kind = "devin"
+args = ["--model", "swe-2-1"]
+prefix = "dv-"
+cap = 1
+fallback = "agy"
+handoff_min = 5
+
+[profiles.agy]
+kind = "agy"
+args = ["--dangerously-skip-permissions"]
+prefix = "g-"
+cap = 1
+
+# Sonnet as implementer while agy is blocked (Kirill 28 Nov 10:55); picked with --profile sonnet.
+[profiles.sonnet]
+kind = "claude"
+args = ["--model", "sonnet", "--dangerously-skip-permissions"]
+unset_env = ["CLAUDE_CONFIG_DIR"]
+prefix = "s-"
+cap = 1

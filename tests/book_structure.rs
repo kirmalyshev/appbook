@@ -1,0 +1,675 @@
+// Opens both books from file:// in one real Chromium and turns filter values, ported from the
+// retired bun book-structure.test.ts onto the mealmark fixture. compare.html keeps its Country
+// filter; design.html is the part book: Locale x Design type x App part, hash-kept, collapsible,
+// with English fallback inside one logical tile. The CDP harness below is self-contained:
+// it launches appbook::thumbs::ensure_chromium with remote debugging and evaluates JS over a
+// websocket (tungstenite), reading DOM facts back as JSON (serde_json).
+use appbook::books::build;
+use appbook::spec::{countries, get, load, set, value_string, Spec};
+use serde_json::{json, Value as J};
+use serde_norway::Value;
+use std::fs;
+use std::net::TcpListener;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, MutexGuard};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+use tungstenite::{connect, stream::MaybeTlsStream, Message, WebSocket};
+
+const SRC: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/examples/mealmark/product/appbook"
+);
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for e in fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let dst = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &dst);
+        } else {
+            fs::copy(e.path(), &dst).unwrap();
+        }
+    }
+}
+
+fn mk() -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    copy_dir(Path::new(SRC), dir.path());
+    dir
+}
+
+fn yaml(x: &str) -> Value {
+    serde_norway::from_str(x).unwrap()
+}
+
+static TEST_LOCK: Mutex<()> = Mutex::new(());
+fn test_lock() -> MutexGuard<'static, ()> {
+    TEST_LOCK.lock().unwrap()
+}
+
+// ── minimal CDP client ──────────────────────────────────────────────────────
+
+struct Browser {
+    child: Child,
+    ws: WebSocket<MaybeTlsStream<std::net::TcpStream>>,
+    id: u64,
+    _data: TempDir,
+}
+
+impl Browser {
+    fn launch() -> Browser {
+        let chrome = appbook::thumbs::ensure_chromium(&mut |_| {}).expect("no chromium");
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let data = tempfile::tempdir().unwrap();
+        let child = Command::new(chrome)
+            .args([
+                "--headless",
+                "--disable-gpu",
+                "--no-sandbox",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--mute-audio",
+                &format!("--remote-debugging-port={port}"),
+                &format!("--user-data-dir={}", data.path().display()),
+                "about:blank",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("could not launch chromium");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let ws_url = loop {
+            if let Ok(r) = reqwest::blocking::get(format!("http://127.0.0.1:{port}/json/version")) {
+                if let Ok(v) = r.json::<J>() {
+                    if let Some(u) = v["webSocketDebuggerUrl"].as_str() {
+                        break u.to_string();
+                    }
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "chromium devtools endpoint never came up"
+            );
+            sleep(Duration::from_millis(100));
+        };
+        let (mut ws, _) = connect(&ws_url).expect("could not connect to chromium websocket");
+        if let MaybeTlsStream::Plain(tcp) = ws.get_mut() {
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(20)));
+        }
+        Browser {
+            child,
+            ws,
+            id: 0,
+            _data: data,
+        }
+    }
+
+    fn rpc(&mut self, method: &str, params: J, session: Option<&str>) -> J {
+        self.id += 1;
+        let id = self.id;
+        let mut msg = json!({ "id": id, "method": method, "params": params });
+        if let Some(s) = session {
+            msg["sessionId"] = json!(s);
+        }
+        self.ws.send(Message::Text(msg.to_string().into())).unwrap();
+        loop {
+            match self.ws.read() {
+                Ok(Message::Text(t)) => {
+                    let v: J = serde_json::from_str(&t).unwrap_or(json!({}));
+                    if v["id"].as_u64() == Some(id) {
+                        if v.get("error").is_some() {
+                            panic!("cdp error on {method}: {}", v["error"]);
+                        }
+                        return v["result"].clone();
+                    }
+                }
+                Ok(_) => continue,
+                Err(e) => panic!("cdp read failed: {e}"),
+            }
+        }
+    }
+
+    fn page(&mut self, url: &str) -> String {
+        let t = self.rpc("Target.createTarget", json!({ "url": "about:blank" }), None);
+        let target = t["targetId"].as_str().unwrap().to_string();
+        let a = self.rpc(
+            "Target.attachToTarget",
+            json!({ "targetId": target, "flatten": true }),
+            None,
+        );
+        let sid = a["sessionId"].as_str().unwrap().to_string();
+        self.rpc("Page.navigate", json!({ "url": url }), Some(&sid));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let state = self.eval(&sid, "document.readyState");
+            if state.as_str() == Some("complete") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "page never finished loading: {url}"
+            );
+            sleep(Duration::from_millis(50));
+        }
+        // let error-debounced re-applies and image onerror removals settle
+        sleep(Duration::from_millis(150));
+        sid
+    }
+
+    fn eval(&mut self, sid: &str, expr: &str) -> J {
+        let r = self.rpc(
+            "Runtime.evaluate",
+            json!({ "expression": expr, "returnByValue": true }),
+            Some(sid),
+        );
+        if !r["exceptionDetails"].is_null() {
+            panic!(
+                "js exception: {} in {}",
+                r["exceptionDetails"],
+                &expr[..expr.len().min(200)]
+            );
+        }
+        r["result"]["value"].clone()
+    }
+
+    fn open_book(&mut self, dir: &Path, file: &str) -> String {
+        self.page(&format!("file://{}", dir.join("book").join(file).display()))
+    }
+
+    fn pick(&mut self, sid: &str, name: &str, value: &str) {
+        self.eval(
+            sid,
+            &format!(
+                "(() => {{ const i = document.querySelector('input[name=\"{name}\"][value=\"{value}\"]'); if (!i) throw new Error('no radio {name}={value}'); i.click(); return true; }})()"
+            ),
+        );
+    }
+}
+
+impl Drop for Browser {
+    fn drop(&mut self) {
+        let _ = self.rpc("Browser.close", json!({}), None);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+// ── JS fact gatherers, verbatim ports ───────────────────────────────────────
+
+const GENERIC_JS: &str = r##"(() => {
+  const ids = new Set(Array.from(document.querySelectorAll("[id]")).map((x) => x.id));
+  const links = Array.from(document.querySelectorAll(".nav a")).map((a) => a.getAttribute("href")).filter((h) => h.startsWith("#"));
+  const h2 = Array.from(document.querySelectorAll("h2"));
+  const titles = h2.map((h) => h.textContent);
+  return {
+    badLinks: links.filter((h) => !ids.has(h.slice(1))),
+    dupTitles: titles.filter((t, i) => titles.indexOf(t) !== i),
+  };
+})()"##;
+
+const SECTIONS_JS: &str = r#"(() => {
+  const out = {};
+  let cur = "";
+  for (const el of Array.from(document.querySelector(".wrap").children)) {
+    if (el.tagName === "H2") out[(cur = el.id)] = [];
+    else if (cur) {
+      for (const r of el.matches(".row") ? [el] : []) {
+        if (!r.checkVisibility()) continue;
+        out[cur].push({
+          name: r.querySelector("h3") ? r.querySelector("h3").textContent : "",
+          country: r.dataset.country,
+          chips: Array.from(r.querySelectorAll("a[data-country]")).filter((a) => a.checkVisibility()).map((a) => a.dataset.country),
+        });
+      }
+    }
+  }
+  return out;
+})()"#;
+
+const DESIGN_FACTS_JS: &str = r#"(() => {
+  const vals = (n) => Array.from(document.querySelectorAll('input[name="' + n + '"]')).map((i) => i.value);
+  const panes = Object.fromEntries(
+    Array.from(document.querySelectorAll(".pane")).map((p) => [
+      Array.from(p.classList).find((c) => c.startsWith("p") && c.length === 2),
+      {
+        h2: p.querySelectorAll("h2").length,
+        figures: p.querySelectorAll("figure").length,
+        kinds: [...new Set(Array.from(p.querySelectorAll("[data-k]")).flatMap((f) => [f.dataset.k]))].sort(),
+        untagged: Array.from(p.querySelectorAll("figure")).filter((f) => !f.getAttribute("data-k") || !f.getAttribute("data-l") || !f.getAttribute("data-kinds") || !f.getAttribute("data-key")).length,
+      },
+    ]),
+  );
+  return {
+    parts: vals("part"),
+    locales: vals("loc"),
+    types: vals("type"),
+    panes,
+    collapse: document.querySelectorAll("details.c").length,
+    expanders: document.querySelectorAll(".xa button").length,
+  };
+})()"#;
+
+// recursive subset match, the toMatchObject port
+fn assert_matches(got: &J, want: &J, path: &str) {
+    match (got, want) {
+        (J::Object(g), J::Object(w)) => {
+            for (k, wv) in w {
+                assert!(
+                    g.contains_key(k),
+                    "{path}.{k}: missing key in got {}",
+                    serde_json::to_string_pretty(got).unwrap()
+                );
+                assert_matches(&g[k], wv, &format!("{path}.{k}"));
+            }
+        }
+        _ => assert_eq!(got, want, "{path}: mismatch"),
+    }
+}
+
+fn sorted_strings(v: &J) -> Vec<String> {
+    let mut xs: Vec<String> = v
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|x| x.as_str().unwrap_or("").to_string())
+        .collect();
+    xs.sort();
+    xs
+}
+
+fn competitor_names(s: &Spec) -> Vec<String> {
+    get(s, "competitors")
+        .and_then(Value::as_sequence)
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|c| value_string(get(c, "name").unwrap_or(&Value::Null)))
+        .collect()
+}
+
+// ── the eight tests ─────────────────────────────────────────────────────────
+
+#[test]
+fn compare_every_country_value_every_check() {
+    let _guard = test_lock();
+    let dir = mk();
+    let s = load(&dir.path().join("appbook.yaml"));
+    build(&s, dir.path());
+    let ccs = countries(&s);
+    let apps = competitor_names(&s);
+    let mut br = Browser::launch();
+    let page = br.open_book(dir.path(), "compare.html");
+    let mut values: Vec<String> = ccs.clone();
+    values.push(String::new());
+    for v in &values {
+        br.pick(&page, "country", v);
+        let g = br.eval(&page, GENERIC_JS);
+        assert_eq!(
+            g,
+            json!({ "badLinks": [], "dupTitles": [] }),
+            "generic facts failed for country '{v}'"
+        );
+        let sec = br.eval(&page, SECTIONS_JS);
+        let want: Vec<String> = if v.is_empty() {
+            let mut w = ccs.clone();
+            w.sort();
+            w
+        } else {
+            vec![v.clone()]
+        };
+        for id in ["store", "reviews"] {
+            for app in &apps {
+                let rows: Vec<&J> = sec[id]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("no section {id}"))
+                    .iter()
+                    .filter(|r| r["name"].as_str().unwrap_or("").starts_with(app.as_str()))
+                    .collect();
+                let mut got: Vec<String> = rows
+                    .iter()
+                    .map(|r| r["country"].as_str().unwrap_or("").to_string())
+                    .collect();
+                got.sort();
+                assert_eq!(got, want, "{id}/{app} rows wrong for country '{v}'");
+            }
+        }
+        for app in &apps {
+            let rows: Vec<&J> = sec["creatives"]
+                .as_array()
+                .expect("no creatives section")
+                .iter()
+                .filter(|r| r["name"].as_str().unwrap_or("") == app)
+                .collect();
+            assert_eq!(
+                rows.len(),
+                1,
+                "creatives row count for {app}, country '{v}'"
+            );
+            assert_eq!(
+                sorted_strings(&rows[0]["chips"]),
+                want,
+                "creatives chips for {app}, country '{v}'"
+            );
+        }
+    }
+}
+
+#[test]
+fn design_parts_kinds_locales_tagged_figures_and_collapse() {
+    let _guard = test_lock();
+    let dir = mk();
+    let s = load(&dir.path().join("appbook.yaml"));
+    build(&s, dir.path());
+    let mut br = Browser::launch();
+    let page = br.open_book(dir.path(), "design.html");
+    let g = br.eval(&page, GENERIC_JS);
+    assert_eq!(g["badLinks"], json!([]), "bad nav links");
+    let dup = br.eval(
+        &page,
+        r#"(() => Array.from(document.querySelectorAll(".pane")).every((p) => { const t = Array.from(p.querySelectorAll("h2")).map((h) => h.textContent); return new Set(t).size === t.length; }))()"#,
+    );
+    assert_eq!(dup, json!(true), "duplicate h2 titles inside a pane");
+    let facts = br.eval(&page, DESIGN_FACTS_JS);
+    assert_eq!(
+        facts["parts"],
+        json!(["landing", "mobile", "web", "store", "reference"])
+    );
+    assert_eq!(facts["locales"], json!(["en", "de", "all"]));
+    assert_eq!(
+        facts["types"],
+        json!(["all", "live", "board", "store", "ref"])
+    );
+    assert_matches(
+        &facts["panes"]["pl"],
+        &json!({ "h2": 2, "kinds": ["live"], "untagged": 0 }),
+        "pl",
+    );
+    assert_matches(
+        &facts["panes"]["pm"],
+        &json!({ "h2": 3, "kinds": ["board"], "untagged": 0 }),
+        "pm",
+    );
+    assert_matches(
+        &facts["panes"]["pw"],
+        &json!({ "h2": 2, "kinds": ["board", "live"], "untagged": 0 }),
+        "pw",
+    );
+    assert_matches(
+        &facts["panes"]["pa"],
+        &json!({ "h2": 3, "kinds": ["store"], "untagged": 0 }),
+        "pa",
+    );
+    assert_matches(
+        &facts["panes"]["pr"],
+        &json!({ "h2": 2, "kinds": ["ref"], "untagged": 0 }),
+        "pr",
+    );
+    assert!(
+        facts["collapse"].as_u64().unwrap_or(0) > 5,
+        "collapse count {}",
+        facts["collapse"]
+    );
+    assert_eq!(facts["expanders"], json!(10));
+}
+
+#[test]
+fn design_non_english_locale_uses_variant_and_marks_fallback() {
+    let _guard = test_lock();
+    let dir = mk();
+    let s = load(&dir.path().join("appbook.yaml"));
+    build(&s, dir.path());
+    let mut br = Browser::launch();
+    let page = br.open_book(dir.path(), "design.html");
+    br.pick(&page, "part", "mobile");
+    br.pick(&page, "loc", "de");
+    let seen = br.eval(
+        &page,
+        r#"(() => Array.from(document.querySelectorAll(".pm figure")).map((f) => ({
+      key: f.dataset.key,
+      locale: f.dataset.l,
+      hidden: f.hidden,
+      fallback: f.classList.contains("en-fallback"),
+      caption: f.querySelector("figcaption") ? f.querySelector("figcaption").textContent : "",
+    })))()"#,
+    );
+    let find = |key: &str| {
+        seen.as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["key"].as_str() == Some(key))
+            .unwrap_or_else(|| panic!("no figure {key}"))
+            .clone()
+    };
+    assert_matches(
+        &find("boards/paywall"),
+        &json!({ "locale": "de", "hidden": false, "fallback": false }),
+        "paywall",
+    );
+    assert_matches(
+        &find("boards/onboarding-1-welcome"),
+        &json!({ "locale": "en", "hidden": false, "fallback": true }),
+        "onboarding-1-welcome",
+    );
+    let url = br
+        .eval(&page, "location.href")
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    assert!(url.contains("loc=de"), "url missing loc=de: {url}");
+    assert!(
+        url.contains("part=mobile"),
+        "url missing part=mobile: {url}"
+    );
+}
+
+#[test]
+fn design_web_rows_are_now_target_pairs_with_missing_now_named() {
+    let _guard = test_lock();
+    let dir = mk();
+    let map_file = dir.path().join("web-map.json");
+    let mut mapped: J = serde_json::from_str(&fs::read_to_string(&map_file).unwrap()).unwrap();
+    mapped.as_array_mut().unwrap().push(json!({
+        "now": null,
+        "target": "boards/web-home.html",
+        "screen": "misc",
+        "state": "misc state",
+        "width": 1280,
+        "note": "unmapped rows fall back to Other",
+    }));
+    fs::write(&map_file, serde_json::to_string(&mapped).unwrap()).unwrap();
+    let s = load(&dir.path().join("appbook.yaml"));
+    build(&s, dir.path());
+    let mut br = Browser::launch();
+    let page = br.open_book(dir.path(), "design.html");
+    let rows = br.eval(
+        &page,
+        r#"(() => Array.from(document.querySelectorAll(".pw .row.prow")).map((r) => ({
+      title: r.querySelector("h3") ? r.querySelector("h3").textContent : null,
+      labels: Array.from(r.querySelectorAll("figcaption b")).map((b) => b.textContent),
+      note: r.querySelector("p") ? r.querySelector("p").textContent : "",
+      missingNow: r.textContent.includes("Not on the web yet"),
+    })))()"#,
+    );
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 4, "web row count");
+    assert_matches(
+        &rows[0],
+        &json!({ "title": "today", "labels": ["Now", "Target"], "note": "wide home" }),
+        "row0",
+    );
+    assert_matches(
+        &rows[1],
+        &json!({ "title": "today", "labels": ["Now", "Target"], "note": "narrow home" }),
+        "row1",
+    );
+    assert_matches(
+        &rows[2],
+        &json!({ "title": "accounts", "labels": ["Now", "Target"], "missingNow": true }),
+        "row2",
+    );
+    assert_matches(
+        &rows[3],
+        &json!({ "title": "misc state", "labels": ["Now", "Target"], "missingNow": true }),
+        "row3",
+    );
+    let other = br.eval(&page, r#"document.querySelectorAll('#w-other').length"#);
+    assert_eq!(other, json!(1), "w-other h2 count");
+}
+
+#[test]
+fn design_store_frames_in_locale_grids_and_reference_groups_by_area() {
+    let _guard = test_lock();
+    let dir = mk();
+    let s = load(&dir.path().join("appbook.yaml"));
+    build(&s, dir.path());
+    let mut br = Browser::launch();
+    let page = br.open_book(dir.path(), "design.html");
+    let facts = br.eval(
+        &page,
+        r#"(() => ({
+    storeIds: Array.from(document.querySelectorAll(".pa h2")).map((h) => h.id),
+    storeTiles: Array.from(document.querySelectorAll('.pa [data-k="store"]')).map((a) => a.dataset.l),
+    navTexts: Array.from(document.querySelectorAll(".pa .nav a")).map((a) => a.textContent),
+    refIds: Array.from(document.querySelectorAll(".pr h2")).map((h) => h.id),
+    refAreas: Array.from(document.querySelectorAll(".pr h3")).map((h) => h.textContent),
+    refFigures: document.querySelectorAll('.pr figure[data-k="ref"]').length,
+  }))()"#,
+    );
+    assert_eq!(facts["storeIds"], json!(["as-play", "as-en", "as-de"]));
+    assert_eq!(
+        facts["navTexts"],
+        json!(["Google Play", "English (en-US)", "Deutsch (de-DE)"])
+    );
+    let tiles = facts["storeTiles"].as_array().unwrap();
+    assert_eq!(
+        tiles.iter().filter(|l| l.as_str() == Some("en")).count(),
+        2,
+        "en store tiles"
+    );
+    assert_eq!(
+        tiles.iter().filter(|l| l.as_str() == Some("de")).count(),
+        2,
+        "de store tiles"
+    );
+    assert_eq!(facts["refIds"], json!(["r-nutrifaux", "r-fitfable"]));
+    for area in ["Landing", "App Store", "Application"] {
+        assert!(
+            facts["refAreas"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a.as_str() == Some(area)),
+            "refAreas missing {area}"
+        );
+    }
+    assert_eq!(facts["refFigures"], json!(7));
+
+    br.pick(&page, "part", "store");
+    br.pick(&page, "loc", "de");
+    let visible_nav = br.eval(
+        &page,
+        r#"(() => Array.from(document.querySelectorAll(".pa .nav a")).filter((a) => !a.hidden).map((a) => a.textContent))()"#,
+    );
+    assert_eq!(visible_nav, json!(["Google Play", "Deutsch (de-DE)"]));
+}
+
+#[test]
+fn design_desktop_radio_shows_its_wide_pane() {
+    let _guard = test_lock();
+    let dir = mk();
+    let mut s = load(&dir.path().join("appbook.yaml"));
+    set(
+        &mut s,
+        "parts.desktop",
+        yaml("sections:\n  - section: Editor\n    boards: boards/web-home.html\n"),
+    );
+    build(&s, dir.path());
+    let mut br = Browser::launch();
+    let page = br.open_book(dir.path(), "design.html");
+    let facts = br.eval(&page, DESIGN_FACTS_JS);
+    assert_eq!(
+        facts["parts"],
+        json!(["landing", "mobile", "web", "desktop", "store", "reference"])
+    );
+    assert_matches(
+        &facts["panes"]["pd"],
+        &json!({ "h2": 1, "kinds": ["board"], "untagged": 0 }),
+        "pd",
+    );
+    br.pick(&page, "part", "desktop");
+    let vis = br.eval(
+        &page,
+        r#"(() => ({
+    pd: document.querySelector(".pd").checkVisibility(),
+    pm: document.querySelector(".pm").checkVisibility(),
+    wb: document.querySelectorAll(".pd figure.wb").length,
+  }))()"#,
+    );
+    assert_eq!(vis["pd"], json!(true), "desktop pane not visible");
+    assert_eq!(vis["pm"], json!(false), "mobile pane still visible");
+    assert_eq!(vis["wb"], json!(1), "wide board count");
+    let url = br
+        .eval(&page, "location.href")
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    assert!(
+        url.contains("part=desktop"),
+        "url missing part=desktop: {url}"
+    );
+}
+
+#[test]
+fn skipped_part_renders_neither_radio_nor_pane() {
+    let _guard = test_lock();
+    let dir = mk();
+    let mut s = load(&dir.path().join("appbook.yaml"));
+    set(&mut s, "parts.mobile", yaml("{}\n"));
+    set(&mut s, "parts.store", yaml("{}\n"));
+    set(&mut s, "parts.desktop", yaml("false\n"));
+    build(&s, dir.path());
+    let mut br = Browser::launch();
+    let page = br.open_book(dir.path(), "design.html");
+    let facts = br.eval(&page, DESIGN_FACTS_JS);
+    assert_eq!(facts["parts"], json!(["landing", "web", "reference"]));
+    assert!(facts["panes"]["pm"].is_null(), "pm pane should be absent");
+    assert!(facts["panes"]["pa"].is_null(), "pa pane should be absent");
+}
+
+#[test]
+fn one_country_one_locale_no_compare_filter_design_still_filters() {
+    let _guard = test_lock();
+    let dir = mk();
+    let mut s = load(&dir.path().join("appbook.yaml"));
+    set(&mut s, "market.countries", yaml("[US]\n"));
+    set(&mut s, "market.locales", yaml("[en]\n"));
+    build(&s, dir.path());
+    let mut br = Browser::launch();
+    let page = br.open_book(dir.path(), "compare.html");
+    let flt = br.eval(&page, r#"document.querySelectorAll("[data-flt]").length"#);
+    assert_eq!(
+        flt,
+        json!(0),
+        "compare filter should not render for one country"
+    );
+    let d = br.open_book(dir.path(), "design.html");
+    let parts = br.eval(
+        &d,
+        r#"document.querySelectorAll('input[name="part"]').length"#,
+    );
+    assert_eq!(parts, json!(5), "part radio count");
+    let types = br.eval(
+        &d,
+        r#"document.querySelectorAll('input[name="type"]').length"#,
+    );
+    assert!(types.as_u64().unwrap_or(0) > 1, "type radio count {types}");
+}

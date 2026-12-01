@@ -1,0 +1,113 @@
+# The demo fixture: Mealmark's own answers (the fully fictional Mealmark demo).
+# `appbook build examples/mealmark/product/appbook/appbook.yaml` builds both books from it; `fetch` fills the store listing.
+app:
+  name: Mealmark
+  pitch: Photo calorie tracker that turns one photo of a plate into calories and macros, with a coach in chat
+  app_store_id: ""  # not given: the compare-book has no "you" row
+market:
+  category: Health & Fitness
+  countries: [US, GB, DE]
+  locales: [en, de]
+  price_points: [$19.99/yr after a 3-day trial, €19.99/yr exit offer]
+  audience: Adults losing weight who quit logging in FitFable because typing every meal took too long
+discovery:
+  - App Store search "calorie counter" and "photo calorie" in US, GB, DE
+  - Each competitor's "You might also like" on its App Store page
+  - Health & Fitness top free charts per country
+competitors:
+  - name: NutriFaux
+    app_store_id: "640000001"
+    url: []  # none captured in the demo; keeps `appbook thumbs` deterministic
+    sources:
+      store:
+        - https://apps.apple.com/us/app/nutrifaux-calorie-tracker/id640000001
+        - https://apps.apple.com/de/app/nutrifaux-calorie-tracker/id640000001
+      screens: [Store screenshots via appbook fetch, https://www.nutrifaux.example]
+      creatives:
+        - https://www.facebook.com/ads/library/?q=nutrifaux&search_type=keyword_unordered
+        - https://adstransparency.google.com/?region=anywhere&query=nutrifaux
+      reviews: ["App Store reviews US/GB/DE: complaints, praised features"]
+      pricing: [Store in-app purchase list, https://www.nutrifaux.example]
+    prices: []  # not captured yet
+    captures:
+      landing: ref/nutrifaux/landing
+      store: ref/nutrifaux/appstore
+      onboarding: ref/nutrifaux/onboarding
+      product: ref/nutrifaux/product
+    claims: ["Store title: NutriFaux - Calorie Tracker"]
+  - name: FitFable
+    app_store_id: "640000002"
+    url: []  # none captured in the demo
+    sources:
+      store: [https://apps.apple.com/us/app/id640000002]
+      screens: [Store screenshots via appbook fetch, https://www.fitfable.example]
+      creatives: ["Meta Ad Library: FitFable"]
+      reviews: ["App Store reviews US/GB/DE: complaints, praised features"]
+      pricing: [Store in-app purchase list, https://www.fitfable.example]
+    prices: []  # not captured yet
+    captures:
+      landing: ref/fitfable/landing
+      store: ref/fitfable/appstore
+      product: ref/fitfable/product
+    claims: ["Eat better, train smarter, and hit your goals", "Calorie counter and nutrition tracker with a built-in AI Coach"]
+  - name: PlatePal
+    app_store_id: "640000003"
+    url: []  # none captured in the demo
+    sources:
+      store: [https://apps.apple.com/us/app/id640000003]
+      screens: [Store screenshots via appbook fetch, https://www.platepal.example]
+      creatives: ["Meta Ad Library: PlatePal"]
+      reviews: ["App Store reviews US/GB/DE: complaints, praised features"]
+      pricing: [Store in-app purchase list, https://www.platepal.example]
+    prices: []  # not captured yet
+    captures: {}
+    claims: ["Personal calorie counter, diet planner, nutrition-focused food tracker"]
+direction:
+  mood: "Plate & Plan: laconic, white ground, one dark primary button, pictures and simple diagrams over text"
+  references: [https://www.nutrifaux.example]
+  colours: ["#F7F6F2", "#FFFFFF", "#17191C", "#6A6F76", "#1E6B3C"]
+  type: Montserrat
+  avoid: [Long body copy, Childish illustration, Gradients, A second CTA on one screen]
+parts:
+  brand:
+    icons:
+      - file: assets/icon.svg
+        label: Light
+  links:
+    DIRECTION: direction.html
+    STATES: states.html
+  landing:
+    shots: landing/*.jpg
+    assets: [assets/icon.svg, assets/favicon.png, assets/og.png]
+  mobile:
+    sections:
+      - section: Onboarding
+        boards: boards/onboarding-*.html
+        steps:
+          - title: Welcome
+            boards: boards/onboarding-1-welcome.html
+          - title: Goal
+            boards: boards/onboarding-2-goal.html
+          - title: Plan
+            boards: boards/onboarding-3-plan.html
+      - section: Paywall
+        boards: boards/paywall*.html
+      - section: Home
+        boards: boards/home*.html
+  web:
+    map: web-map.json
+    base: .
+    now: web-shots/*.jpg
+    sections:
+      - section: Home
+        screens: [home]
+      - section: Admin
+        screens: [admin]
+  desktop: false
+  store:
+    frames: store-frames/{locale}/*.jpg
+    dirs:
+      en: en-US
+      de: de-DE
+    play: [store-frames/play/feature-graphic.jpg, store-frames/play/icon-512.png]
+  reference: {}

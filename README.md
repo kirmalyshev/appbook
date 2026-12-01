@@ -1,0 +1,142 @@
+# appbook
+
+You answer questions about your App Store app: your competitors, your market, the look you want. appbook turns
+the answers into two web pages you can open in a browser.
+
+## What you get
+
+- **compare-book** (`book/compare.html`): your app first (name, pitch and price points, even with no App Store listing), then your competitors side by side, with their App Store listings, prices and claims.
+- **design-book** (`book/design.html`): six app parts behind one switch — Landing, Mobile app, Web application, Desktop app, App Store & Play, and Reference — with locale, design-type and part filters kept in the URL hash and collapsible sections.
+
+## Install
+
+```sh
+cargo install --git ssh://git@github.com/kirmalyshev/appbook.git
+```
+
+You need [Rust](https://www.rust-lang.org/tools/install) and an SSH key with access to this private GitHub
+repository. From a source checkout, `cargo install --path .` is the same install. Nothing else to set up: appbook downloads the browser it needs the first time it uses one.
+
+## Use
+
+Run it from inside your app's project (any subdirectory of its git repo):
+
+```sh
+cd path/to/your-app && appbook
+```
+
+Everything about the app lives in that project, in `product/appbook/`; the first run asks for the folder and
+recommends that one (`--dir <path>`, relative to the project, picks another; `--project <dir>` another project).
+The next `appbook`, from anywhere in the project, finds the folder again. appbook refuses to write inside its own repo.
+
+```
+product/appbook/
+├── appbook.yaml      your answers; the checkpoint
+├── store/            App Store listings and reviews per country: store/<app>/<cc>/  (gitignored)
+├── screens/          your captures: <competitor>/<topic>/
+├── creatives/        ads you saved (screenshots): <competitor>/
+├── boards/           your screen designs (HTML)
+├── landing/          existing landing captures, when you have them
+├── web-shots/        existing web app captures, when you have them
+├── store-frames/     store frame images per locale, when you have them
+├── ref/              competitor reference captures: <competitor>/<landing|store|onboarding|product>/
+└── book/             the two pages, generated         (gitignored)
+```
+
+It asks only the questions your file does not answer yet, saves after every answer, downloads the competitors'
+App Store listings, captures their public pages (`competitors[].url`) for Reference, takes pictures of your screen
+designs, builds both pages and prints where they are. A competitor
+with `app_store_id: ""` is answered as not on the App Store: no search, and one line saying so in the compare-book.
+A competitor with no id is searched by name; fetch prints the proposed match, its store URL and the other candidates, uses the
+match only for that run's gitignored store cache, and never writes it into `appbook.yaml`. Write the id there only after the person confirms it.
+Run it again any time: it redoes only what changed. `appbook path/to/appbook.yaml` still works with an explicit file.
+
+## Try the demo
+
+```sh
+git clone git@github.com:kirmalyshev/appbook.git && appbook appbook/examples/mealmark/product/appbook/appbook.yaml
+```
+
+It builds both pages for a sample calorie-tracking app into `appbook/examples/mealmark/product/appbook/book/`.
+
+## The design book's six parts
+
+`parts:` in `appbook.yaml` says which parts exist and where their files are. A part set to `false` (or answered `-` in the interview) is skipped; its radio and pane do not render.
+
+When a part is absent, appbook detects the product kind (`ios`, `android`, `mac`, `desktop`, `web`, or `idea`) from the cached App Store lookup for `app.app_store_id` and the landing HTML cached beside the landing captures. App Store/Play links select mobile, Mac/Windows download links select mac/desktop, sign-in or an `app.` subdomain with no downloads selects web, and no store id or landing URL is an idea. When those signals are absent, an already answered mobile, desktop, or web part is the weaker fallback evidence. Detection fills only absent parts; an explicit part object or `false` always wins, and nothing is written back to `appbook.yaml`. A full run prints one line such as `kind: mac (Download for Mac link on forthtap.com); parts: desktop, landing, reference`. A selected part with no content yet renders one note naming the `parts.<x>` field to fill, rather than a missing-board pane.
+
+```yaml
+parts:
+  brand:
+    icons:
+      - file: assets/icon.svg
+        label: Light       # optional; the file name is the fallback label
+  links:
+    Direction: direction.html
+  landing:
+    url:                         # full-page captures at 390/1280; one URL or a list
+      - https://example.com
+      - https://example.com/help.html
+    assets: [assets/icon.svg, assets/favicon.png]
+  mobile:
+    shots: renders/boards/**/*.jpg   # optional existing board renders; appbook thumbs renders the rest
+    now: live/*.jpg                    # optional live captures; <locale>-<board>.jpg names a locale capture
+    sections:
+      - section: Onboarding
+        boards: boards/onboarding-*.html
+        steps:             # optional flow order; rows are numbered 1 · …
+          - title: Welcome
+            boards: boards/onboarding-1-welcome.html
+          - title: Goal
+            boards: boards/onboarding-2-goal.html
+      - section: Paywall
+        boards: [boards/paywall*.html]
+    flows:                       # optional multi-board rows; section places one under its h2
+      - title: Welcome → paywall
+        section: Paywall
+        heading: Onboarding → the paywall
+        boards: [boards/onboarding-1-welcome.html, boards/paywall.html]
+  web:
+    map: web-map.json            # rows of {now,target,screen,state,width,note}
+    base: .                      # what target paths in the map are relative to
+    now: web-shots/*.jpg
+    sections:
+      - section: Home
+        screens: [home]
+  desktop:                       # same shape as mobile, rendered wide; boards may also be images
+    sections:
+      - section: Editor
+        boards: [boards/desktop-*.html, desktop-shots/*.jpg, https://example.com/editor.jpg]
+  store:
+    frames: store-frames/{locale}/*.jpg
+    dirs: {en: en-US, de: de-DE} # locale code → folder name, when they differ
+    unlisted: []                 # locales designed but not live in a store yet
+    play: [store-frames/play/feature-graphic.jpg, store-frames/play/icon-512.png]
+  reference: {}                  # competitors' capture folders + competitors[].url public pages
+```
+
+For landing captures you already have, use `shots: landing/*.jpg` instead of `url`. The Mobile and Web parts share section names where the product does. Locale variants are files whose stem ends in `-<locale>` (`paywall-de.html`); under one locale the book prefers its variant and marks the default when it falls back. A section's optional `steps` list orders its rows in flow order and numbers them (`1 · Welcome`); a step may point at boards outside the section's own glob. Desktop sections accept local jpg/png/webp images beside HTML boards; an http(s) image URL is downloaded once by `appbook thumbs` into `book/shots/desktop/<section>/<file name>`, and a failed download is logged without failing the run. The Web part renders every map row as Now → Target, and a configured section with no web tile says so instead of rendering an empty gap. Store sections use native locale names in their jump nav and headings; `unlisted` adds “no store listing yet” without hiding the designed frames. Reference groups `competitors[].captures` by competitor, then Landing, App Store and Application. `competitors[].url` is one public page or a list (homepage, pricing); `appbook thumbs` captures each full-page at 390/1280 into `book/shots/reference/<competitor>/` and the Reference part shows them under Landing by page name. A failed public page is logged and skipped, never fatal. The reserved `captures.beside` object pairs a competitor capture with the board it informed (`boards/paywall: ref/nutrifaux/paywall.jpg`) and renders it beside that board. Every h2/h3/h4 section is collapsible in the generated page.
+
+## One step at a time
+
+Each of these takes the same optional `path/to/appbook.yaml` (default: the project's folder, as above):
+
+```sh
+appbook interview   # ask what is missing
+appbook missing     # list what is still unanswered
+appbook fetch       # download the competitors' App Store listings and latest reviews, one folder per country (--refresh: again)
+appbook thumbs      # take pictures of changed screen designs, landing URLs and competitor public pages
+appbook build       # write the two pages
+```
+
+## In Claude Code
+
+```sh
+appbook skill
+```
+
+links the appbook skill into `~/.claude/skills/appbook`. Then ask Claude for "an appbook for my app" and it runs
+the interview in conversation as a grill (with `/grill-me`, or its own five-line version of it): numbered rounds of
+questions, each with a recommended answer, facts looked up for you, `appbook.yaml` saved after every round, so a second
+session asks only what is left. For every competitor it also asks where to find their store page, screens,
+ads, reviews and pricing. If something else is already at that path, `appbook skill` stops and leaves it alone.

@@ -1,0 +1,94 @@
+---
+name: appbook
+description: Grill the person about an App Store app (competitors and where to find info about them, the App Store market, the visual direction) into appbook.yaml, then build a compare-book (competitors side by side) and a design-book (six filterable app parts: Landing, Mobile, Web, Desktop, Store, Reference). USE WHEN appbook, compare-book, design-book, competitor book, "research my competitors for the App Store", "build a design book for my app". NOT FOR writing the boards themselves or App Store listing copy.
+---
+
+# appbook
+
+The CLI is `appbook` (installed with `cargo install --git ssh://git@github.com/kirmalyshev/appbook.git`; this skill is linked by `appbook skill`).
+`appbook <yaml>` alone runs the whole flow below in the terminal. Every answer lives in ONE file,
+`appbook.yaml`, in the person's own project.
+**Run from inside that project** (the CLI takes the git toplevel of the cwd, or `--project <dir>`); the checkpoint is
+`<project>/product/appbook/appbook.yaml`. The first run asks where it lives, recommending that default (`--dir <path>`,
+relative to the project, overrides); later runs find it again with no arguments. Everything about the product lives
+under that folder, never in the appbook repo or a global file; the CLI refuses to write inside appbook itself (exit 2).
+```
+product/appbook/  appbook.yaml · store/<competitor>/<cc>/ (fetched, one folder per country) · screens/<competitor>/<topic>/ (own captures)
+                  creatives/<competitor>/ · boards/ · book/ (generated; book/ and store/ are gitignored)
+```
+An explicit `<yaml>` path still works in every command below, and then everything sits next to that file.
+
+## 1. Grill, only what is missing
+
+Run the interview as a **grill**. If the `/grill-me` (`grilling`) skill is installed, follow it. If not, follow this:
+the questions are a **design tree**; work it in **rounds**. The **frontier** is every question whose prerequisites are
+settled. Each round, ask the whole frontier at once: number the questions (`❓ **Q1** - **title**: body`), give each a
+`➡️` recommended answer, wait for the answers, recompute the frontier, repeat. Facts are your job: look them up
+before asking (below), put only decisions to the person. Done when the frontier is empty and the person confirms.
+
+**The checkpoint is `appbook.yaml`.** Save every answer after each round. To start or resume, run
+`appbook missing <yaml>` (unanswered keys, one a line, exit 0 when none): the frontier is those keys, minus any whose
+prerequisite is still open. Detection is already applied there: parts the product kind excludes (for example Mobile
+and Store for a web-only product) are not in the frontier. A resumed session asks only what is left. The CLI
+`appbook interview <yaml>` asks the same questions one at a time; it is the fallback (`-` answers "none", blank skips).
+
+The tree, each node with what to look up first and the recommended answer:
+
+1. **App and market** (`app.*`, `market.*`, `direction.*`). Recommend from the repo (README, product docs) before asking.
+   Countries and category gate the store lookups below, so ask them first. `market.locales` (right after countries) is the
+   languages the app ships, first is the default; `-` means one language. A board file `<name>-<locale>.html` is that locale's
+   variant, any other board the default's; both books get a Country / Locale filter only when there are two or more.
+2. **Competitor list** (`discovery`, `competitors`). Search the App Store for the app's keywords in each
+   `market.countries`, read "You might also like" on each hit, read the category top charts per country; add names
+   the person already has. Recommend the 3–5 apps that recur. `discovery` records how the list was found.
+3. **WHERE branches, per competitor** (`competitors.<i>.sources.<kind>`; ask all competitors' branches in one round):
+   - `store`: Apple lookup per country in `market.countries` (`appbook fetch` does it); recommend the store page URLs.
+   - `screens`: store screenshots (fetched), the person's own captures, onboarding and paywall recordings: where
+     they live and who records them. Captured folders also go under `captures:` named like the app's sections.
+   - `creatives`: Meta Ad Library, TikTok Creative Center, Apple Ads, Google Ads Transparency Center, YouTube. Per
+     competitor, recommend the query or URL for each (e.g. the Ad Library search URL with the app's name). Ask the
+     person to screenshot the ads worth keeping into `creatives/<competitor>/` (file names free); the compare-book shows
+     them as a strip, and always adds a Meta Ad Library search per country by the app's name.
+   - `reviews`: `appbook fetch` already reads the latest App Store reviews per country; ask only what to look for in
+     them (complaints, praised features).
+   - `pricing`: the store IAP list, paywall captures, web checkout.
+   Record WHERE only; do not scrape ad libraries, and do not copy reviews by hand (fetch reads them). A branch known to be empty is `[]` and counts as answered.
+   An old flat `sources: [..]` list still loads and counts as answering every branch.
+4. **Per competitor facts** (`url`, `prices`, `claims`, `captures`): `appbook fetch <yaml>` first, then recommend the store
+   claims and prices it found; ask only what the person has seen elsewhere. `url` is the competitor's public pages
+   (homepage, pricing, `;` separates them); recommend them from their site or store page. `appbook thumbs` captures them
+   full-page at phone and desktop width into Reference; `-` means none.
+5. **Visual direction and parts** (`direction.*`, `parts.*`): references, mood, colours as hex, typeface, what to
+   avoid; then the design-book parts detection selected. Appbook detects the kind from the own App Store lookup and
+   landing HTML (store links, Mac/Windows downloads, sign-in/`app.` web signals), prints it as `kind: ...; parts: ...`,
+   and never writes the detection back to yaml. An explicit `parts.<x>` object or `false` is the override. Ask each
+   selected `parts.<part>` only when its files are not already answered:
+   - `landing`: a glob of landing captures (`landing/*.jpg`) or one or more landing URLs, separated by `;` (`https://example.com; https://example.com/help`); each URL is captured full-page at phone and desktop width. Assets may be committed image files.
+   - `mobile`: sections as `Section=glob; Section=glob`; optional `steps` in yaml for an ordered, numbered flow (`title`, `boards`) and optional `flows` for multi-board rows (`section`, `heading`, `title`, `boards`).
+   - `web`: `map=web-map.json` for Now → Target rows (`{now,target,screen,state,width,note}`), plus the sections' screen names; ordered onboarding `steps` may be repeated here.
+   - `desktop`: sections as `Section=glob; Section=glob`, the same shape as `mobile` (`steps`, `flows`), rendered wide for Mac and Windows screens; the glob/list may also name local jpg/png/webp images or http(s) image URLs, downloaded once into the book output.
+   - `store`: a frame glob with `{locale}` (`store-frames/{locale}/*.jpg`), `dirs` when folder names differ from locale codes, `unlisted` locales when frames exist before the store listing does, and optional Play assets.
+   - `reference`: `yes` when `competitors[].captures` has `landing`, `store`, `onboarding` or `product` folders or `competitors[].url` has public pages to capture; the reserved `captures.beside` mapping (board path or stem → capture) places a competitor capture beside the board it informed.
+   `-` skips a part. Legacy `screens:` still becomes the Mobile part when `parts.mobile` is absent.
+
+Never invent a price, a claim or an id. Known to be unknown is an empty value (`prices: []`, `app_store_id: ""`): it
+counts as answered. Absent means not asked yet. Saving rewrites the whole file, so comments in appbook.yaml do not
+survive. Schema: `src/spec.rs` `Spec`; the demo `examples/mealmark/product/appbook/appbook.yaml` is a full example.
+
+## 2. Fetch, then build
+
+`appbook fetch <yaml>` pulls every competitor's App Store listing (icon, screenshots, price, rating, description) and its latest reviews (`reviews.json`, up to 50)
+from Apple's public lookup API into `store/<slug>/<cc>/` next to appbook.yaml, one folder per country in `market.countries`
+(a country without the app, is one failed line, the rest still fetch; the table row reads the first country). An old
+`store/<slug>/meta.json` is not read: run `appbook fetch --refresh` once. A competitor whose id is absent is searched by name; the printed proposal
+(name, title, seller, id, store URL) and candidates are used for that run only, and fetch never writes them to appbook.yaml. Read the proposal to the
+person and ask `Is this <title> by <seller>? (y / id / -)`: `y` writes the proposed id, an id or store URL writes that id, `-` writes `app_store_id: ""`,
+and blank leaves it unanswered. Until one is written, `appbook missing` keeps naming `competitors.<i>.app_store_id`. `app_store_id: ""` means not on the App Store:
+no search, no failure, and the compare-book says so once per section rather than per country. `--refresh` fetches again.
+
+`appbook build <yaml>` writes `book/compare.html` and the six-part `book/design.html` next to appbook.yaml (the folder's own .gitignore
+already lists book/ and store/). Then `appbook thumbs <yaml>` captures every board the design book shows that is
+missing or stale, plus every landing URL and competitor `url`, in one Chromium (it installs Chromium itself on first run); run it again
+after a board changes, it renders only what moved. A competitor page that blocks or fails is logged with the competitor
+and URL and skipped without failing the run. Open both, take a screenshot of each, and show the person; say what is still missing
+from `appbook missing` rather than calling the books done.

@@ -1,0 +1,2649 @@
+use crate::detect::detect;
+use crate::spec::{
+    countries, get, http_url, not_on_store, opt_string, slug, string_list, value_string, yaml_key,
+    Spec,
+};
+use serde_norway::{Mapping, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use url::Url;
+
+trait JoinSep: Iterator<Item = String> + Sized {
+    fn join(self, sep: &str) -> String {
+        self.collect::<Vec<_>>().join(sep)
+    }
+}
+impl<I: Iterator<Item = String>> JoinSep for I {}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct StoreMeta {
+    pub id: String,
+    pub name: String,
+    pub seller: Option<String>,
+    pub icon: Option<String>,
+    pub url: Option<String>,
+    pub price: Option<String>,
+    pub rating: Option<f64>,
+    pub ratings: Option<u64>,
+    pub genre: Option<String>,
+    pub description: Option<String>,
+    pub kind: Option<String>,
+    pub screenshots: Vec<String>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Review {
+    pub rating: u8,
+    pub title: String,
+    pub body: String,
+    pub date: String,
+    pub version: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Board {
+    pub section: String,
+    pub file: PathBuf,
+    pub href: String,
+    pub shot: String,
+    pub w: u32,
+    pub h: u32,
+    pub locale: Option<String>,
+}
+
+pub const PHONE_SIZE: (u32, u32) = (390, 844);
+pub const WEB_SIZE: (u32, u32) = (1280, 800);
+
+pub fn e(s: impl AsRef<str>) -> String {
+    s.as_ref()
+        .chars()
+        .map(|c| match c {
+            '&' => "&#38;".to_string(),
+            '<' => "&#60;".to_string(),
+            '>' => "&#62;".to_string(),
+            '"' => "&#34;".to_string(),
+            '\'' => "&#39;".to_string(),
+            _ => c.to_string(),
+        })
+        .collect()
+}
+
+pub fn book_dir(dir: &Path) -> PathBuf {
+    dir.join("book")
+}
+pub fn store_dir(dir: &Path) -> PathBuf {
+    dir.join("store")
+}
+
+fn encode_segment(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes() {
+        let c = *b as char;
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~') {
+            out.push(c);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+pub fn url(rel: &str) -> String {
+    let u = rel
+        .split(['/', '\\'])
+        .map(encode_segment)
+        .collect::<Vec<_>>()
+        .join("/");
+    if u.starts_with('.') {
+        u
+    } else {
+        format!("./{u}")
+    }
+}
+
+fn href(r: &str) -> String {
+    if http_url(r) {
+        r.to_string()
+    } else {
+        url(r)
+    }
+}
+
+fn canonicalish(path: &Path) -> PathBuf {
+    if let Ok(path) = path.canonicalize() {
+        return path;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => canonicalish(parent).join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
+pub fn relative_path(from_dir: &Path, to: &Path) -> String {
+    let from = canonicalish(from_dir);
+    let to_c = canonicalish(to);
+    let a: Vec<_> = from.components().collect();
+    let b: Vec<_> = to_c.components().collect();
+    let mut i = 0;
+    while i < a.len() && i < b.len() && a[i] == b[i] {
+        i += 1;
+    }
+    let mut parts = Vec::new();
+    for _ in i..a.len() {
+        parts.push("..".to_string());
+    }
+    for c in &b[i..] {
+        if let Component::Normal(x) = c {
+            parts.push(x.to_string_lossy().to_string());
+        } else if i == 0 {
+            parts.push(c.as_os_str().to_string_lossy().to_string());
+        }
+    }
+    parts.join("/")
+}
+
+fn rel(dir: &Path, file: &Path) -> String {
+    relative_path(dir, file)
+}
+
+fn prop<'a>(v: Option<&'a Value>, key: &str) -> Option<&'a Value> {
+    v.and_then(Value::as_mapping)
+        .and_then(|m| m.get(yaml_key(key)))
+}
+
+fn obj(v: Option<&Value>) -> Option<&Mapping> {
+    v.and_then(Value::as_mapping)
+}
+
+fn part_obj<'a>(s: &'a Spec, key: &str) -> Option<&'a Mapping> {
+    match get(s, &format!("parts.{key}")) {
+        Some(Value::Mapping(m)) => Some(m),
+        _ => None,
+    }
+}
+
+fn listify(v: Option<&Value>) -> Vec<String> {
+    string_list(v)
+}
+
+fn media_file(f: &Path) -> bool {
+    f.extension()
+        .and_then(|x| x.to_str())
+        .map(|x| {
+            matches!(
+                x.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif" | "avif" | "svg" | "ico"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn image_file(f: &Path) -> bool {
+    f.extension()
+        .and_then(|x| x.to_str())
+        .map(|x| {
+            matches!(
+                x.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif" | "avif"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn html_file(f: &Path) -> bool {
+    f.extension()
+        .and_then(|x| x.to_str())
+        .map(|x| matches!(x.to_ascii_lowercase().as_str(), "html" | "htm"))
+        .unwrap_or(false)
+}
+
+pub fn tree(abs: &Path, images_only: bool) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if !abs.is_dir() {
+        return out;
+    }
+    fn walk(d: &Path, images_only: bool, out: &mut Vec<PathBuf>) {
+        let mut entries: Vec<_> = fs::read_dir(d).into_iter().flatten().flatten().collect();
+        entries.sort_by_key(|x| x.file_name());
+        for x in entries {
+            let p = x.path();
+            if p.is_dir() {
+                walk(&p, images_only, out);
+            } else if !images_only || media_file(&p) {
+                out.push(p);
+            }
+        }
+    }
+    walk(abs, images_only, &mut out);
+    out.sort();
+    out
+}
+
+pub fn scan_files(dir: &Path, input: Option<&Value>, images_only: bool) -> Vec<PathBuf> {
+    let mut out = Vec::<PathBuf>::new();
+    for raw in listify(input) {
+        if raw.trim().is_empty() || http_url(&raw) {
+            continue;
+        }
+        let abs = dir.join(&raw);
+        let plain = !raw
+            .chars()
+            .any(|c| matches!(c, '*' | '?' | '{' | '}' | '[' | ']'));
+        let mut files = if plain && abs.is_dir() {
+            tree(&abs, images_only)
+        } else if plain && abs.exists() {
+            vec![abs]
+        } else {
+            let pat = dir.join(&raw).to_string_lossy().to_string();
+            glob::glob(&pat)
+                .map(|xs| xs.flatten().collect())
+                .unwrap_or_default()
+        };
+        if images_only {
+            files.retain(|f| media_file(f));
+        }
+        for f in files {
+            if !out.contains(&f) {
+                out.push(f);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn images(abs: &Path) -> Vec<PathBuf> {
+    if !abs.is_dir() {
+        return vec![];
+    }
+    let mut out: Vec<PathBuf> = fs::read_dir(abs)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|x| x.path())
+        .filter(|p| p.is_file() && image_file(p))
+        .collect();
+    out.sort();
+    out
+}
+
+pub fn store_meta(dir: &Path, name: &str, cc: &str) -> Option<StoreMeta> {
+    serde_json::from_str(
+        &fs::read_to_string(store_dir(dir).join(slug(name)).join(cc).join("meta.json")).ok()?,
+    )
+    .ok()
+}
+
+pub fn reviews(dir: &Path, name: &str, cc: &str) -> Option<Vec<Review>> {
+    serde_json::from_str(
+        &fs::read_to_string(
+            store_dir(dir)
+                .join(slug(name))
+                .join(cc)
+                .join("reviews.json"),
+        )
+        .ok()?,
+    )
+    .ok()
+}
+
+fn norm_stem(f: &Path) -> String {
+    f.file_stem()
+        .and_then(|x| x.to_str())
+        .unwrap_or_default()
+        .to_lowercase()
+}
+
+fn strip_width(f: &Path) -> String {
+    regex::Regex::new(r"-(?:390|1280|1440)$")
+        .unwrap()
+        .replace(&norm_stem(f), "")
+        .to_string()
+}
+
+fn locale_variant(file: &Path, locales: &[String]) -> Option<String> {
+    let stem = norm_stem(file);
+    let mut ls: Vec<&String> = locales.iter().collect();
+    ls.sort_by_key(|x| std::cmp::Reverse(x.len()));
+    for l in ls {
+        if stem.ends_with(&format!("-{}", l.to_lowercase())) {
+            return Some(l.clone());
+        }
+    }
+    None
+}
+
+fn logical_key(dir: &Path, file: &Path, locales: &[String]) -> String {
+    let mut key = rel(dir, file);
+    if let Some(pos) = key.rfind('.') {
+        key.truncate(pos);
+    }
+    if let Some(loc) = locale_variant(file, locales) {
+        let suffix = format!("-{}", loc);
+        if key.to_lowercase().ends_with(&suffix.to_lowercase()) {
+            key.truncate(key.len().saturating_sub(suffix.len()));
+        }
+    }
+    key
+}
+
+fn phone_board_file(file: &Path) -> bool {
+    let x = file.to_string_lossy().replace('\\', "/");
+    x.contains("/phone/")
+        || x.contains("/ios/")
+        || regex::Regex::new(r"(?:^|-)390|narrow")
+            .unwrap()
+            .is_match(&x.rsplit('/').next().unwrap_or("").to_lowercase())
+}
+
+pub fn boards(s: &Spec, dir: &Path) -> Vec<Board> {
+    let out = book_dir(dir);
+    let locales = string_list(get(s, "market.locales"));
+    let mut all = Vec::new();
+    fn push_board(
+        out: &Path,
+        dir: &Path,
+        locales: &[String],
+        all: &mut Vec<Board>,
+        section: &str,
+        file: PathBuf,
+        size: &str,
+    ) {
+        let (w, h) = if size == "web" { WEB_SIZE } else { PHONE_SIZE };
+        let relpath = rel(dir, &file).replace('\\', "/");
+        let mut stem = relpath.clone();
+        for ext in [".html", ".htm"] {
+            if stem.to_lowercase().ends_with(ext) {
+                stem.truncate(stem.len() - ext.len());
+            }
+        }
+        stem = stem.replace("../", "_up/");
+        let loc = locale_variant(&file, locales).or_else(|| locales.first().cloned());
+        all.push(Board {
+            section: section.into(),
+            href: url(&relative_path(out, &file)),
+            shot: format!("shots/{stem}-{w}.jpg"),
+            file,
+            w,
+            h,
+            locale: loc,
+        });
+    }
+    if let Some(screens) = get(s, "screens").and_then(Value::as_sequence) {
+        for sc in screens {
+            let section = opt_string(prop(Some(sc), "section")).unwrap_or_else(|| "Section".into());
+            let size = opt_string(prop(Some(sc), "size")).unwrap_or_else(|| "phone".into());
+            for f in scan_files(dir, prop(Some(sc), "boards"), false)
+                .into_iter()
+                .filter(|f| html_file(f))
+            {
+                push_board(&out, dir, &locales, &mut all, &section, f, &size);
+            }
+        }
+    }
+    let add_book = |book: Option<&Mapping>, fallback: &str, all: &mut Vec<Board>| {
+        if let Some(book) = book {
+            if let Some(sections) = book.get(yaml_key("sections")).and_then(Value::as_sequence) {
+                for sc in sections {
+                    let section =
+                        opt_string(prop(Some(sc), "section")).unwrap_or_else(|| "Section".into());
+                    let size =
+                        opt_string(prop(Some(sc), "size")).unwrap_or_else(|| fallback.into());
+                    for f in scan_files(dir, prop(Some(sc), "boards"), false)
+                        .into_iter()
+                        .filter(|f| html_file(f))
+                    {
+                        push_board(&out, dir, &locales, all, &section, f, &size);
+                    }
+                }
+            }
+            if let Some(flows) = book.get(yaml_key("flows")).and_then(Value::as_sequence) {
+                for fl in flows {
+                    for raw in listify(prop(Some(fl), "boards")) {
+                        let file = dir.join(raw);
+                        if file.exists() && html_file(&file) {
+                            push_board(&out, dir, &locales, all, "Flow", file, fallback);
+                        }
+                    }
+                }
+            }
+        }
+    };
+    add_book(part_obj(s, "mobile"), "phone", &mut all);
+    add_book(part_obj(s, "desktop"), "web", &mut all);
+    add_book(part_obj(s, "web"), "web", &mut all);
+    if let Some(web) = part_obj(s, "web") {
+        if let Some(map_path) = opt_string(web.get(yaml_key("map"))) {
+            let mp = dir.join(&map_path);
+            if let Ok(rows) = serde_json::from_str::<Vec<serde_json::Value>>(
+                &fs::read_to_string(&mp).unwrap_or_default(),
+            ) {
+                let base = opt_string(web.get(yaml_key("base")))
+                    .map(|b| dir.join(b))
+                    .unwrap_or_else(|| mp.parent().unwrap_or(dir).to_path_buf());
+                for row in rows {
+                    if let Some(target) = row.get("target").and_then(|x| x.as_str()) {
+                        let file = base.join(target);
+                        if file.exists() && html_file(&file) {
+                            let width =
+                                row.get("width").and_then(|x| x.as_u64()).unwrap_or(1280) as u32;
+                            let size = if width <= 500 || phone_board_file(&file) {
+                                "phone"
+                            } else {
+                                "web"
+                            };
+                            push_board(&out, dir, &locales, &mut all, "Web", file, size);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    all.into_iter()
+        .filter(|b| seen.insert(format!("{}\0{}", b.file.display(), b.w)))
+        .collect()
+}
+
+fn filter(name: &str, label: &str, opts: &[(String, String)], on: &str) -> String {
+    if opts.len() < 2 {
+        return String::new();
+    }
+    let mut all = opts.to_vec();
+    all.push((String::new(), "All".into()));
+    let inputs = all
+        .iter()
+        .map(|(v, t)| {
+            format!(
+                "<label><input type=\"radio\" name=\"{name}\" value=\"{}\"{}> {}</label>",
+                e(v),
+                if v == on { " checked" } else { "" },
+                e(t)
+            )
+        })
+        .join("");
+    format!("<form class=\"flt\" data-flt=\"{name}\">{label}: {inputs}</form><script>(function(){{var f=document.querySelector('[data-flt=\"{name}\"]');function go(){{var v=f.querySelector(\":checked\").value;document.querySelectorAll(\"[data-{name}]\").forEach(function(x){{x.hidden=v!==\"\"&&(x.dataset.over!==undefined?(\" \"+x.dataset.over+\" \").indexOf(\" \"+v+\" \")>=0:x.dataset.{name}!==v)}})}}f.addEventListener(\"change\",go);document.addEventListener(\"DOMContentLoaded\",go)}})()</script>")
+}
+
+const CSS: &str = r#":root{--bg:#FFFFFF;--surface:#fff;--ink:#171717;--muted:#6B7280;--hair:#E5E5E5;--accent:#404040;--s:.46}
+@media (prefers-color-scheme:dark){:root{--bg:#101214;--surface:#191C1F;--ink:#F2F2EF;--muted:#A4A8AD;--hair:#2A2E33;--accent:#D4D4D4;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:400 15px/1.5 system-ui,sans-serif}
+.wrap{max-width:1240px;margin:0 auto;padding:28px 16px 80px}h1{font-size:30px;letter-spacing:-.02em;margin:0}
+.lede,.note{color:var(--muted);max-width:75ch}.nav{position:sticky;top:0;z-index:5;background:var(--bg);display:flex;flex-wrap:wrap;gap:6px 16px;padding:12px 0;border-bottom:1px solid var(--hair);font-size:13px;font-weight:600}
+.nav a{color:var(--accent);text-decoration:none}h2{font-size:22px;margin:40px 0 4px;padding-top:8px;border-top:1px solid var(--hair)}h3{font-size:14px;margin:22px 0 0}h4{font-size:13px;margin:12px 0 0;color:var(--muted)}
+.fs{display:flex;gap:16px;flex-wrap:wrap;margin-top:12px;align-items:flex-start}figure{margin:0}figcaption{margin-top:6px;font-size:12px;color:var(--muted);max-width:200px;overflow-wrap:anywhere}
+.strip{display:flex;gap:10px;overflow-x:auto;padding-bottom:6px;margin-top:8px}.strip img{height:360px;border-radius:12px;border:1px solid var(--hair);display:block}.strip a{flex:none}
+.row{margin-top:18px}.row h3{margin:0}.none{color:var(--muted);font-size:13px}
+.tn{position:relative;overflow:hidden;border-radius:14px;border:1px solid var(--hair);background:var(--surface)}.tn img{display:block;max-width:none;position:relative;transform:scale(var(--s));transform-origin:0 0}
+.tn .nc{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:10px;font-size:12px;color:var(--muted)}.tn:has(>img) .nc{visibility:hidden}.tn a{position:absolute;inset:0}.tn:hover{outline:2px solid var(--accent)}
+.web{--s:.35}table{border-collapse:collapse;width:100%;margin-top:12px;font-size:13px}td,th{border-top:1px solid var(--hair);padding:10px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
+td img.icon{width:56px;height:56px;border-radius:13px;border:1px solid var(--hair)}ul.t{margin:0;padding-left:16px}
+.sw{display:flex;gap:12px;flex-wrap:wrap;margin-top:12px}.sw div{width:96px;font-size:12px;color:var(--muted)}.sw i{display:block;height:64px;border-radius:12px;border:1px solid var(--hair);margin-bottom:4px}
+.chips{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}.chips span,.chips a{border:1px solid var(--hair);border-radius:999px;padding:4px 12px;font-size:13px;background:var(--surface)}.chips a{color:var(--accent);text-decoration:none}
+.type{font-size:40px;line-height:1.15;margin-top:10px}
+[hidden]{display:none!important}.flt{display:flex;gap:14px;flex-wrap:wrap;margin-top:12px;font-size:13px;font-weight:600}.flt label{cursor:pointer}"#;
+
+fn page(title: &str, nav: &[(&str, &str)], body: String) -> String {
+    let n = nav
+        .iter()
+        .map(|(id, t)| {
+            format!(
+                "<a href=\"{}\">{}</a>",
+                if id.contains('.') {
+                    id.to_string()
+                } else {
+                    format!("#{id}")
+                },
+                e(t)
+            )
+        })
+        .join("");
+    let body = body.replace("<!--nav-->", &format!("<div class=\"nav\">{n}</div>"));
+    format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><style>{CSS}</style></head><body><div class=\"wrap\">{body}</div></body></html>\n", e(title))
+}
+
+fn strip(files: &[PathBuf], from: &Path, alt: &str) -> String {
+    if files.is_empty() {
+        return String::new();
+    }
+    let imgs = files
+        .iter()
+        .map(|f| {
+            let r = e(url(&relative_path(from, f)));
+            format!("<a href=\"{r}\" target=\"_blank\"><img src=\"{r}\" loading=\"lazy\" alt=\"{}\"></a>", e(alt))
+        })
+        .join("");
+    format!("<div class=\"strip\">{imgs}</div>")
+}
+
+fn topics(cs: &[Value]) -> Vec<String> {
+    let mut seen = BTreeMap::<String, String>::new();
+    for c in cs {
+        if let Some(caps) = obj(prop(Some(c), "captures")) {
+            for (k, v) in caps {
+                let topic = value_string(k);
+                if topic.trim().eq_ignore_ascii_case("beside") || !v.is_string() {
+                    continue;
+                }
+                seen.entry(topic.trim().to_lowercase()).or_insert(topic);
+            }
+        }
+    }
+    seen.into_values().collect()
+}
+
+fn captures(c: &Value, topic: &str, dir: &Path) -> Vec<PathBuf> {
+    let Some(caps) = obj(prop(Some(c), "captures")) else {
+        return vec![];
+    };
+    for (k, v) in caps {
+        if value_string(k).trim().eq_ignore_ascii_case(topic.trim()) {
+            if let Some(d) = v.as_str() {
+                return images(&dir.join(d));
+            }
+        }
+    }
+    vec![]
+}
+
+fn ul(xs: Option<&Value>, linkify: bool) -> String {
+    let xs = match xs.and_then(Value::as_sequence) {
+        Some(xs) if !xs.is_empty() => xs,
+        _ => return String::new(),
+    };
+    let items = xs
+        .iter()
+        .map(|x| {
+            let text = value_string(x);
+            let inner = if linkify && http_url(&text) {
+                let label = regex::Regex::new(r"^https?://(www\.)?")
+                    .unwrap()
+                    .replace(&text, "")
+                    .to_string();
+                format!(
+                    "<a href=\"{}\" target=\"_blank\">{}</a>",
+                    e(&text),
+                    e(label)
+                )
+            } else {
+                e(text)
+            };
+            format!("<li>{inner}</li>")
+        })
+        .join("");
+    format!("<ul class=\"t\">{items}</ul>")
+}
+
+fn sources_html(c: &Value) -> String {
+    let Some(s) = prop(Some(c), "sources") else {
+        return String::new();
+    };
+    let mut out = String::new();
+    if s.is_sequence() {
+        out.push_str(&ul(Some(s), true));
+    } else if let Some(m) = s.as_mapping() {
+        for (k, v) in m {
+            let body = ul(Some(v), true);
+            if !body.is_empty() {
+                out.push_str(&format!("<b>{}</b>{body}", e(value_string(k))));
+            }
+        }
+    }
+    out
+}
+
+fn review_block(rs: Option<&Vec<Review>>) -> String {
+    let Some(rs) = rs else {
+        return "<p class=\"none\">None yet.</p>".into();
+    };
+    if rs.is_empty() {
+        return "<p class=\"none\">No reviews in this store.</p>".into();
+    }
+    let counts = (1..=5)
+        .rev()
+        .map(|n| format!("{n}★ {}", rs.iter().filter(|r| r.rating == n).count()))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let li = |r: &Review| {
+        format!(
+            "<li><b>{}</b> · {}★<br>{}</li>",
+            e(&r.title),
+            r.rating,
+            e(&r.body)
+        )
+    };
+    let mut low: Vec<_> = rs.iter().filter(|r| r.rating < 5).collect();
+    low.sort_by_key(|r| r.rating);
+    let low = low.into_iter().take(5).map(li).join("");
+    let top = rs.iter().filter(|r| r.rating == 5).take(5).map(li).join("");
+    let mut out = format!("<p class=\"note\">{counts} of {} recent</p>", rs.len());
+    if !low.is_empty() {
+        out.push_str(&format!("<h4>Lowest rated</h4><ul class=\"t\">{low}</ul>"));
+    }
+    if !top.is_empty() {
+        out.push_str(&format!("<h4>Five stars</h4><ul class=\"t\">{top}</ul>"));
+    }
+    out
+}
+
+fn meta_ads(name: &str, cc: &str) -> String {
+    format!("https://www.facebook.com/ads/library/?active_status=all&ad_type=all&country={}&q={}&search_type=keyword_unordered", cc.to_uppercase(), encode_segment(name))
+}
+
+fn creatives_row(c: &Value, ccs: &[String], dir: &Path, out: &Path) -> String {
+    let name = opt_string(prop(Some(c), "name")).unwrap_or_default();
+    let mine = match prop(Some(c), "sources") {
+        Some(Value::Mapping(m)) => listify(m.get(yaml_key("creatives"))),
+        _ => vec![],
+    }
+    .into_iter()
+    .filter(|u| http_url(u))
+    .collect::<Vec<_>>();
+    let files = images(&dir.join("creatives").join(slug(&name)));
+    let chip = |u: &str, t: String, cc: Option<&str>| {
+        format!(
+            "<a href=\"{}\" target=\"_blank\"{}>{}</a>",
+            e(u),
+            cc.map(|cc| format!(" data-country=\"{}\"", e(cc)))
+                .unwrap_or_default(),
+            e(t)
+        )
+    };
+    let mut chips = mine
+        .iter()
+        .map(|u| {
+            chip(
+                u,
+                regex::Regex::new(r"^https?://(www\.)?")
+                    .unwrap()
+                    .replace(u, "")
+                    .to_string(),
+                None,
+            )
+        })
+        .collect::<Vec<_>>();
+    chips.extend(ccs.iter().map(|cc| {
+        chip(
+            &meta_ads(&name, cc),
+            format!(
+                "Meta Ad Library{}",
+                if ccs.len() > 1 {
+                    format!(" · {}", cc.to_uppercase())
+                } else {
+                    String::new()
+                }
+            ),
+            Some(cc),
+        )
+    }));
+    let body = if !files.is_empty() {
+        strip(&files, out, &format!("{name}: creatives"))
+    } else if mine.is_empty() {
+        "<p class=\"none\">None yet.</p>".into()
+    } else {
+        String::new()
+    };
+    format!(
+        "<div class=\"row\"><h3>{}</h3>{body}<div class=\"chips\">{}</div></div>",
+        e(name),
+        chips.join("")
+    )
+}
+
+pub fn compare_book(s: &Spec, dir: &Path) -> String {
+    let out = book_dir(dir);
+    let cs = get(s, "competitors")
+        .and_then(Value::as_sequence)
+        .cloned()
+        .unwrap_or_default();
+    let you = if get(s, "app").is_some() {
+        let mut y = Mapping::new();
+        if let Some(v) = get(s, "app.name") {
+            y.insert(yaml_key("name"), v.clone());
+        } else {
+            y.insert(yaml_key("name"), Value::String("Your app".into()));
+        }
+        if let Some(v) = get(s, "app.app_store_id") {
+            y.insert(yaml_key("app_store_id"), v.clone());
+        }
+        if let Some(v) = get(s, "market.price_points") {
+            y.insert(yaml_key("prices"), v.clone());
+        }
+        Some(Value::Mapping(y))
+    } else {
+        None
+    };
+    let listed_you = you
+        .as_ref()
+        .filter(|y| !not_on_store(y) && opt_string(prop(Some(y), "app_store_id")).is_some());
+    let mut all = Vec::new();
+    if let Some(y) = listed_you {
+        all.push(y.clone());
+    }
+    all.extend(cs.clone());
+    let mut glance = Vec::new();
+    if let Some(y) = &you {
+        glance.push(y.clone());
+    }
+    glance.extend(cs.clone());
+    let ccs = countries(s);
+    let primary = ccs[0].clone();
+    let rows = glance
+        .iter()
+        .map(|c| {
+            let name = opt_string(prop(Some(c), "name")).unwrap_or_else(|| "Your app".into());
+            let st = if not_on_store(c) { None } else { store_meta(dir, &name, &primary) };
+            let icon = st.as_ref().and_then(|x| x.icon.as_ref()).map(|icon| {
+                format!("<img class=\"icon\" src=\"{}\" alt=\"\">", e(url(&format!("../store/{}/{primary}/{icon}", slug(&name)))))
+            }).unwrap_or_default();
+            let rating = st.as_ref().and_then(|x| x.rating).map(|r| format!("{r:.1} ★<br><span class=\"note\">{} ratings</span>", st.as_ref().and_then(|x| x.ratings).unwrap_or(0))).unwrap_or_default();
+            let name_html = st.as_ref().and_then(|x| x.url.as_ref()).map(|u| format!("<a href=\"{}\" target=\"_blank\">{}</a>", e(u), e(&name))).unwrap_or_else(|| e(&name));
+            let is_you = Some(c) == you.as_ref();
+            let about = if is_you { opt_string(get(s, "app.pitch")) } else { st.as_ref().and_then(|x| x.description.as_ref()).and_then(|d| d.lines().next()).map(|x| x.chars().take(200).collect()) };
+            format!(
+                "<tr><td>{icon}</td><td><b>{name_html}</b>{}<br><span class=\"note\">{}</span>{}</td><td>{rating}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                if is_you { " (you)" } else { "" },
+                e(st.as_ref().and_then(|x| x.seller.as_deref()).unwrap_or("")),
+                about.map(|a| format!("<p class=\"note\">{}</p>", e(a))).unwrap_or_default(),
+                e(st.as_ref().and_then(|x| x.price.as_deref()).unwrap_or("")),
+                ul(prop(Some(c), "prices"), false),
+                ul(prop(Some(c), "claims"), false)
+            )
+        })
+        .join("");
+    let category = opt_string(get(s, "market.category")).unwrap_or_default();
+    let audience = opt_string(get(s, "market.audience")).unwrap_or_default();
+    let country_names = string_list(get(s, "market.countries"));
+    let mut body = format!(
+        "<h1>{}: competitors</h1><p class=\"lede\">{}{}{}</p><!--nav-->",
+        e(opt_string(get(s, "app.name")).unwrap_or_else(|| "App".into())),
+        e(category),
+        if country_names.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", e(country_names.join(", ")))
+        },
+        if audience.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", e(audience))
+        }
+    );
+    body.push_str(&filter(
+        "country",
+        "Country",
+        &ccs.iter()
+            .map(|c| (c.clone(), c.to_uppercase()))
+            .collect::<Vec<_>>(),
+        &primary,
+    ));
+    body.push_str("<h2 id=\"glance\">At a glance</h2><table><tr><th></th><th>App</th><th>Rating</th><th>Store price</th><th>Prices seen</th><th>Claims</th></tr>");
+    body.push_str(&rows);
+    body.push_str("</table><h2 id=\"sources\">Where this comes from</h2><p class=\"note\">The WHERE answers in appbook.yaml, by kind.</p>");
+    for c in &all {
+        let name = opt_string(prop(Some(c), "name")).unwrap_or_default();
+        body.push_str(&format!(
+            "<div class=\"row\"><h3>{}</h3>{}</div>",
+            e(&name),
+            {
+                let x = sources_html(c);
+                if x.is_empty() {
+                    "<p class=\"none\">None yet.</p>".into()
+                } else {
+                    x
+                }
+            }
+        ));
+    }
+    body.push_str(&format!("<h2 id=\"store\">Store screenshots</h2><p class=\"note\">The App Store listing in {}, from <code>appbook fetch</code>; the table above reads {}.</p>", e(ccs.iter().map(|c| c.to_uppercase()).collect::<Vec<_>>().join(", ")), e(primary.to_uppercase())));
+    for c in &all {
+        let name = opt_string(prop(Some(c), "name")).unwrap_or_default();
+        if not_on_store(c) {
+            body.push_str(&format!(
+                "<div class=\"row\"><h3>{}</h3><p class=\"none\">Not on the App Store.</p></div>",
+                e(name)
+            ));
+        } else {
+            for cc in &ccs {
+                let files = store_meta(dir, &name, cc)
+                    .map(|m| {
+                        m.screenshots
+                            .iter()
+                            .map(|f| store_dir(dir).join(slug(&name)).join(cc).join(f))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                body.push_str(&format!(
+                    "<div class=\"row\" data-country=\"{}\"><h3>{}{}</h3>{}</div>",
+                    e(cc),
+                    e(&name),
+                    if ccs.len() > 1 {
+                        format!(" · {}", e(cc.to_uppercase()))
+                    } else {
+                        String::new()
+                    },
+                    if files.is_empty() {
+                        "<p class=\"none\">None yet.</p>".into()
+                    } else {
+                        strip(&files, &out, &format!("{name}: store {cc}"))
+                    }
+                ));
+            }
+        }
+    }
+    body.push_str("<h2 id=\"reviews\">Reviews</h2><p class=\"note\">The latest App Store reviews, from <code>appbook fetch</code>: the lowest-rated and the five-star ones, as written.</p>");
+    for c in &all {
+        let name = opt_string(prop(Some(c), "name")).unwrap_or_default();
+        if not_on_store(c) {
+            body.push_str(&format!(
+                "<div class=\"row\"><h3>{}</h3><p class=\"none\">Not on the App Store.</p></div>",
+                e(name)
+            ));
+        } else {
+            for cc in &ccs {
+                body.push_str(&format!(
+                    "<div class=\"row\" data-country=\"{}\"><h3>{}{}</h3>{}</div>",
+                    e(cc),
+                    e(&name),
+                    if ccs.len() > 1 {
+                        format!(" · {}", e(cc.to_uppercase()))
+                    } else {
+                        String::new()
+                    },
+                    review_block(reviews(dir, &name, cc).as_ref())
+                ));
+            }
+        }
+    }
+    body.push_str("<h2 id=\"creatives\">Creatives</h2><p class=\"note\">Ads you saved in <code>creatives/&lt;app&gt;/</code>, the ad libraries' own links from appbook.yaml, and a public Meta Ad Library search by name per country.</p>");
+    for c in &cs {
+        body.push_str(&creatives_row(c, &ccs, dir, &out));
+    }
+    let ts = topics(&cs);
+    for t in &ts {
+        body.push_str(&format!("<h2 id=\"t-{}\">{}</h2><p class=\"note\">Your own captures, from <code>captures</code> in appbook.yaml.</p>", e(slug(t)), e(t)));
+        for c in &all {
+            let name = opt_string(prop(Some(c), "name")).unwrap_or_default();
+            let files = captures(c, t, dir);
+            body.push_str(&format!(
+                "<div class=\"row\"><h3>{}</h3>{}</div>",
+                e(&name),
+                if files.is_empty() {
+                    "<p class=\"none\">None yet.</p>".into()
+                } else {
+                    strip(&files, &out, &format!("{name}: {t}"))
+                }
+            ));
+        }
+    }
+    let mut nav: Vec<(String, String)> = vec![
+        ("glance".into(), "At a glance".into()),
+        ("sources".into(), "Sources".into()),
+        ("store".into(), "Store".into()),
+        ("reviews".into(), "Reviews".into()),
+        ("creatives".into(), "Creatives".into()),
+    ];
+    for t in &ts {
+        nav.push((format!("t-{}", slug(t)), t.clone()));
+    }
+    nav.push(("design.html".into(), "Design book →".into()));
+    let nav_refs: Vec<(&str, &str)> = nav.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    page(
+        &format!(
+            "{}: compare-book",
+            opt_string(get(s, "app.name")).unwrap_or_else(|| "App".into())
+        ),
+        &nav_refs,
+        body,
+    )
+}
+
+// ── the six-part design book ───────────────────────────────────────────────────────────────────────────────
+
+fn titleize(s: &str) -> String {
+    let mut x = regex::Regex::new(r"\.html?$")
+        .unwrap()
+        .replace(s, "")
+        .to_string();
+    x = regex::Regex::new(r"^\d+[-_]")
+        .unwrap()
+        .replace(&x, "")
+        .to_string();
+    x = x.replace(['-', '_'], " ");
+    let x = x.trim();
+    if x.eq_ignore_ascii_case("index") {
+        return "Home".into();
+    }
+    let mut out = String::new();
+    for word in x.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            out.extend(first.to_uppercase());
+            out.push_str(chars.as_str());
+        }
+    }
+    if out.is_empty() {
+        s.to_string()
+    } else {
+        out
+    }
+}
+
+fn file_slug(s: &str) -> String {
+    slug(s).trim_matches('-').to_string()
+}
+fn first_locale(s: &Spec) -> String {
+    string_list(get(s, "market.locales"))
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "en".into())
+}
+
+fn fig(cls: &str, l: &str, k: &str, kinds: &[&str], key: &str, inner: String) -> String {
+    format!(
+        "<figure class=\"{}\" data-l=\"{}\" data-k=\"{}\" data-kinds=\"{}\" data-key=\"{}\">{inner}</figure>",
+        e(cls),
+        e(l),
+        e(k),
+        e(kinds.join(" ")),
+        e(key)
+    )
+}
+
+fn render_for(file: &Path, w: u32, renders: &[PathBuf], dir: &Path) -> (PathBuf, String, bool) {
+    let base = file
+        .file_name()
+        .and_then(|x| x.to_str())
+        .unwrap_or_default()
+        .to_lowercase();
+    let stem = regex::Regex::new(r"\.html?$")
+        .unwrap()
+        .replace(&base, "")
+        .to_string();
+    let candidates: Vec<_> = renders
+        .iter()
+        .filter(|r| {
+            let b = r
+                .file_name()
+                .and_then(|x| x.to_str())
+                .unwrap_or_default()
+                .to_lowercase();
+            b == format!("{base}-{w}.jpg")
+                || b == format!("{stem}-{w}.jpg")
+                || (b.starts_with(&format!("{stem}-")) && b.ends_with(&format!("-{w}.jpg")))
+        })
+        .collect();
+    let parent = file
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|x| x.to_str())
+        .unwrap_or_default()
+        .to_lowercase();
+    let hit = candidates
+        .iter()
+        .find(|r| {
+            r.to_string_lossy()
+                .replace('\\', "/")
+                .to_lowercase()
+                .contains(&format!("/{parent}/"))
+        })
+        .or_else(|| candidates.first());
+    if let Some(hit) = hit {
+        return ((*hit).clone(), String::new(), false);
+    }
+    let mut rel = rel(dir, file).replace('\\', "/");
+    for ext in [".html", ".htm"] {
+        if rel.to_lowercase().ends_with(ext) {
+            rel.truncate(rel.len() - ext.len());
+        }
+    }
+    rel = rel.replace("../", "_up/");
+    (
+        book_dir(dir).join("shots").join(format!("{rel}-{w}.jpg")),
+        format!("shots/{rel}-{w}.jpg"),
+        true,
+    )
+}
+
+fn rel_media(out: &Path, file: &Path) -> String {
+    url(&relative_path(out, file))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn frame_fig(
+    file: &Path,
+    title: &str,
+    w: u32,
+    h: u32,
+    renders: &[PathBuf],
+    dir: &Path,
+    out: &Path,
+    locale: &str,
+    kinds: &[&str],
+    key: &str,
+    label: Option<&str>,
+    caption: Option<&str>,
+    overlay: Option<&Path>,
+) -> String {
+    let phone_target = phone_board_file(file);
+    let rw = if phone_target { 390 } else { w };
+    let rh = if phone_target { 844 } else { h };
+    let (rf, generated_rel, generated) = render_for(file, rw, renders, dir);
+    let src = if generated {
+        url(&generated_rel)
+    } else {
+        rel_media(out, &rf)
+    };
+    let phone = w < 500;
+    let cls = if phone { "b" } else { "wb" };
+    let name = e(title);
+    let over = overlay
+        .map(|ov| {
+            let r = e(rel_media(out, ov));
+            format!("<a class=\"cap\" href=\"{r}\" target=\"_blank\"><img src=\"{r}\" loading=\"lazy\" alt=\"Now\" onerror=\"this.parentNode.remove()\"></a>")
+        })
+        .unwrap_or_default();
+    let img_cls = if !phone && phone_target {
+        " class=\"ph\""
+    } else {
+        ""
+    };
+    let cap = if let Some(label) = label {
+        format!(
+            "<b>{}</b>{}",
+            e(label),
+            caption.map(|c| format!("<br>{}", e(c))).unwrap_or_default()
+        )
+    } else {
+        caption.map(e).unwrap_or_else(|| name.clone())
+    };
+    let inner = format!(
+        "<div class=\"tn\"><span class=\"nc\" aria-hidden=\"true\">{name}<br>not rendered yet: appbook thumbs</span><img src=\"{}\" width=\"{rw}\" height=\"{rh}\" loading=\"lazy\" alt=\"{name}\"{img_cls} onerror=\"this.remove()\"><a href=\"{}\" target=\"_blank\" aria-label=\"Open {name}\"></a>{over}</div><figcaption>{cap}</figcaption>",
+        e(src),
+        e(rel_media(out, file))
+    );
+    fig(
+        cls,
+        locale,
+        kinds.first().copied().unwrap_or("board"),
+        kinds,
+        key,
+        inner,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shot_fig(
+    out: &Path,
+    file: &Path,
+    locale: Option<&str>,
+    kind: &str,
+    kinds: Option<&[&str]>,
+    key: &str,
+    wide: bool,
+    caption: Option<&str>,
+    cls: Option<&str>,
+) -> String {
+    let r = e(rel_media(out, file));
+    let class = cls
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("s {}", if wide { "w" } else { "n" }));
+    let cap = caption.unwrap_or_else(|| file.file_name().and_then(|x| x.to_str()).unwrap_or(""));
+    let inner = format!("<div class=\"sh\"><a href=\"{r}\" target=\"_blank\"><img src=\"{r}\" loading=\"lazy\" alt=\"{}\"></a></div>{}", e(cap), caption.map(|c| format!("<figcaption>{}</figcaption>", e(c))).unwrap_or_default());
+    fig(
+        &class,
+        locale.unwrap_or("*"),
+        kind,
+        kinds.unwrap_or(&[kind]),
+        key,
+        inner,
+    )
+}
+
+#[derive(Clone)]
+struct CaptureIdx {
+    f: PathBuf,
+    n: String,
+    loc: Option<String>,
+}
+
+fn capture_index(files: &[PathBuf], locales: &[String]) -> Vec<CaptureIdx> {
+    files
+        .iter()
+        .map(|f| {
+            let stripped = strip_width(f);
+            let re = regex::Regex::new(r"^([a-z]{2}(?:-[a-z]{2})?)-(.+)$").unwrap();
+            let (raw, n) = re
+                .captures(&stripped)
+                .map(|c| {
+                    (
+                        Some(c.get(1).unwrap().as_str().to_string()),
+                        c.get(2).unwrap().as_str().to_string(),
+                    )
+                })
+                .unwrap_or((None, stripped));
+            let loc = raw.and_then(|r| {
+                locales
+                    .iter()
+                    .find(|l| l.eq_ignore_ascii_case(&r))
+                    .cloned()
+                    .or(Some(r))
+            });
+            CaptureIdx {
+                f: f.clone(),
+                n,
+                loc,
+            }
+        })
+        .collect()
+}
+
+fn capture_matches(idx: &[CaptureIdx], board: &Path) -> Vec<CaptureIdx> {
+    let stem = norm_stem(board);
+    idx.iter()
+        .filter(|x| {
+            !x.n.is_empty()
+                && (x.n == stem
+                    || x.n.ends_with(&format!("-{stem}"))
+                    || stem.ends_with(&format!("-{}", x.n)))
+        })
+        .cloned()
+        .collect()
+}
+
+fn beside_index(s: &Spec, dir: &Path) -> HashMap<String, Vec<(PathBuf, String)>> {
+    let mut out = HashMap::<String, Vec<(PathBuf, String)>>::new();
+    let norm = |x: &str| {
+        regex::Regex::new(r"\.html?$")
+            .unwrap()
+            .replace(&x.replace('\\', "/"), "")
+            .to_lowercase()
+    };
+    for c in get(s, "competitors")
+        .and_then(Value::as_sequence)
+        .cloned()
+        .unwrap_or_default()
+    {
+        let name = opt_string(prop(Some(&c), "name")).unwrap_or_default();
+        let Some(caps) = obj(prop(Some(&c), "captures")) else {
+            continue;
+        };
+        for (k, raw) in caps {
+            if !value_string(k).trim().eq_ignore_ascii_case("beside") {
+                continue;
+            }
+            let Some(pairs) = raw.as_mapping() else {
+                continue;
+            };
+            for (board, input) in pairs {
+                let files = scan_files(dir, Some(input), true);
+                if files.is_empty() {
+                    continue;
+                }
+                let key = norm(&value_string(board));
+                let at = out.entry(key).or_default();
+                for file in files {
+                    at.push((file, name.clone()));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn beside_for(idx: &HashMap<String, Vec<(PathBuf, String)>>, key: &str) -> Vec<(PathBuf, String)> {
+    let clean = key.replace('\\', "/").to_lowercase();
+    let base = clean.rsplit('/').next().unwrap_or(&clean).to_string();
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for k in [clean, base] {
+        if let Some(xs) = idx.get(&k) {
+            for x in xs {
+                if seen.insert(x.0.clone()) {
+                    out.push(x.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn nav_for(prefix: &str, sections: &[String]) -> String {
+    if sections.is_empty() {
+        return String::new();
+    }
+    format!(
+        "<div class=\"nav\">{}</div>",
+        sections
+            .iter()
+            .map(|x| format!("<a href=\"#{prefix}-{}\">{}</a>", file_slug(x), e(x)))
+            .join("")
+    )
+}
+
+#[derive(Clone)]
+struct StepPack {
+    index: usize,
+    title: Option<String>,
+    files: Vec<PathBuf>,
+    key: String,
+}
+
+#[derive(Clone)]
+struct RowBoard {
+    file: PathBuf,
+    locale: String,
+}
+
+#[derive(Clone)]
+struct RowPack {
+    title: String,
+    boards: Vec<RowBoard>,
+}
+
+struct SectionPack {
+    sc: Mapping,
+    rows: BTreeMap<String, RowPack>,
+    steps: Vec<StepPack>,
+    renders: Vec<PathBuf>,
+    now: Vec<CaptureIdx>,
+}
+
+fn section_boards(s: &Spec, dir: &Path, book: &Mapping) -> Vec<SectionPack> {
+    let locales = string_list(get(s, "market.locales"));
+    let dflt = first_locale(s);
+    let superseded: HashSet<String> = listify(book.get(yaml_key("superseded")))
+        .into_iter()
+        .map(|x| x.to_lowercase())
+        .collect();
+    let mut out = Vec::new();
+    for scv in book
+        .get(yaml_key("sections"))
+        .and_then(Value::as_sequence)
+        .cloned()
+        .unwrap_or_default()
+    {
+        let Some(sc) = scv.as_mapping().cloned() else {
+            continue;
+        };
+        let section_name =
+            opt_string(sc.get(yaml_key("section"))).unwrap_or_else(|| "Section".into());
+        let mut flow_files = HashSet::new();
+        for fl in book
+            .get(yaml_key("flows"))
+            .and_then(Value::as_sequence)
+            .cloned()
+            .unwrap_or_default()
+        {
+            let flsec = opt_string(prop(Some(&fl), "section"));
+            if flsec.is_none() || flsec.as_deref() == Some(section_name.as_str()) {
+                for x in listify(prop(Some(&fl), "boards")) {
+                    flow_files.insert(dir.join(x));
+                }
+            }
+        }
+        let mut steps = Vec::new();
+        for (index, st) in sc
+            .get(yaml_key("steps"))
+            .and_then(Value::as_sequence)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+        {
+            let input = if st.is_string() {
+                Some(&st)
+            } else {
+                prop(Some(&st), "boards")
+            };
+            let files = scan_files(dir, input, false)
+                .into_iter()
+                .filter(|f| html_file(f))
+                .collect::<Vec<_>>();
+            let key = files
+                .first()
+                .map(|f| logical_key(dir, f, &locales))
+                .unwrap_or_default();
+            let title = if st.is_mapping() {
+                opt_string(prop(Some(&st), "title"))
+            } else {
+                None
+            };
+            steps.push(StepPack {
+                index,
+                title,
+                files,
+                key,
+            });
+        }
+        let mut files = scan_files(dir, sc.get(yaml_key("boards")), false);
+        for st in &steps {
+            files.extend(st.files.clone());
+        }
+        files.sort();
+        files.dedup();
+        let mut rows = BTreeMap::<String, RowPack>::new();
+        for f in files
+            .into_iter()
+            .filter(|f| html_file(f) && !flow_files.contains(f))
+        {
+            let key = logical_key(dir, &f, &locales);
+            let base = key.rsplit('/').next().unwrap_or(&key).to_lowercase();
+            if superseded.contains(&base) || superseded.contains(&key.to_lowercase()) {
+                continue;
+            }
+            let loc = locale_variant(&f, &locales).unwrap_or_else(|| dflt.clone());
+            let title = titleize(key.rsplit('/').next().unwrap_or(&key));
+            rows.entry(key.clone())
+                .or_insert_with(|| RowPack {
+                    title,
+                    boards: vec![],
+                })
+                .boards
+                .push(RowBoard {
+                    file: f,
+                    locale: loc,
+                });
+        }
+        let renders = scan_files(
+            dir,
+            sc.get(yaml_key("shots"))
+                .or_else(|| book.get(yaml_key("shots"))),
+            true,
+        );
+        let now_files = scan_files(
+            dir,
+            sc.get(yaml_key("now"))
+                .or_else(|| book.get(yaml_key("now"))),
+            true,
+        );
+        out.push(SectionPack {
+            sc,
+            rows,
+            steps,
+            renders,
+            now: capture_index(&now_files, &locales),
+        });
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_section_rows(
+    s: &Spec,
+    dir: &Path,
+    out: &Path,
+    sc: &Mapping,
+    rows: &BTreeMap<String, RowPack>,
+    steps: &[StepPack],
+    renders: &[PathBuf],
+    now: &[CaptureIdx],
+    beside: &HashMap<String, Vec<(PathBuf, String)>>,
+    prefix: &str,
+    only_steps: bool,
+) -> String {
+    let dflt = first_locale(s);
+    let at: HashMap<String, &StepPack> = steps
+        .iter()
+        .filter(|st| !st.key.is_empty())
+        .map(|st| (st.key.clone(), st))
+        .collect();
+    let mut entries: Vec<_> = rows
+        .iter()
+        .filter(|(key, _)| !only_steps || at.contains_key(*key))
+        .collect();
+    entries.sort_by(|(a, _), (b, _)| {
+        let sa = at.get(*a).map(|x| x.index).unwrap_or(10_000);
+        let sb = at.get(*b).map(|x| x.index).unwrap_or(10_000);
+        sa.cmp(&sb).then_with(|| a.cmp(b))
+    });
+    entries
+        .into_iter()
+        .map(|(key, row)| {
+            let step = at.get(key);
+            let row_title = step
+                .map(|st| {
+                    format!(
+                        "{} · {}",
+                        st.index + 1,
+                        st.title.clone().unwrap_or_else(|| row.title.clone())
+                    )
+                })
+                .unwrap_or_else(|| row.title.clone());
+            let mut fs = String::new();
+            let mut sorted = row.boards.clone();
+            sorted.sort_by(|a, b| a.locale.cmp(&b.locale));
+            for (bi, b) in sorted.iter().enumerate() {
+                let phone = opt_string(sc.get(yaml_key("size"))).unwrap_or_else(|| {
+                    if prefix == "m" {
+                        "phone".into()
+                    } else {
+                        "web".into()
+                    }
+                }) != "web";
+                let (w, h) = if phone { PHONE_SIZE } else { WEB_SIZE };
+                let caps = capture_matches(now, &b.file);
+                let over = caps
+                    .iter()
+                    .find(|x| x.loc.clone().unwrap_or_else(|| dflt.clone()) == dflt)
+                    .or_else(|| caps.first())
+                    .map(|x| x.f.clone());
+                let kinds: Vec<&str> = if over.is_some() {
+                    vec!["live", "board"]
+                } else {
+                    vec!["board"]
+                };
+                let caption = if b.locale != dflt {
+                    Some(format!(
+                        "{} · {}",
+                        titleize(key.rsplit('/').next().unwrap_or(key)),
+                        b.locale
+                    ))
+                } else {
+                    None
+                };
+                fs.push_str(&frame_fig(
+                    &b.file,
+                    &titleize(key.rsplit('/').next().unwrap_or(key)),
+                    w,
+                    h,
+                    renders,
+                    dir,
+                    out,
+                    &b.locale,
+                    &kinds,
+                    key,
+                    None,
+                    caption.as_deref(),
+                    over.as_deref(),
+                ));
+                if bi == 0 {
+                    for x in caps.iter().filter(|x| Some(&x.f) != over.as_ref()) {
+                        let loc = x.loc.clone().unwrap_or_else(|| dflt.clone());
+                        fs.push_str(&shot_fig(
+                            out,
+                            &x.f,
+                            Some(&loc),
+                            "live",
+                            None,
+                            &format!("{key}#capture-{}", x.f.display()),
+                            false,
+                            Some(&format!(
+                                "{} · {}",
+                                titleize(key.rsplit('/').next().unwrap_or(key)),
+                                loc.to_uppercase()
+                            )),
+                            None,
+                        ));
+                    }
+                    for (file, caption) in beside_for(beside, key) {
+                        fs.push_str(&shot_fig(
+                            out,
+                            &file,
+                            None,
+                            "ref",
+                            None,
+                            &format!("{key}#beside-{}", file.display()),
+                            false,
+                            Some(&format!(
+                                "{} · {}",
+                                caption,
+                                titleize(file.file_stem().and_then(|x| x.to_str()).unwrap_or(""))
+                            )),
+                            None,
+                        ));
+                    }
+                }
+            }
+            format!(
+                "<div class=\"row\"><h3>{}</h3><div class=\"fs\">{fs}</div></div>",
+                e(row_title)
+            )
+        })
+        .join("")
+}
+
+fn board_rows(s: &Spec, dir: &Path, out: &Path, book: &Mapping, prefix: &str) -> String {
+    let dflt = first_locale(s);
+    let beside = beside_index(s, dir);
+    let secs = section_boards(s, dir, book);
+    let media = if prefix == "d" {
+        desktop_images(s, dir, Some(out))
+    } else {
+        vec![]
+    };
+    let body = secs
+        .iter()
+        .map(|pack| {
+            let section = opt_string(pack.sc.get(yaml_key("section"))).unwrap_or_else(|| "Section".into());
+            let id = format!("{prefix}-{}", file_slug(&section));
+            let rs = render_section_rows(s, dir, out, &pack.sc, &pack.rows, &pack.steps, &pack.renders, &pack.now, &beside, prefix, false);
+            let mut images = String::new();
+            for x in media.iter().filter(|x| x.section == section) {
+                let stem = x.name.rsplit_once('.').map(|x| x.0).unwrap_or(&x.name);
+                images.push_str(&format!(
+                    "<div class=\"row\"><h3>{}</h3><div class=\"fs\">{}</div></div>",
+                    e(titleize(stem)),
+                    shot_fig(out, &x.file, None, "board", None, &format!("desktop-image-{}", x.file.display()), true, Some(&x.name), None)
+                ));
+            }
+            let grid = if !rs.is_empty() || !images.is_empty() { format!("<div class=\"grp\">{rs}{images}</div>") } else { String::new() };
+            let empty = if let Some(boards) = pack.sc.get(yaml_key("boards")) {
+                let text = if boards.is_sequence() { listify(Some(boards)).join(", ") } else { value_string(boards) };
+                format!("No board matches <code>{}</code>.", e(text))
+            } else {
+                "No boards yet: set <code>boards</code> for this section in appbook.yaml.".into()
+            };
+            let flow_list: Vec<Value> = book
+                .get(yaml_key("flows"))
+                .and_then(Value::as_sequence)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|fl| opt_string(prop(Some(fl), "section")).map(|x| x == section).unwrap_or(true))
+                .collect();
+            let mut headings = Vec::<String>::new();
+            for fl in &flow_list {
+                let h = opt_string(prop(Some(fl), "heading")).unwrap_or_default();
+                if !headings.contains(&h) {
+                    headings.push(h);
+                }
+            }
+            let flow_html = headings
+                .iter()
+                .map(|heading| {
+                    let rows_html = flow_list
+                        .iter()
+                        .filter(|fl| opt_string(prop(Some(fl), "heading")).unwrap_or_default() == *heading)
+                        .map(|fl| {
+                            let fs = listify(prop(Some(fl), "boards"))
+                                .iter()
+                                .map(|x| dir.join(x))
+                                .filter(|f| f.exists())
+                                .map(|f| {
+                                    let is_phone = prefix == "m";
+                                    frame_fig(&f, &titleize(f.file_stem().and_then(|x| x.to_str()).unwrap_or("")), if is_phone { 390 } else { 1280 }, if is_phone { 844 } else { 800 }, &scan_files(dir, book.get(yaml_key("shots")), true), dir, out, &dflt, &["board"], &logical_key(dir, &f, std::slice::from_ref(&dflt)), None, None, None)
+                                })
+                                .join("<span class=\"arr\">→</span>");
+                            format!(
+                                "<div class=\"row prow\"><h3>{}</h3>{}<div class=\"fs\">{fs}</div></div>",
+                                e(opt_string(prop(Some(fl), "title")).unwrap_or_default()),
+                                opt_string(prop(Some(fl), "note")).map(|n| format!("<p>{}</p>", e(n))).unwrap_or_default()
+                            )
+                        })
+                        .join("");
+                    format!("{}<div class=\"grp\">{rows_html}</div>", if heading.is_empty() { String::new() } else { format!("<h3 class=\"rs\">{}</h3>", e(heading)) })
+                })
+                .join("");
+            let missing = format!(
+                "<div class=\"row surfacemiss\" data-l=\"*\" data-k=\"board\" data-kinds=\"live board store ref\" data-key=\"missing-{id}\"><h3>No boards yet</h3><p>{empty}</p></div>"
+            );
+            format!("<h2 class=\"g\" id=\"{id}\">{}</h2>{flow_html}{}", e(section), if !grid.is_empty() { grid } else if flow_html.is_empty() { missing } else { String::new() })
+        })
+        .join("");
+    nav_for(
+        prefix,
+        &secs
+            .iter()
+            .map(|x| opt_string(x.sc.get(yaml_key("section"))).unwrap_or_default())
+            .collect::<Vec<_>>(),
+    ) + &body
+}
+
+#[derive(Clone, Debug)]
+pub struct DesktopImage {
+    pub section: String,
+    pub file: PathBuf,
+    pub name: String,
+    pub remote: Option<String>,
+}
+
+pub fn desktop_images(s: &Spec, dir: &Path, out: Option<&Path>) -> Vec<DesktopImage> {
+    let out = out.map(Path::to_path_buf).unwrap_or_else(|| book_dir(dir));
+    let mut found = Vec::new();
+    let mut remote_names = HashMap::<String, String>::new();
+    if let Some(desktop) = part_obj(s, "desktop") {
+        for sc in desktop
+            .get(yaml_key("sections"))
+            .and_then(Value::as_sequence)
+            .cloned()
+            .unwrap_or_default()
+        {
+            let section =
+                opt_string(prop(Some(&sc), "section")).unwrap_or_else(|| "Section".into());
+            for raw in listify(prop(Some(&sc), "boards")) {
+                if http_url(&raw) {
+                    let Ok(u) = Url::parse(&raw) else { continue };
+                    let extok = u
+                        .path()
+                        .rsplit('.')
+                        .next()
+                        .map(|x| {
+                            matches!(x.to_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp")
+                        })
+                        .unwrap_or(false);
+                    if !extok {
+                        continue;
+                    }
+                    let base = u
+                        .path_segments()
+                        .and_then(|mut x| x.next_back())
+                        .unwrap_or("image.jpg");
+                    let decoded = urlencoding_decode(base).replace(['/', '\\'], "_");
+                    let key = format!("{section}\0{decoded}");
+                    remote_names.entry(key.clone()).or_insert(raw.clone());
+                    let first = remote_names.get(&key).map(|x| x == &raw).unwrap_or(true);
+                    let name = if first {
+                        decoded.clone()
+                    } else {
+                        let hash = format!("{:x}", Sha256::digest(raw.as_bytes()))[..8].to_string();
+                        if let Some((stem, ext)) = decoded.rsplit_once('.') {
+                            format!("{stem}-{hash}.{ext}")
+                        } else {
+                            format!("{decoded}-{hash}")
+                        }
+                    };
+                    found.push(DesktopImage {
+                        section: section.clone(),
+                        remote: Some(raw),
+                        file: out
+                            .join("shots")
+                            .join("desktop")
+                            .join(if file_slug(&section).is_empty() {
+                                "section".into()
+                            } else {
+                                file_slug(&section)
+                            })
+                            .join(&name),
+                        name,
+                    });
+                } else {
+                    for file in scan_files(dir, Some(&Value::String(raw)), true)
+                        .into_iter()
+                        .filter(|f| {
+                            f.extension()
+                                .and_then(|x| x.to_str())
+                                .map(|x| {
+                                    matches!(
+                                        x.to_ascii_lowercase().as_str(),
+                                        "png" | "jpg" | "jpeg" | "webp"
+                                    )
+                                })
+                                .unwrap_or(false)
+                        })
+                    {
+                        let name = file
+                            .file_name()
+                            .and_then(|x| x.to_str())
+                            .unwrap_or("image")
+                            .to_string();
+                        found.push(DesktopImage {
+                            section: section.clone(),
+                            name,
+                            file,
+                            remote: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    found
+        .into_iter()
+        .filter(|x| seen.insert(format!("{}\0{}", x.section, x.file.display())))
+        .collect()
+}
+
+fn urlencoding_decode(x: &str) -> String {
+    let mut out = Vec::new();
+    let bytes = x.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(v) = u8::from_str_radix(&x[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn landing_part(s: &Spec, dir: &Path, out: &Path, landing: &Mapping) -> String {
+    let locales = string_list(get(s, "market.locales"));
+    let dflt = first_locale(s);
+    let mut files = scan_files(dir, landing.get(yaml_key("shots")), true);
+    if files.is_empty() && landing.get(yaml_key("url")).is_some() {
+        files = tree(&out.join("shots").join("landing"), true);
+    }
+    #[derive(Default)]
+    struct Group {
+        title: String,
+        files: Vec<(PathBuf, u32, String)>,
+    }
+    let mut groups = BTreeMap::<String, Group>::new();
+    let width_re = regex::Regex::new(r"-(\d+)\.[^.]+$").unwrap();
+    let size_re = regex::Regex::new(r"-(?:390|1280|1440)$").unwrap();
+    for f in files {
+        let w = width_re
+            .captures(f.file_name().and_then(|x| x.to_str()).unwrap_or_default())
+            .and_then(|c| c.get(1).unwrap().as_str().parse::<u32>().ok())
+            .unwrap_or(1280);
+        let relpath = rel(dir, &f).replace('\\', "/");
+        let mut parts: Vec<&str> = relpath.split('/').collect();
+        let at = parts
+            .iter()
+            .position(|x| locales.iter().any(|l| l.eq_ignore_ascii_case(x)));
+        let locale = at
+            .map(|i| {
+                locales
+                    .iter()
+                    .find(|l| l.eq_ignore_ascii_case(parts[i]))
+                    .cloned()
+                    .unwrap_or_else(|| parts[i].to_string())
+            })
+            .unwrap_or_else(|| dflt.clone());
+        if let Some(i) = at {
+            parts.remove(i);
+        }
+        let mut logical = parts.join("/");
+        if let Some(pos) = logical.rfind('.') {
+            logical.truncate(pos);
+        }
+        logical = size_re.replace(&logical, "").to_string();
+        let generated = logical.starts_with("book/shots/landing/");
+        let label = if generated {
+            logical
+                .trim_start_matches("book/shots/landing/")
+                .to_string()
+        } else {
+            logical.rsplit('/').next().unwrap_or(&logical).to_string()
+        };
+        let decoded = urlencoding_decode(&label);
+        let title = if generated && label != "home" {
+            decoded
+        } else {
+            titleize(&label)
+        };
+        let g = groups.entry(logical).or_insert_with(|| Group {
+            title,
+            files: vec![],
+        });
+        g.files.push((f, w, locale));
+    }
+    let page_rows = groups
+        .values()
+        .map(|g| {
+            let mut fsvec = g.files.clone();
+            fsvec.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+            let fs = fsvec
+                .iter()
+                .map(|(f, w, loc)| {
+                    let wide = *w > 500;
+                    let (scale, bw, bh) = if wide { (0.35, 448, 280) } else { (0.46, 179, 388) };
+                    let r = e(rel_media(out, f));
+                    let key = format!("{}#{}", strip_width(f), w);
+                    fig(
+                        "lv",
+                        loc,
+                        "live",
+                        &["live"],
+                        &key,
+                        format!("<div class=\"tn\" style=\"width:{bw}px;height:{bh}px\"><img src=\"{r}\" width=\"{w}\" loading=\"lazy\" alt=\"{}\" style=\"transform:scale({scale});transform-origin:0 0\"><a href=\"{r}\" target=\"_blank\" aria-label=\"Open {}\"></a></div><figcaption>{w} px · <a href=\"{r}\" target=\"_blank\">open</a></figcaption>", e(&g.title), e(&g.title)),
+                    )
+                })
+                .join("");
+            format!("<div class=\"row prow\"><h3>{}</h3><div class=\"fs\">{fs}</div></div>", e(&g.title))
+        })
+        .join("");
+    let assets = scan_files(dir, landing.get(yaml_key("assets")), true)
+        .iter()
+        .map(|f| {
+            let r = e(rel_media(out, f));
+            let name = f.file_name().and_then(|x| x.to_str()).unwrap_or("");
+            fig("lv", "*", "live", &["live"], &format!("landing-asset-{name}"), format!("<div class=\"tn\" style=\"padding:22px;display:flex;align-items:center;justify-content:center;min-width:120px;min-height:90px\"><img src=\"{r}\" style=\"max-width:180px;max-height:120px\" loading=\"lazy\" alt=\"{}\"><a href=\"{r}\" target=\"_blank\" aria-label=\"Open {}\"></a></div><figcaption>{}</figcaption>", e(name), e(name), e(name)))
+        })
+        .join("");
+    format!(
+        "{}<h2 class=\"g\" id=\"l-pages\">Pages</h2>{}<h2 class=\"g\" id=\"l-assets\">Assets</h2><div class=\"row prow\"><h3>Assets</h3><div class=\"fs\">{assets}</div></div>",
+        opt_string(landing.get(yaml_key("note"))).map(|n| format!("<p class=\"note\">{}</p>", e(n))).unwrap_or_default(),
+        if page_rows.is_empty() { "<p class=\"note\">No landing captures yet.</p>".into() } else { page_rows }
+    )
+}
+
+fn web_map_part(s: &Spec, dir: &Path, out: &Path, web: &Mapping) -> String {
+    let maprel = opt_string(web.get(yaml_key("map"))).unwrap_or_default();
+    let map_path = dir.join(&maprel);
+    if !map_path.exists() {
+        return format!(
+            "<p class=\"note\">No web map at <code>{}</code>.</p>",
+            e(maprel)
+        );
+    }
+    let rows: Vec<serde_json::Value> =
+        match serde_json::from_str(&fs::read_to_string(&map_path).unwrap_or_default()) {
+            Ok(x) => x,
+            Err(_) => {
+                return format!(
+                    "<p class=\"note\">Could not read <code>{}</code>.</p>",
+                    e(maprel)
+                )
+            }
+        };
+    let base = opt_string(web.get(yaml_key("base")))
+        .map(|b| dir.join(b))
+        .unwrap_or_else(|| map_path.parent().unwrap_or(dir).to_path_buf());
+    let renders = scan_files(dir, web.get(yaml_key("shots")), true);
+    let now_files = scan_files(dir, web.get(yaml_key("now")), true);
+    let now_by_name: HashMap<String, PathBuf> = now_files
+        .iter()
+        .map(|f| {
+            (
+                f.file_name()
+                    .and_then(|x| x.to_str())
+                    .unwrap_or_default()
+                    .to_lowercase(),
+                f.clone(),
+            )
+        })
+        .collect();
+    let configured: Vec<Mapping> = web
+        .get(yaml_key("sections"))
+        .and_then(Value::as_sequence)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|x| x.as_mapping().cloned())
+        .collect();
+    let configured = if configured.is_empty() {
+        vec![{
+            let mut m = Mapping::new();
+            m.insert(yaml_key("section"), Value::String("Other".into()));
+            m
+        }]
+    } else {
+        configured
+    };
+    let matches = |sc: &Mapping, screen: &str| {
+        let names: Vec<String> = listify(sc.get(yaml_key("screens")))
+            .into_iter()
+            .map(|x| x.to_lowercase())
+            .collect();
+        if !names.is_empty() {
+            names.contains(&screen.to_string())
+        } else {
+            file_slug(screen)
+                == file_slug(&opt_string(sc.get(yaml_key("section"))).unwrap_or_default())
+        }
+    };
+    let mut sections = configured.clone();
+    let unmatched = rows.iter().any(|r| {
+        let screen = r
+            .get("screen")
+            .and_then(|x| x.as_str())
+            .unwrap_or("other")
+            .to_lowercase();
+        !configured.iter().any(|sc| matches(sc, &screen))
+    });
+    if unmatched
+        && !configured.iter().any(|sc| {
+            file_slug(&opt_string(sc.get(yaml_key("section"))).unwrap_or_default()) == "other"
+        })
+    {
+        let mut m = Mapping::new();
+        m.insert(yaml_key("section"), Value::String("Other".into()));
+        sections.push(m);
+    }
+    let beside = beside_index(s, dir);
+    let body = sections
+        .iter()
+        .map(|sc| {
+            let secname = opt_string(sc.get(yaml_key("section"))).unwrap_or_else(|| "Section".into());
+            let mine: Vec<_> = rows
+                .iter()
+                .filter(|r| {
+                    let screen = r.get("screen").and_then(|x| x.as_str()).unwrap_or("other").to_lowercase();
+                    matches(sc, &screen) || (file_slug(&secname) == "other" && !configured.iter().any(|x| matches(x, &screen)))
+                })
+                .collect();
+            let id = format!("w-{}", file_slug(&secname));
+            let mut step_rs = String::new();
+            if sc.get(yaml_key("steps")).is_some() {
+                let mut onebook = web.clone();
+                onebook.insert(yaml_key("sections"), Value::Sequence(vec![Value::Mapping(sc.clone())]));
+                if let Some(pack) = section_boards(s, dir, &onebook).into_iter().next() {
+                    step_rs = render_section_rows(s, dir, out, &pack.sc, &pack.rows, &pack.steps, &pack.renders, &pack.now, &beside, "w", true);
+                }
+            }
+            let rs = mine
+                .iter()
+                .map(|m| {
+                    let now = m.get("now").and_then(|x| if x.is_null() { None } else { x.as_str() }).unwrap_or("");
+                    let width = m.get("width").and_then(|x| x.as_u64()).unwrap_or(if now.contains("390") { 390 } else { 1280 }) as u32;
+                    let narrow = width <= 500;
+                    let target = m.get("target").and_then(|x| x.as_str()).map(|x| base.join(x));
+                    let target_exists = target.as_ref().map(|x| x.exists()).unwrap_or(false);
+                    let key_base = target.as_ref().map(|t| logical_key(&base, t, &string_list(get(s, "market.locales")).iter().map(|x| x.to_lowercase()).collect::<Vec<_>>())).unwrap_or_else(|| if now.is_empty() { "missing".into() } else { now.to_string() });
+                    let nf = if now.is_empty() { None } else { now_by_name.get(&now.rsplit('/').next().unwrap_or(now).to_lowercase()).or_else(|| now_by_name.get(&now.rsplit('/').next().unwrap_or(now).replace(".png", ".jpg").to_lowercase())).cloned() };
+                    let nowfig = if !now.is_empty() {
+                        if target_exists {
+                            let html = frame_fig(target.as_ref().unwrap(), "Now", if narrow { 390 } else { 1280 }, if narrow { 844 } else { 800 }, &renders, dir, out, &first_locale(s), &["live", "board"], &format!("{key_base}#{width}#now"), Some("Now"), None, nf.as_deref());
+                            html.replacen("<figure class=\"", "<figure class=\"c ", 1)
+                        } else if let Some(nf) = nf {
+                            shot_fig(out, &nf, Some(&first_locale(s)), "live", None, &format!("{key_base}#{width}#now"), !narrow, Some("Now"), Some(&format!("s {} pair", if narrow { "n" } else { "w" })))
+                        } else {
+                            fig(&format!("s {} pair", if narrow { "n" } else { "w" }), &first_locale(s), "live", &["live"], &format!("{key_base}#{width}#now"), "<div class=\"sh none\">Not captured here</div><figcaption><b>Now</b></figcaption>".into())
+                        }
+                    } else {
+                        fig(&format!("s {} pair", if narrow { "n" } else { "w" }), &first_locale(s), "live", &["live"], &format!("{key_base}#{width}#now"), "<div class=\"sh none\">Not on the web yet</div><figcaption><b>Now</b></figcaption>".into())
+                    };
+                    let targetfig = if target_exists {
+                        frame_fig(target.as_ref().unwrap(), "Target", if narrow { 390 } else { 1280 }, if narrow { 844 } else { 800 }, &renders, dir, out, &first_locale(s), &["board"], &format!("{key_base}#{width}#target"), Some("Target"), None, None)
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "<div class=\"row prow\"><h3>{}</h3>{}<div class=\"fs\">{nowfig}<span class=\"arr\">→</span>{targetfig}</div></div>",
+                        e(m.get("state").and_then(|x| x.as_str()).unwrap_or("")),
+                        m.get("note").and_then(|x| x.as_str()).map(|n| format!("<p>{}</p>", e(n))).unwrap_or_default()
+                    )
+                })
+                .join("");
+            let grid = format!("{step_rs}{rs}");
+            let missing = format!("<div class=\"row surfacemiss\" data-l=\"*\" data-k=\"board\" data-kinds=\"live board store ref\" data-key=\"missing-{id}\"><h3>Not on the web</h3><p>This section has no tile on the web.</p></div>");
+            format!("<h2 class=\"g\" id=\"{id}\">{}</h2>{}", e(secname), if !grid.is_empty() { format!("<div class=\"grp\">{grid}</div>") } else { missing })
+        })
+        .join("");
+    format!("<p class=\"note\">Each row: <b>Now</b>, the current build, then <b>Target</b>, the design board. A missing Now falls back to its board.</p>{}{}", nav_for("w", &sections.iter().map(|x| opt_string(x.get(yaml_key("section"))).unwrap_or_default()).collect::<Vec<_>>()), body)
+}
+
+fn locale_label(loc: &str) -> String {
+    let base = loc.split('-').next().unwrap_or(loc);
+    match base.to_lowercase().as_str() {
+        "en" => "English".into(),
+        "de" => "Deutsch".into(),
+        "es" => "Español".into(),
+        "fr" => "Français".into(),
+        "ru" => "Русский".into(),
+        "id" => "Bahasa Indonesia".into(),
+        other => {
+            let mut c = other.chars();
+            c.next()
+                .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+                .unwrap_or_else(|| loc.to_string())
+        }
+    }
+}
+
+fn store_part(s: &Spec, dir: &Path, out: &Path, store: &Mapping) -> String {
+    let play_files = scan_files(dir, store.get(yaml_key("play")), true);
+    let play = if !play_files.is_empty() {
+        format!(
+            "<h2 class=\"g\" id=\"as-play\">Google Play</h2><div class=\"asc\">{}</div>",
+            play_files
+                .iter()
+                .map(|f| shot_fig(
+                    out,
+                    f,
+                    None,
+                    "store",
+                    None,
+                    &format!(
+                        "play-{}",
+                        f.file_name().and_then(|x| x.to_str()).unwrap_or("")
+                    ),
+                    true,
+                    Some(&titleize(
+                        f.file_stem().and_then(|x| x.to_str()).unwrap_or("")
+                    )),
+                    None
+                ))
+                .join("")
+        )
+    } else {
+        String::new()
+    };
+    let locales = string_list(get(s, "market.locales"));
+    let unlisted: HashSet<String> = listify(store.get(yaml_key("unlisted")))
+        .into_iter()
+        .map(|x| x.to_lowercase())
+        .collect();
+    let dir_name = |loc: &str| {
+        obj(store.get(yaml_key("dirs")))
+            .and_then(|m| {
+                m.get(yaml_key(loc))
+                    .or_else(|| m.get(yaml_key(&loc.to_lowercase())))
+            })
+            .map(value_string)
+            .unwrap_or_else(|| loc.to_string())
+    };
+    let title = |loc: &str| {
+        let suffix = if unlisted.contains(&loc.to_lowercase()) {
+            " · no store listing yet"
+        } else {
+            ""
+        };
+        format!("{} ({}{})", locale_label(loc), dir_name(loc), suffix)
+    };
+    let secs = locales
+        .iter()
+        .map(|loc| {
+            let d = dir_name(loc);
+            let pattern = dir.join(opt_string(store.get(yaml_key("frames"))).unwrap_or_default().replace("{locale}", &d));
+            let mut files = scan_files(dir, Some(&Value::String(pattern.to_string_lossy().to_string())), true);
+            let patstr = pattern.to_string_lossy().to_string();
+            if regex::Regex::new(r"(?:^|[\\/])\*\.(jpe?g|png|webp)$").unwrap().is_match(&patstr) {
+                let alt = regex::Regex::new(r"\*\.(jpe?g|png|webp)$").unwrap().replace(&patstr, "**/*.jpg").to_string();
+                files.extend(scan_files(dir, Some(&Value::String(alt)), true));
+                files.sort();
+                files.dedup();
+            }
+            let name = title(loc);
+            let magic = patstr.find(['*', '?', '{', '}', '[', ']']).unwrap_or(patstr.len());
+            let base = if magic < patstr.len() { patstr[..magic].to_string() } else { format!("{}/", pattern.parent().unwrap_or(dir).to_string_lossy()) };
+            let tiles = files
+                .iter()
+                .map(|f| {
+                    let r = e(rel_media(out, f));
+                    let fs = f.to_string_lossy().replace('\\', "/");
+                    let key = if fs.starts_with(&base) { fs[base.len()..].to_string() } else { f.file_name().and_then(|x| x.to_str()).unwrap_or("").to_string() };
+                    format!("<a href=\"{r}\" target=\"_blank\" data-l=\"{}\" data-k=\"store\" data-kinds=\"store\" data-key=\"store-{}\"><img src=\"{r}\" loading=\"lazy\" alt=\"{} · {}\"></a>", e(loc), e(&key), e(&name), e(f.file_name().and_then(|x| x.to_str()).unwrap_or("")))
+                })
+                .join("");
+            format!("<h2 class=\"g\" id=\"as-{}\">{}</h2>{}", e(loc), e(&name), if tiles.is_empty() { format!("<p class=\"note\" data-l=\"{}\" data-k=\"store\">No store frames yet.</p>", e(loc)) } else { format!("<div class=\"asf\">{tiles}</div>") })
+        })
+        .join("");
+    let nav = if !locales.is_empty() {
+        format!(
+            "<div class=\"nav\">{}{}</div>",
+            if play.is_empty() {
+                String::new()
+            } else {
+                "<a href=\"#as-play\">Google Play</a>".into()
+            },
+            locales
+                .iter()
+                .map(|loc| format!("<a href=\"#as-{}\">{}</a>", e(loc), e(title(loc))))
+                .join("")
+        )
+    } else {
+        String::new()
+    };
+    nav + &play + &secs
+}
+
+fn reference_part(s: &Spec, dir: &Path, out: &Path) -> String {
+    let keys = ["landing", "store", "onboarding", "product"];
+    struct Comp {
+        c: Value,
+        groups: HashMap<&'static str, Vec<PathBuf>>,
+        generated: Vec<PathBuf>,
+        count: usize,
+    }
+    let mut comps = Vec::new();
+    for c in get(s, "competitors")
+        .and_then(Value::as_sequence)
+        .cloned()
+        .unwrap_or_default()
+    {
+        let mut groups = HashMap::new();
+        let caps = obj(prop(Some(&c), "captures"));
+        for key in keys {
+            let mut folder = None;
+            if let Some(caps) = caps {
+                for (k, v) in caps {
+                    if value_string(k).trim().eq_ignore_ascii_case(key) && v.is_string() {
+                        folder = Some(value_string(v));
+                    }
+                }
+            }
+            groups.insert(
+                key,
+                folder.map(|d| tree(&dir.join(d), true)).unwrap_or_default(),
+            );
+        }
+        let name = opt_string(prop(Some(&c), "name")).unwrap_or_default();
+        let generated = tree(
+            &out.join("shots")
+                .join("reference")
+                .join(if slug(&name).is_empty() {
+                    "competitor".into()
+                } else {
+                    slug(&name)
+                }),
+            true,
+        );
+        let count = groups.values().map(|x| x.len()).sum::<usize>() + generated.len();
+        comps.push(Comp {
+            c,
+            groups,
+            generated,
+            count,
+        });
+    }
+    comps.retain(|x| x.count > 0);
+    comps.sort_by(|a, b| {
+        b.count.cmp(&a.count).then_with(|| {
+            opt_string(prop(Some(&a.c), "name"))
+                .unwrap_or_default()
+                .cmp(&opt_string(prop(Some(&b.c), "name")).unwrap_or_default())
+        })
+    });
+    let body = comps
+        .iter()
+        .map(|comp| {
+            let c = &comp.c;
+            let name = opt_string(prop(Some(c), "name")).unwrap_or_default();
+            let cid = format!("r-{}", file_slug(&name));
+            let strip_html = |files: &[PathBuf], wide: bool| {
+                format!("<div class=\"fs\">{}</div>", files.iter().map(|f| shot_fig(out, f, None, "ref", None, &format!("{cid}-{}", rel(dir, f)), wide, Some(&name), None)).join(""))
+            };
+            let base = out.join("shots").join("reference").join(if slug(&name).is_empty() { "competitor".into() } else { slug(&name) });
+            let urlstrip = format!("<div class=\"fs\">{}</div>", comp.generated
+                .iter()
+                .map(|f| {
+                    let w = regex::Regex::new(r"-(\d+)\.[^.]+$").ok().and_then(|re| re.captures(f.file_name().and_then(|x| x.to_str()).unwrap_or_default())).and_then(|c| c.get(1).unwrap().as_str().parse::<u32>().ok()).unwrap_or(0);
+                    let mut page = relative_path(&base, f);
+                    if let Some(pos) = page.rfind('.') { page.truncate(pos); }
+                    page = regex::Regex::new(r"-(?:390|1280|1440)$").unwrap().replace(&page, "").to_string();
+                    let decoded = urlencoding_decode(&page);
+                    let page = if decoded == "home" { "Home".into() } else { decoded };
+                    let caption = format!("{}{}", page, if w > 0 { format!(" · {w} px") } else { String::new() });
+                    shot_fig(out, f, None, "ref", None, &format!("{cid}-{}", rel(dir, f)), true, Some(&caption), None)
+                })
+                .join(""));
+            let landing_files = comp.groups.get("landing").cloned().unwrap_or_default();
+            let landing = if !landing_files.is_empty() || !comp.generated.is_empty() {
+                format!("<h3 class=\"rs\" id=\"{cid}-landing\">Landing</h3>{}{}", if landing_files.is_empty() { String::new() } else { strip_html(&landing_files, true) }, if comp.generated.is_empty() { String::new() } else { urlstrip })
+            } else { String::new() };
+            let store_files = comp.groups.get("store").cloned().unwrap_or_default();
+            let store = if store_files.is_empty() { String::new() } else { format!("<h3 class=\"rs\" id=\"{cid}-store\">App Store</h3><div class=\"row\"><h4>Listing screenshots</h4>{}</div>", strip_html(&store_files, false)) };
+            let onboarding = comp.groups.get("onboarding").cloned().unwrap_or_default();
+            let product = comp.groups.get("product").cloned().unwrap_or_default();
+            let app = format!("{}{}", if onboarding.is_empty() { String::new() } else { format!("<h4 class=\"sub\">Onboarding</h4><div class=\"row\">{}</div>", strip_html(&onboarding, false)) }, if product.is_empty() { String::new() } else { format!("<h4 class=\"sub\">In the app</h4><div class=\"row\">{}</div>", strip_html(&product, false)) });
+            format!("<h2 class=\"g\" id=\"{cid}\">{}</h2>{landing}{store}{}", e(name), if app.is_empty() { String::new() } else { format!("<h3 class=\"rs\" id=\"{cid}-app\">Application</h3>{app}") })
+        })
+        .join("");
+    let nav = format!(
+        "<div class=\"nav\">{}</div>",
+        comps
+            .iter()
+            .map(|comp| {
+                let name = opt_string(prop(Some(&comp.c), "name")).unwrap_or_default();
+                format!("<a href=\"#r-{}\">{}</a>", file_slug(&name), e(name))
+            })
+            .join("")
+    );
+    format!("<p class=\"note\">Reference, not design: what competitors ship, by competitor.</p>{nav}{body}")
+}
+
+const DESIGN_SCRIPT: &str = r##"
+// every section collapsible: a heading and what follows it, up to the next heading of its level or above
+(() => {
+  const lv = h => h.matches("h2.g") ? 1 : h.matches("h3.rs") ? 2 : h.matches("h4.sub") ? 3 : 0;
+  const box = (l, head) => { const d = document.createElement("details"); d.className = "c l" + l; d.open = true;
+    const s = document.createElement("summary"); s.appendChild(head); d.appendChild(s); return d; };
+  for (const pane of document.querySelectorAll(".pane")) {
+    const stack = [];
+    for (const el of [...pane.children]) {
+      const l = lv(el);
+      if (l) { while (stack.length && stack.at(-1).l >= l) stack.pop(); const d = box(l, el); (stack.at(-1)?.d ?? pane).appendChild(d); stack.push({ l, d }); }
+      else (stack.at(-1)?.d ?? pane).appendChild(el);
+    }
+    if (!pane.querySelector("details.c")) continue;
+    const xa = document.createElement("div"); xa.className = "xa";
+    for (const [t, v] of [["Expand all", true], ["Collapse all", false]]) { const b = document.createElement("button"); b.type = "button"; b.textContent = t;
+      b.onclick = () => pane.querySelectorAll("details.c").forEach(d => d.open = v); xa.appendChild(b); }
+    pane.prepend(xa);
+  }
+  const reveal = id => { const t = id && document.getElementById(id); for (let d = t?.closest("details"); d; d = d.parentElement.closest("details")) d.open = true; t?.scrollIntoView(); };
+  document.addEventListener("click", e => { const a = e.target.closest('a[href^="#"]'); if (a) { e.preventDefault(); reveal(a.hash.slice(1)); } });
+  const PART = { pl: "landing", pm: "mobile", pw: "web", pd: "desktop", pa: "store", pr: "reference" };
+  const pick = (n, v) => { const i = document.querySelector('input[name="' + CSS.escape(n) + '"][value="' + CSS.escape(v) + '"]'); if (i) i.checked = true; };
+  const val = n => document.querySelector('input[name="' + n + '"]:checked')?.value ?? "all";
+  const defLoc = val("loc");
+  const boxes = [...document.querySelectorAll(".pane .row, .pane details.c")];
+  const rowIndex = new Map();
+  for (const p of document.querySelectorAll(".pane")) [...p.querySelectorAll(".row")].forEach((r, i) => rowIndex.set(r, i));
+  const kinds = a => (a.dataset.kinds || a.dataset.k || "").split(/\s+/).filter(Boolean);
+  const mark = a => {
+    a.classList.add("en-fallback");
+    if (!a.querySelector(":scope > .fl")) a.insertAdjacentHTML("afterbegin", '<span class="fl">' + defLoc.toUpperCase() + '</span>');
+  };
+  const apply = () => {
+    const l = val("loc"), k = val("type");
+    const kind = a => k === "all" || kinds(a).includes(k);
+    const pane = [...document.querySelectorAll(".pane")].find(p => getComputedStyle(p).display !== "none");
+    if (!pane) return;
+    for (const a of pane.querySelectorAll(".en-fallback")) a.classList.remove("en-fallback");
+    if (l === "all" || l === defLoc) {
+      for (const a of pane.querySelectorAll("[data-k]")) a.hidden = !((l === "all" || a.dataset.l === l || a.dataset.l === "*") && kind(a));
+    } else {
+      const items = [...pane.querySelectorAll("[data-k]")];
+      const groups = new Map();
+      items.forEach((a, i) => {
+        const row = a.closest(".row");
+        const at = row ? rowIndex.get(row) : -1;
+        const key = (a.dataset.key ? at + "|" + a.dataset.key : "") || "solo-" + i;
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(a);
+      });
+      for (const g of groups.values()) {
+        const exact = g.filter(a => (a.dataset.l === l || a.dataset.l === "*") && kind(a));
+        const fallback = exact.length ? [] : g.filter(a => a.dataset.l === defLoc && kind(a));
+        for (const a of g) {
+          const show = exact.includes(a) || fallback.includes(a);
+          a.hidden = !show;
+          if (fallback.includes(a)) mark(a);
+        }
+      }
+    }
+    for (const b of boxes.filter(b => pane.contains(b))) b.hidden = !((b.matches("[data-k]") && !b.hidden) || b.querySelector("[data-k]:not([hidden])"));
+    for (const s of pane.querySelectorAll(".arr")) { const p = s.previousElementSibling, n = s.nextElementSibling; s.hidden = !p || p.hidden || !n || n.hidden; }
+    for (const a of pane.querySelectorAll('.nav a[href^="#"]')) a.hidden = !!document.getElementById(a.hash.slice(1))?.closest("[hidden]");
+  };
+  const fromHash = () => {
+    const h = location.hash.slice(1);
+    if (!h) { pick("loc", defLoc); pick("type", "all"); pick("part", document.querySelector('input[name="part"]')?.value ?? "mobile"); }
+    else if (h.includes("=")) new URLSearchParams(h).forEach((v, n) => pick(n, v));
+    else { const p = document.getElementById(h)?.closest(".pane"); if (p) pick("part", PART[[...p.classList].find(c => PART[c])]); }
+    apply();
+    if (h && !h.includes("=")) { if (document.getElementById(h)?.closest("[hidden]")) { pick("loc", "all"); pick("type", "all"); apply(); } reveal(h); }
+  };
+  document.querySelector(".fb").addEventListener("change", () => { apply(); history.replaceState(null, "", "#" + new URLSearchParams({ loc: val("loc"), type: val("type"), part: val("part") })); });
+  let t; addEventListener("error", e => { clearTimeout(t); t = setTimeout(apply, 50); }, true);
+  addEventListener("hashchange", fromHash);
+  fromHash();
+})();
+"##;
+
+const DESIGN_CSS_BASE: &str = r##"
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:400 15px/1.5 var(--font,system-ui),system-ui,sans-serif}
+.wrap{max-width:1240px;margin:0 auto;padding:28px 16px 80px}h1{font-size:30px;letter-spacing:-.02em;margin:0}.lede{color:var(--muted);max-width:70ch;margin:10px 0 0}.links{display:flex;gap:10px;flex-wrap:wrap;margin-top:16px}.links a{background:var(--surface);border:1px solid var(--hair);border-radius:10px;padding:8px 14px;color:var(--ink);text-decoration:none;font-weight:600;font-size:14px}.brand{display:flex;gap:18px;align-items:center;margin-top:22px;flex-wrap:wrap}.brand figure{margin:0;text-align:center;font-size:12px;color:var(--muted)}.brand img{width:88px;height:88px;border-radius:20px;display:block;box-shadow:0 2px 10px rgba(0,0,0,.15);object-fit:contain}.brand img.mono{background:#E8EDE9}
+input[type=radio]{position:absolute;opacity:0}.fb{position:sticky;top:0;z-index:5;background:var(--bg);display:grid;gap:8px;margin:30px 0 0;padding:12px 0;border-bottom:1px solid var(--hair)}@media (max-width:700px){.fb{position:static}}
+.fb .f{display:flex;flex-wrap:wrap;gap:6px;align-items:center}.fb .f>span{width:100px;font-size:12px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}.fb label{padding:6px 14px;border-radius:10px;font-weight:600;font-size:13px;color:var(--muted);cursor:pointer;border:1px solid var(--hair)}.fb label:has(:checked){background:var(--ink);color:var(--bg);border-color:var(--ink)}.fb label:has(:focus-visible){outline:2px solid var(--accent)}
+.pane{display:none}body:has([name=part][value=landing]:checked) .pl,body:has([name=part][value=mobile]:checked) .pm,body:has([name=part][value=web]:checked) .pw,body:has([name=part][value=desktop]:checked) .pd,body:has([name=part][value=store]:checked) .pa,body:has([name=part][value=reference]:checked) .pr{display:block}.wrap [hidden]{display:none!important}h2.g,h3.rs,h4.sub,.row{scroll-margin-top:160px}
+.nav{display:flex;flex-wrap:wrap;gap:6px 16px;margin:14px 0 4px;font-size:13px;font-weight:600}.nav a{color:var(--accent);text-decoration:none}h2.g{font-size:22px;margin:40px 0 4px;padding-top:8px;border-top:1px solid var(--hair)}.grp{display:flex;flex-wrap:wrap;gap:28px 24px;align-items:flex-start;margin-top:16px}.grp .row{margin:0;max-width:100%}.row{margin-top:22px}.row h3{font-size:14px;margin:0;line-height:1.3}.row p{margin:4px 0 0;color:var(--muted);font-size:12px;line-height:1.4;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}.grp .row h3{min-height:2.6em}
+.fs{display:flex;gap:16px;flex-wrap:wrap;margin-top:12px;align-items:flex-start}figure{margin:0;position:relative}[data-k]{position:relative}.fl{display:none;position:absolute;z-index:4;top:5px;left:5px;padding:2px 6px;border-radius:6px;background:var(--ink);color:var(--bg);font:700 10px/1.2 system-ui,sans-serif;letter-spacing:.04em}.en-fallback>.fl{display:block}
+.b .tn{position:relative;width:calc(390px*var(--s));height:calc(844px*var(--s));overflow:hidden;border-radius:14px;border:1px solid var(--hair);background:#fff}.tn img{display:block;max-width:none;position:relative}.tn:has(> img) .nc{visibility:hidden}.tn .nc{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:10px;font-size:12px;color:var(--muted);background:var(--surface)}.b .tn img{transform:scale(var(--s));transform-origin:0 0}.b .tn a{position:absolute;inset:0}.tn a.cap{position:absolute;inset:0;z-index:1;background:#fff}.tn a.cap img{width:100%;height:100%;object-fit:cover;object-position:top;transform:none;margin:0;left:0}.tn a.cap.fit img{object-fit:contain;background:var(--surface)}figure.c:not(:has(a.cap)) figcaption b::after{content:" · board"}.b .tn:hover{outline:2px solid var(--accent)}
+.tl{margin-top:4px;font-size:11px;line-height:1.4;color:var(--muted);max-width:min(448px,42vw)}.b .tl{max-width:calc(390px*var(--s))}h3.rs{font-size:17px;margin:26px 0 0}h4.sub,.row h4{font-size:13px;margin:16px 0 0;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}.pr .s.n .sh{width:150px;max-height:325px}.pr .s.w .sh{width:340px;max-height:260px}.pr .s.w figcaption{max-width:340px}.lv .tn{position:relative;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.lv .tn img{transform-origin:0 0}.lv .tn a{position:absolute;inset:0}.lv figcaption a{color:var(--accent)}figcaption{margin-top:6px;font-size:12px;color:var(--muted);max-width:calc(390px*var(--s))}
+.s .sh{border-radius:12px;border:1px solid var(--hair);overflow:hidden;background:#fff}.s.n .sh{width:200px;max-height:440px;overflow-y:auto}.s.w .sh{width:min(560px,100%);max-height:380px;overflow-y:auto}.s img{display:block;width:100%}.s figcaption{max-width:min(560px,100%)}.s.n figcaption{max-width:200px}.s span{color:var(--muted)}
+.note{color:var(--muted)}.asf{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px}.asf img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc{display:grid;grid-template-columns:61fr 39fr;gap:12px;align-items:start;margin-top:12px}.asc img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc figcaption{max-width:none}@media (max-width:900px){.asc{grid-template-columns:1fr}.asf{grid-template-columns:repeat(3,minmax(0,1fr))}}.prow{width:100%}.prow .fs{flex-wrap:nowrap;align-items:center}.pair.w .sh{width:min(440px,40vw);max-height:280px}.pair.n .sh{width:180px;max-height:390px}.sh.none{display:flex;align-items:center;justify-content:center;height:180px;color:var(--muted);font-size:13px;background:var(--surface)}.arr{font-size:22px;color:var(--muted)}.wb .tn{position:relative;width:min(448px,42vw);aspect-ratio:1280/800;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.wb .tn img{transform:scale(.35);transform-origin:0 0}.wb .tn a{position:absolute;inset:0}.wb .tn img.ph{position:absolute;left:50%;margin-left:-195px;transform:scale(.33);transform-origin:50% 0}@media (max-width:900px){.prow .fs{flex-wrap:wrap}}
+details.c>summary{list-style:none;cursor:pointer;display:flex;align-items:baseline;gap:8px}details.c>summary::-webkit-details-marker{display:none}details.c>summary::before{content:"";width:7px;height:7px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:translateY(-2px) rotate(-45deg);transition:transform .15s;flex:none;align-self:center}details.c[open]>summary::before{transform:translateY(-3px) rotate(45deg)}details.c>summary>*{margin-bottom:0}details.c>summary>h3,details.c>summary>h4.sub{margin:0}details.c.l2{margin-top:22px}details.c.l3{margin-top:14px}details.c.l1>summary{border-top:1px solid var(--hair);margin-top:40px;padding-top:8px}details.c.l1>summary>h2.g{border-top:0;margin:0;padding:0}.xa{display:flex;gap:8px;margin:14px 0 0}.xa button{font:600 12px/1 system-ui,sans-serif;color:var(--muted);background:var(--surface);border:1px solid var(--hair);border-radius:8px;padding:7px 10px;cursor:pointer}@media (prefers-reduced-motion:reduce){details.c>summary::before{transition:none}}
+"##;
+
+fn design_css(s: &Spec) -> String {
+    let colors: Vec<String> = string_list(get(s, "direction.colours"))
+        .into_iter()
+        .filter(|x| {
+            regex::Regex::new(r"^#[0-9a-fA-F]{3,8}$")
+                .unwrap()
+                .is_match(x.trim())
+        })
+        .map(|x| x.trim().to_string())
+        .collect();
+    let bg = colors.first().map(String::as_str).unwrap_or("#FFFFFF");
+    let surface = colors.get(1).map(String::as_str).unwrap_or("#fff");
+    let ink = colors.get(2).map(String::as_str).unwrap_or("#171717");
+    let muted = colors.get(3).map(String::as_str).unwrap_or("#6B7280");
+    let accent = colors.get(4).map(String::as_str).unwrap_or("#404040");
+    let font_raw = opt_string(get(s, "direction.type")).unwrap_or_default();
+    let font = font_raw
+        .split([';', '{', '}'])
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-'))
+        .collect::<String>()
+        .trim()
+        .to_string();
+    format!(
+        ":root{{--bg:{bg};--surface:{surface};--ink:{ink};--muted:{muted};--hair:#E7E5E0;--accent:{accent};--s:.46{}}}@media (prefers-color-scheme:dark){{:root{{--bg:#101214;--surface:#191C1F;--ink:#F2F2EF;--muted:#A4A8AD;--hair:#2A2E33;--accent:#D4D4D4;color-scheme:dark}}}}{DESIGN_CSS_BASE}",
+        if font.is_empty() { String::new() } else { format!(";--font:'{font}'") }
+    )
+}
+
+fn design_filters(panes: &[String], s: &Spec) -> String {
+    let all = panes.join("");
+    let has = |a: &str, v: &str| all.contains(&format!("data-{a}=\"{v}\""));
+    let chip = |n: &str, v: &str, t: &str, on: bool| {
+        format!(
+            "<label><input type=\"radio\" name=\"{n}\" value=\"{}\"{}>{}</label>",
+            e(v),
+            if on { " checked" } else { "" },
+            e(t)
+        )
+    };
+    let declared = string_list(get(s, "market.locales"));
+    let re = regex::Regex::new(r#"data-l="([^"]+)""#).unwrap();
+    let mut locs = Vec::<String>::new();
+    for x in declared.iter().chain(
+        re.captures_iter(&all)
+            .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
+            .collect::<Vec<_>>()
+            .iter(),
+    ) {
+        if x != "*" && !locs.contains(x) && has("l", x) {
+            locs.push(x.clone());
+        }
+    }
+    let lhtml = locs
+        .iter()
+        .enumerate()
+        .map(|(i, x)| chip("loc", x, &x.to_uppercase(), i == 0))
+        .join("")
+        + &chip("loc", "all", "All", locs.is_empty());
+    let mut khtml = chip("type", "all", "All", true);
+    for (k, t) in [
+        ("live", "Live capture"),
+        ("board", "Board (target)"),
+        ("store", "Store frame"),
+        ("ref", "Reference"),
+    ] {
+        if has("k", k) {
+            khtml.push_str(&chip("type", k, t, false));
+        }
+    }
+    format!("<div class=\"f\"><span>Locale</span>{lhtml}</div><div class=\"f\"><span>Design type</span>{khtml}</div>")
+}
+
+pub fn design_book(s: &Spec, dir: &Path) -> String {
+    let out = book_dir(dir);
+    let detection = detect(s, dir);
+    let picked: HashSet<&str> = detection.parts.iter().map(String::as_str).collect();
+    let landing = part_obj(s, "landing");
+    let mobile = part_obj(s, "mobile");
+    let web = part_obj(s, "web");
+    let desktop = part_obj(s, "desktop");
+    let store = part_obj(s, "store");
+    let reference = part_obj(s, "reference");
+    let mut legacy_mobile = None;
+    if mobile.is_none() {
+        if let Some(screens) = get(s, "screens")
+            .and_then(Value::as_sequence)
+            .filter(|x| !x.is_empty())
+        {
+            let mut m = Mapping::new();
+            m.insert(yaml_key("sections"), Value::Sequence(screens.clone()));
+            legacy_mobile = Some(m);
+        }
+    }
+    let mobile_book: Option<Mapping> = mobile.cloned().or(legacy_mobile);
+    let empty_part = |key: &str, label: &str| {
+        format!("<p class=\"note\">Detected as {}. Fill <code>parts.{key}</code> in appbook.yaml to build the {} part.</p>", e(detection.kind.as_str()), e(label))
+    };
+    let has_landing_content = landing
+        .map(|x| {
+            x.get(yaml_key("url")).is_some()
+                || x.get(yaml_key("shots")).is_some()
+                || x.get(yaml_key("assets")).is_some()
+        })
+        .unwrap_or(false);
+    let has_mobile_content = mobile_book
+        .as_ref()
+        .map(|x| {
+            x.get(yaml_key("sections"))
+                .and_then(Value::as_sequence)
+                .map(|v| !v.is_empty())
+                .unwrap_or(false)
+                || x.get(yaml_key("flows"))
+                    .and_then(Value::as_sequence)
+                    .map(|v| !v.is_empty())
+                    .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    let has_web_content = web
+        .map(|x| {
+            x.get(yaml_key("map")).is_some()
+                || x.get(yaml_key("sections"))
+                    .and_then(Value::as_sequence)
+                    .map(|v| !v.is_empty())
+                    .unwrap_or(false)
+                || x.get(yaml_key("flows"))
+                    .and_then(Value::as_sequence)
+                    .map(|v| !v.is_empty())
+                    .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    let has_desktop_content = desktop
+        .map(|x| {
+            x.get(yaml_key("sections"))
+                .and_then(Value::as_sequence)
+                .map(|v| !v.is_empty())
+                .unwrap_or(false)
+                || x.get(yaml_key("flows"))
+                    .and_then(Value::as_sequence)
+                    .map(|v| !v.is_empty())
+                    .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    let has_store_content = store
+        .map(|x| x.get(yaml_key("frames")).is_some() || x.get(yaml_key("play")).is_some())
+        .unwrap_or(false);
+    let detected_only = |key: &str, present: bool| !present && picked.contains(key);
+    let has_landing = has_landing_content || detected_only("landing", landing.is_some());
+    let has_mobile = has_mobile_content || detected_only("mobile", mobile_book.is_some());
+    let has_web = has_web_content || detected_only("web", web.is_some());
+    let has_desktop = has_desktop_content || detected_only("desktop", desktop.is_some());
+    let has_store = has_store_content || detected_only("store", store.is_some());
+    let has_reference = reference.is_some() || detected_only("reference", reference.is_some());
+    let mut panes = BTreeMap::<&str, String>::new();
+    if has_landing {
+        panes.insert(
+            "landing",
+            if has_landing_content {
+                landing_part(s, dir, &out, landing.unwrap())
+            } else {
+                empty_part("landing", "Landing")
+            },
+        );
+    }
+    if has_mobile {
+        panes.insert(
+            "mobile",
+            if has_mobile_content {
+                board_rows(s, dir, &out, mobile_book.as_ref().unwrap(), "m")
+            } else {
+                empty_part("mobile", "Mobile app")
+            },
+        );
+    }
+    if has_web {
+        panes.insert(
+            "web",
+            if has_web_content {
+                if web.unwrap().get(yaml_key("map")).is_some() {
+                    web_map_part(s, dir, &out, web.unwrap())
+                } else {
+                    board_rows(s, dir, &out, web.unwrap(), "w")
+                }
+            } else {
+                empty_part("web", "Web application")
+            },
+        );
+    }
+    if has_desktop {
+        panes.insert(
+            "desktop",
+            if has_desktop_content {
+                board_rows(s, dir, &out, desktop.unwrap(), "d")
+            } else {
+                empty_part("desktop", "Desktop app")
+            },
+        );
+    }
+    if has_store {
+        panes.insert(
+            "store",
+            if has_store_content {
+                store_part(s, dir, &out, store.unwrap())
+            } else {
+                empty_part("store", "App Store & Play")
+            },
+        );
+    }
+    if has_reference {
+        panes.insert(
+            "reference",
+            if reference.is_some() {
+                reference_part(s, dir, &out)
+            } else {
+                empty_part("reference", "Reference")
+            },
+        );
+    }
+    let order: Vec<(&str, &str, &str)> = [
+        ("landing", "Landing", "pl"),
+        ("mobile", "Mobile app", "pm"),
+        ("web", "Web application", "pw"),
+        ("desktop", "Desktop app", "pd"),
+        ("store", "App Store & Play", "pa"),
+        ("reference", "Reference", "pr"),
+    ]
+    .into_iter()
+    .filter(|(k, _, _)| panes.contains_key(k))
+    .collect();
+    let filters = design_filters(
+        &order
+            .iter()
+            .filter_map(|(k, _, _)| panes.get(k).cloned())
+            .collect::<Vec<_>>(),
+        s,
+    );
+    let checked = if panes.contains_key("mobile") {
+        "mobile"
+    } else {
+        order.first().map(|x| x.0).unwrap_or("mobile")
+    };
+    let radios = order
+        .iter()
+        .map(|(k, t, _)| {
+            format!(
+                "<label><input type=\"radio\" name=\"part\" value=\"{k}\"{}>{t}</label>",
+                if *k == checked { " checked" } else { "" }
+            )
+        })
+        .join("");
+    let links_in = get(s, "parts.links");
+    let link_href = |x: &str| {
+        if http_url(x) {
+            x.to_string()
+        } else {
+            href(&relative_path(&out, &dir.join(x)))
+        }
+    };
+    let links = match links_in {
+        Some(Value::Sequence(xs)) => xs
+            .iter()
+            .filter_map(|x| {
+                let label = opt_string(prop(Some(x), "label"))?;
+                let hrefv = opt_string(prop(Some(x), "href"))?;
+                Some(format!(
+                    "<a href=\"{}\" target=\"_blank\">{}</a>",
+                    e(link_href(&hrefv)),
+                    e(label)
+                ))
+            })
+            .join(""),
+        Some(Value::Mapping(m)) => m
+            .iter()
+            .map(|(k, v)| {
+                format!(
+                    "<a href=\"{}\" target=\"_blank\">{}</a>",
+                    e(link_href(&value_string(v))),
+                    e(value_string(k))
+                )
+            })
+            .join(""),
+        _ => String::new(),
+    };
+    let brand = if let Some(brandm) = part_obj(s, "brand") {
+        let icons = brandm
+            .get(yaml_key("icons"))
+            .and_then(Value::as_sequence)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|input| {
+                let file = if input.is_string() {
+                    opt_string(Some(&input))
+                } else {
+                    opt_string(prop(Some(&input), "file"))
+                };
+                file.into_iter()
+                    .flat_map(|f| scan_files(dir, Some(&Value::String(f)), true))
+                    .map(|f| {
+                        let label = opt_string(prop(Some(&input), "label")).unwrap_or_else(|| {
+                            let base = f.file_name().and_then(|x| x.to_str()).unwrap_or("");
+                            if base.contains("mono") {
+                                "Monochrome".into()
+                            } else {
+                                titleize(f.file_stem().and_then(|x| x.to_str()).unwrap_or(base))
+                            }
+                        });
+                        let r = e(rel_media(&out, &f));
+                        format!(
+                            "<figure><img src=\"{r}\" alt=\"{}\">{}</figure>",
+                            e(&label),
+                            e(&label)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .join("");
+        if icons.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "<div class=\"brand\">{icons}{}</div>",
+                opt_string(brandm.get(yaml_key("note")))
+                    .map(|n| format!(
+                        "<div style=\"font-size:13px;color:var(--muted);max-width:40ch\">{}</div>",
+                        e(n)
+                    ))
+                    .unwrap_or_default()
+            )
+        }
+    } else {
+        String::new()
+    };
+    let pane_html = order
+        .iter()
+        .map(|(k, _, cls)| {
+            format!(
+                "<div class=\"pane {cls}\">{}</div>",
+                panes.get(k).cloned().unwrap_or_default()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{} design book</title><style>{}</style></head><body><div class=\"wrap\">\n<h1>{} design book</h1><p class=\"lede\">{}</p>{}{}\n<div class=\"fb\">{}<div class=\"f\"><span>App part</span>{}</div></div>\n{}\n</div><script>{DESIGN_SCRIPT}</script></body></html>",
+        e(opt_string(get(s, "app.name")).unwrap_or_else(|| "App".into())),
+        design_css(s),
+        e(opt_string(get(s, "app.name")).unwrap_or_else(|| "App".into())),
+        e(opt_string(get(s, "app.pitch")).unwrap_or_default()),
+        if links.is_empty() { String::new() } else { format!("<div class=\"links\">{links}</div>") },
+        brand,
+        filters,
+        radios,
+        pane_html
+    )
+}
+
+pub fn build(s: &Spec, dir: &Path) -> PathBuf {
+    let out = book_dir(dir);
+    let _ = fs::create_dir_all(&out);
+    let _ = fs::write(out.join("compare.html"), compare_book(s, dir));
+    let _ = fs::write(out.join("design.html"), design_book(s, dir));
+    out
+}

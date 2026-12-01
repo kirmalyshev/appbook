@@ -1,0 +1,532 @@
+//! Port of the thumbs-specific tests from the old Bun suite.
+//! These launch real Chromium through appbook::thumbs::thumbs; a mutex serializes the browser/env cases.
+
+use appbook::books::{boards, design_book, desktop_images};
+use appbook::detect::{HttpGet, HttpResponse, ReqwestGet};
+use appbook::spec::Spec;
+use appbook::thumbs::{ensure_chromium, pinned_chrome_path, reference_captures, stale, thumbs};
+use std::cell::RefCell;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime};
+use tempfile::TempDir;
+
+fn yaml(x: &str) -> Spec {
+    serde_norway::from_str(x).unwrap()
+}
+fn tmp() -> TempDir {
+    tempfile::tempdir().unwrap()
+}
+
+static TEST_LOCK: Mutex<()> = Mutex::new(());
+fn test_lock() -> MutexGuard<'static, ()> {
+    TEST_LOCK.lock().unwrap()
+}
+
+// A tiny local HTTP server: one thread per connection, one response per connection.
+// The handler receives the request path and returns (status, content-type, body).
+fn serve<F>(handler: F) -> (u16, Arc<AtomicUsize>)
+where
+    F: Fn(&str) -> (u16, &'static str, Vec<u8>) + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits2 = hits.clone();
+    let handler = Arc::new(handler);
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut stream) = conn else { continue };
+            let handler = handler.clone();
+            let hits = hits2.clone();
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) => return,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => return,
+                    }
+                    if buf.len() > 65536 {
+                        return;
+                    }
+                }
+                hits.fetch_add(1, Ordering::SeqCst);
+                let req = String::from_utf8_lossy(&buf);
+                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let (status, ct, body) = handler(&path);
+                let reason = if (200..300).contains(&status) {
+                    "OK"
+                } else {
+                    "Error"
+                };
+                let head = format!(
+                    "HTTP/1.1 {status} {reason}\r\ncontent-type: {ct}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+            });
+        }
+    });
+    (port, hits)
+}
+
+fn jpeg_size(bytes: &[u8]) -> (u32, u32) {
+    let mut at = 2usize;
+    while at + 9 < bytes.len() {
+        if bytes[at] != 0xff {
+            at += 1;
+            continue;
+        }
+        let marker = bytes[at + 1];
+        if marker == 0xc0 || marker == 0xc2 {
+            let height = ((bytes[at + 5] as u32) << 8) | bytes[at + 6] as u32;
+            let width = ((bytes[at + 7] as u32) << 8) | bytes[at + 8] as u32;
+            return (width, height);
+        }
+        if marker == 0xd8 || marker == 0x01 || (0xd0..=0xd7).contains(&marker) {
+            at += 2;
+        } else {
+            at += 2 + (((bytes[at + 2] as usize) << 8) | bytes[at + 3] as usize);
+        }
+    }
+    panic!("no JPEG size marker");
+}
+
+struct Mock<F: Fn(&str) -> HttpResponse>(F);
+impl<F: Fn(&str) -> HttpResponse> HttpGet for Mock<F> {
+    fn get(&self, url: &str) -> Result<HttpResponse, String> {
+        Ok((self.0)(url))
+    }
+}
+
+fn collect(lines: &RefCell<Vec<String>>, s: &Spec, dir: &Path, http: &dyn HttpGet) -> Vec<String> {
+    thumbs(
+        s,
+        dir,
+        &mut |l| lines.borrow_mut().push(l.to_string()),
+        http,
+    )
+}
+
+#[test]
+fn desktop_local_and_url_images_and_caching() {
+    let _guard = test_lock();
+    let t = tmp();
+    let dir = t.path();
+    fs::create_dir_all(dir.join("images")).unwrap();
+    fs::write(dir.join("images/local.jpg"), "local image").unwrap();
+    let (port, hits) = serve(|_| (200, "image/jpeg", b"downloaded image".to_vec()));
+    let remote = format!("http://127.0.0.1:{port}/active.jpg");
+    let s = yaml(&format!(
+        "parts:\n  desktop:\n    sections:\n      - section: In Lightroom Classic\n        boards:\n          - images/*.jpg\n          - {remote}\n"
+    ));
+    let http = ReqwestGet::default();
+    let lines = RefCell::new(vec![]);
+    assert_eq!(collect(&lines, &s, dir, &http), Vec::<String>::new());
+    let downloaded = dir.join("book/shots/desktop/in-lightroom-classic/active.jpg");
+    assert!(downloaded.exists());
+    assert_eq!(fs::read_to_string(&downloaded).unwrap(), "downloaded image");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    // second run: the cached download is not fetched again
+    assert_eq!(collect(&lines, &s, dir, &http), Vec::<String>::new());
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let d = design_book(&s, dir);
+    assert_eq!(d.matches("<figure class=\"s w\"").count(), 2);
+    assert!(d.contains("src=\"../images/local.jpg\""));
+    assert!(d.contains("src=\"./shots/desktop/in-lightroom-classic/active.jpg\""));
+    assert!(d.contains("<figcaption>local.jpg</figcaption>"));
+    assert!(d.contains("<figcaption>active.jpg</figcaption>"));
+}
+
+#[test]
+fn duplicate_remote_image_names_are_stable_and_distinct() {
+    let _guard = test_lock();
+    let t = tmp();
+    let dir = t.path();
+    let s = yaml(
+        "parts:\n  desktop:\n    sections:\n      - section: Editor\n        boards:\n          - https://a.example/x/active.jpg\n          - https://b.example/y/active.jpg\n          - https://a.example/x/active.jpg\n",
+    );
+    let names: Vec<String> = desktop_images(&s, dir, None)
+        .into_iter()
+        .map(|x| x.name)
+        .collect();
+    assert_eq!(names[0], "active.jpg");
+    assert_eq!(names.len(), 2);
+    let n = &names[1];
+    assert!(n.starts_with("active-") && n.ends_with(".jpg"));
+    let middle = &n["active-".len()..n.len() - ".jpg".len()];
+    assert_eq!(middle.len(), 8);
+    assert!(middle.chars().all(|c| c.is_ascii_hexdigit()));
+}
+
+#[test]
+fn failed_desktop_image_logs_once_and_is_not_fatal() {
+    let _guard = test_lock();
+    let t = tmp();
+    let dir = t.path();
+    let (port, _) = serve(|_| (500, "text/plain", b"no".to_vec()));
+    let remote = format!("http://127.0.0.1:{port}/missing.jpg");
+    let s = yaml(&format!(
+        "parts:\n  desktop:\n    sections:\n      - section: Editor\n        boards:\n          - {remote}\n"
+    ));
+    let http = ReqwestGet::default();
+    let lines = RefCell::new(vec![]);
+    assert_eq!(collect(&lines, &s, dir, &http), Vec::<String>::new());
+    let lines = lines.borrow();
+    let matching: Vec<_> = lines
+        .iter()
+        .filter(|l| l.starts_with(&format!("desktop image {remote}")))
+        .collect();
+    assert_eq!(matching.len(), 1);
+    assert!(matching[0].contains("HTTP 500"));
+    assert!(!dir.join("book/shots/desktop/editor/missing.jpg").exists());
+}
+
+#[test]
+fn reference_capture_inventory_and_skipped_reference() {
+    let _guard = test_lock();
+    let t = tmp();
+    let out = t.path().join("book");
+    let s = yaml(
+        "parts:\n  reference: {}\ncompetitors:\n  - name: Aftershoot\n    url:\n      - https://aftershoot.com\n      - https://aftershoot.com/pricing\n",
+    );
+    let caps = reference_captures(&s, &out);
+    let got: Vec<_> = caps
+        .iter()
+        .map(|x| {
+            (
+                x.competitor.clone().unwrap(),
+                x.page.clone(),
+                x.w,
+                x.shot.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (
+                "Aftershoot".to_string(),
+                "home".to_string(),
+                390,
+                out.join("shots/reference/aftershoot/home-390.jpg")
+            ),
+            (
+                "Aftershoot".to_string(),
+                "home".to_string(),
+                1280,
+                out.join("shots/reference/aftershoot/home-1280.jpg")
+            ),
+            (
+                "Aftershoot".to_string(),
+                "pricing".to_string(),
+                390,
+                out.join("shots/reference/aftershoot/pricing-390.jpg")
+            ),
+            (
+                "Aftershoot".to_string(),
+                "pricing".to_string(),
+                1280,
+                out.join("shots/reference/aftershoot/pricing-1280.jpg")
+            ),
+        ]
+    );
+    let skipped = yaml(
+        "parts:\n  reference: false\ncompetitors:\n  - name: Aftershoot\n    url:\n      - https://aftershoot.com\n",
+    );
+    assert!(reference_captures(&skipped, &out).is_empty());
+}
+
+#[test]
+fn board_capture_fresh_css_redo_and_jpeg_dimensions() {
+    let _guard = test_lock();
+    let t = tmp();
+    let dir = t.path();
+    fs::create_dir_all(dir.join("b")).unwrap();
+    fs::write(dir.join("b/s.css"), "body{margin:0;background:#1E6B3C}").unwrap();
+    fs::write(
+        dir.join("b/one.html"),
+        "<link rel=stylesheet href='s.css?v=2'><p>one</p>",
+    )
+    .unwrap();
+    let s = yaml("screens:\n  - section: S\n    boards: b/*.html\n");
+    let http = Mock(|_| HttpResponse {
+        status: 404,
+        body: vec![],
+    });
+    let lines = RefCell::new(vec![]);
+    assert_eq!(collect(&lines, &s, dir, &http), Vec::<String>::new());
+    let b = boards(&s, dir).into_iter().next().unwrap();
+    let jpg = fs::read(dir.join("book").join(&b.shot)).unwrap();
+    assert_eq!([jpg[0], jpg[1]], [0xff, 0xd8]);
+    // 390x844 at 2x: width 780, height 1688
+    assert_eq!(jpeg_size(&jpg), (780, 1688));
+    let out = dir.join("book");
+    assert!(!stale(&b, &out));
+    let before = lines.borrow().len();
+    assert_eq!(collect(&lines, &s, dir, &http), Vec::<String>::new());
+    assert_eq!(lines.borrow()[before], "0 of 1 captures to render");
+    // date the css in the future: the capture is redone
+    let later = SystemTime::now() + Duration::from_secs(3600);
+    let css = fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join("b/s.css"))
+        .unwrap();
+    css.set_modified(later).unwrap();
+    drop(css);
+    assert!(stale(&b, &out));
+    let before = lines.borrow().len();
+    collect(&lines, &s, dir, &http);
+    assert_eq!(lines.borrow()[before], "1 of 1 captures to render");
+    assert!(stale(&b, &out)); // the css is still dated in the future
+}
+
+#[test]
+fn landing_urls_capture_full_pages_one_set_per_path() {
+    let _guard = test_lock();
+    let t = tmp();
+    let dir = t.path();
+    let (port, _) = serve(|_| {
+        (
+            200,
+            "text/html",
+            b"<!doctype html><style>body{margin:0}main{height:2000px}</style><main>landing</main>"
+                .to_vec(),
+        )
+    });
+    let base = format!("http://127.0.0.1:{port}");
+    fs::create_dir_all(dir.join("book/shots/landing")).unwrap();
+    for name in ["home", "help.html"] {
+        for w in [390, 1280] {
+            fs::write(dir.join(format!("book/shots/landing/{name}-{w}.jpg")), "").unwrap();
+        }
+    }
+    let s = yaml(&format!(
+        "parts:\n  landing:\n    url:\n      - {base}/\n      - {base}/help.html\n"
+    ));
+    let http = Mock(|_| HttpResponse {
+        status: 404,
+        body: vec![],
+    });
+    let lines = RefCell::new(vec![]);
+    assert_eq!(collect(&lines, &s, dir, &http), Vec::<String>::new());
+    assert_eq!(lines.borrow()[0], "4 of 4 captures to render");
+    for name in ["home", "help.html"] {
+        for w in [390, 1280] {
+            assert!(dir
+                .join(format!("book/shots/landing/{name}-{w}.jpg"))
+                .exists());
+        }
+    }
+    let bytes = fs::read(dir.join("book/shots/landing/home-1280.jpg")).unwrap();
+    let (_, height) = jpeg_size(&bytes);
+    assert!(
+        height > 800,
+        "full page height {height} should exceed the 800 viewport"
+    );
+    let d = design_book(&s, dir);
+    assert!(d.contains("src=\"./shots/landing/home-390.jpg\""));
+    assert!(d.contains("src=\"./shots/landing/help.html-390.jpg\""));
+    assert!(d.contains("<h3>help.html</h3>"));
+    let before = lines.borrow().len();
+    assert_eq!(collect(&lines, &s, dir, &http), Vec::<String>::new());
+    assert_eq!(lines.borrow()[before], "0 of 4 captures to render");
+}
+
+#[test]
+fn url_capture_waits_for_content_injected_after_load() {
+    let _guard = test_lock();
+    let t = tmp();
+    let dir = t.path();
+    let (port, _) = serve(|_| {
+        (
+            200,
+            "text/html",
+            br#"<!doctype html><style>body{margin:0}main{height:100px}#late{height:1800px}</style><main>landing</main><script>setTimeout(() => document.body.appendChild(Object.assign(document.createElement("div"), { id: "late" })), 100)</script>"#.to_vec(),
+        )
+    });
+    let s = yaml(&format!(
+        "parts:\n  landing:\n    url: http://127.0.0.1:{port}/late\n"
+    ));
+    let http = Mock(|_| HttpResponse {
+        status: 404,
+        body: vec![],
+    });
+    let lines = RefCell::new(vec![]);
+    assert_eq!(collect(&lines, &s, dir, &http), Vec::<String>::new());
+    let bytes = fs::read(dir.join("book/shots/landing/late-1280.jpg")).unwrap();
+    let (_, height) = jpeg_size(&bytes);
+    assert!(
+        height > 1500,
+        "height {height} should include the late-injected content"
+    );
+}
+
+#[test]
+fn competitor_subframe_http_error_does_not_fail_main_capture() {
+    let _guard = test_lock();
+    let t = tmp();
+    let dir = t.path();
+    let (port, _) = serve(|path| {
+        if path == "/" {
+            (
+                200,
+                "text/html",
+                br#"<!doctype html><main>competitor</main><iframe src="/frame"></iframe>"#.to_vec(),
+            )
+        } else {
+            (404, "text/plain", b"missing".to_vec())
+        }
+    });
+    let url = format!("http://127.0.0.1:{port}/");
+    let s = yaml(&format!(
+        "parts:\n  reference: {{}}\ncompetitors:\n  - name: Rival\n    url: {url}\n"
+    ));
+    let http = Mock(|_| HttpResponse {
+        status: 404,
+        body: vec![],
+    });
+    let lines = RefCell::new(vec![]);
+    assert_eq!(collect(&lines, &s, dir, &http), Vec::<String>::new());
+    assert!(dir.join("book/shots/reference/rival/home-390.jpg").exists());
+    assert!(!lines
+        .borrow()
+        .iter()
+        .any(|l| l.starts_with(&format!("Rival: {url}"))));
+}
+
+#[test]
+fn failed_competitor_url_logs_http_once_and_is_not_fatal() {
+    let _guard = test_lock();
+    let t = tmp();
+    let dir = t.path();
+    let (port, _) = serve(|_| (403, "text/plain", b"cloudflare".to_vec()));
+    let url = format!("http://127.0.0.1:{port}/");
+    let s = yaml(&format!(
+        "parts:\n  reference: {{}}\ncompetitors:\n  - name: Imagen\n    url: {url}\n"
+    ));
+    let http = Mock(|_| HttpResponse {
+        status: 404,
+        body: vec![],
+    });
+    let lines = RefCell::new(vec![]);
+    assert_eq!(collect(&lines, &s, dir, &http), Vec::<String>::new());
+    let lines = lines.borrow();
+    let failures: Vec<_> = lines
+        .iter()
+        .filter(|l| l.starts_with(&format!("Imagen: {url}")))
+        .collect();
+    assert_eq!(failures.len(), 1);
+    assert!(failures[0].contains("HTTP 403"));
+    assert!(!dir
+        .join("book/shots/reference/imagen/home-390.jpg")
+        .exists());
+}
+
+#[test]
+fn tall_mobile_landing_drops_to_1x_before_texture_cap() {
+    let _guard = test_lock();
+    let t = tmp();
+    let dir = t.path();
+    let (port, _) = serve(|_| {
+        (
+            200,
+            "text/html",
+            b"<!doctype html><style>body{margin:0}main{height:8900px}footer{height:100px;background:#f00}</style><main>landing</main><footer></footer>".to_vec(),
+        )
+    });
+    let s = yaml(&format!(
+        "parts:\n  landing:\n    url: http://127.0.0.1:{port}/tall\n"
+    ));
+    let http = Mock(|_| HttpResponse {
+        status: 404,
+        body: vec![],
+    });
+    let lines = RefCell::new(vec![]);
+    assert_eq!(collect(&lines, &s, dir, &http), Vec::<String>::new());
+    assert_eq!(lines.borrow()[0], "2 of 2 captures to render");
+    let bytes = fs::read(dir.join("book/shots/landing/tall-390.jpg")).unwrap();
+    // 1x scale: exactly 390 wide, and the full 9000 css px tall, under the 16384 cap
+    assert_eq!(jpeg_size(&bytes), (390, 9000));
+    let lines = lines.borrow();
+    assert!(!lines.iter().any(|l| l.contains("cut at")));
+}
+
+#[test]
+fn landing_past_device_texture_cap_is_clipped_and_logged() {
+    let _guard = test_lock();
+    let t = tmp();
+    let dir = t.path();
+    let (port, _) = serve(|_| {
+        (
+            200,
+            "text/html",
+            b"<!doctype html><style>body{margin:0}main{height:17000px}@media (min-width:500px){main{height:100px}}</style><main>landing</main>".to_vec(),
+        )
+    });
+    let s = yaml(&format!(
+        "parts:\n  landing:\n    url: http://127.0.0.1:{port}/huge\n"
+    ));
+    let http = Mock(|_| HttpResponse {
+        status: 404,
+        body: vec![],
+    });
+    let lines = RefCell::new(vec![]);
+    assert_eq!(collect(&lines, &s, dir, &http), Vec::<String>::new());
+    let bytes = fs::read(dir.join("book/shots/landing/huge-390.jpg")).unwrap();
+    assert_eq!(jpeg_size(&bytes), (390, 16384));
+    let lines = lines.borrow();
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.contains("capture cut at 16384 px"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn chromium_resolution_prefers_appbook_chrome_then_pinned_cache() {
+    let _guard = test_lock();
+    struct EnvReset;
+    impl Drop for EnvReset {
+        fn drop(&mut self) {
+            std::env::remove_var("APPBOOK_CHROME");
+        }
+    }
+    let _env_reset = EnvReset;
+    let t = tmp();
+    let fake = t.path().join("fake-chrome");
+    fs::write(&fake, "x").unwrap();
+    std::env::set_var("APPBOOK_CHROME", &fake);
+    let mut lines = vec![];
+    let p = ensure_chromium(&mut |l| lines.push(l.to_string())).unwrap();
+    assert_eq!(p, fake);
+    // a nonexistent APPBOOK_CHROME is ignored in favour of the pinned cache
+    std::env::set_var("APPBOOK_CHROME", t.path().join("missing-chrome"));
+    if pinned_chrome_path().exists() {
+        let p = ensure_chromium(&mut |l| lines.push(l.to_string())).unwrap();
+        assert_eq!(p, pinned_chrome_path());
+        // nothing was downloaded: no install log line
+        assert!(!lines.iter().any(|l| l.contains("downloading")));
+    }
+    std::env::remove_var("APPBOOK_CHROME");
+    if pinned_chrome_path().exists() {
+        let p = ensure_chromium(&mut |_| {}).unwrap();
+        assert_eq!(p, pinned_chrome_path());
+    }
+}

@@ -1,0 +1,5 @@
+[
+  {"now":"home-1280.png","target":"boards/web-home.html","screen":"home","state":"today","width":1280,"note":"wide home"},
+  {"now":"home-390.png","target":"boards/web-home.html","screen":"home","state":"today","width":390,"note":"narrow home"},
+  {"now":null,"target":"boards/web-home.html","screen":"admin","state":"accounts","width":1280,"note":"admin target only"}
+]
