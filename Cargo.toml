@@ -28,7 +28,7 @@ serde_norway = "0.9.42"
 sha2 = "0.10"
 tungstenite = "0.26"
 url = "2"
-zip = { version = "=9.8.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
 tempfile = "3"
