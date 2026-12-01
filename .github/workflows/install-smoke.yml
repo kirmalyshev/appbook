@@ -5,6 +5,12 @@ on:
     branches: ["main"]
   release:
     types: [published]
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      plan:
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -68,7 +74,7 @@ jobs:
           test -f "$smoke/idea/product/appbook/book/design.html"
 
   smoke-published-release:
-    if: github.event_name == 'release'
+    if: github.event_name != 'pull_request'
     strategy:
       fail-fast: false
       matrix:
