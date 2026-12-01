@@ -2,6 +2,7 @@ pub mod books;
 pub mod detect;
 pub mod interview;
 pub mod project;
+pub mod quick;
 pub mod run;
 pub mod skill;
 pub mod spec;

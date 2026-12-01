@@ -71,6 +71,48 @@ fn pinned_chrome_in(cache_root: &Path) -> PathBuf {
         .join(exe)
 }
 
+fn chrome_for_testing_available() -> bool {
+    cfg!(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "windows", target_arch = "x86_64")
+    ))
+}
+
+fn path_executable(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    true
+}
+
+fn system_chromium() -> Option<PathBuf> {
+    let names = [
+        "chromium",
+        "chromium-browser",
+        "google-chrome",
+        "google-chrome-stable",
+    ];
+    for dir in std::env::split_paths(&std::env::var_os("PATH")?) {
+        for name in names {
+            let path = dir.join(name);
+            if path_executable(&path) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
 pub fn pinned_chrome_path() -> PathBuf {
     pinned_chrome_in(&dirs::cache_dir().unwrap_or_else(|| PathBuf::from(".")))
 }
@@ -126,13 +168,173 @@ pub fn ensure_chromium(log: &mut dyn FnMut(&str)) -> Result<PathBuf, String> {
         }
     }
     let cache_root = dirs::cache_dir().unwrap_or_else(|| PathBuf::from("."));
+    let pinned = pinned_chrome_in(&cache_root);
+    if pinned.exists() {
+        return Ok(pinned);
+    }
+    if let Some(path) = system_chromium() {
+        return Ok(path);
+    }
+    if !chrome_for_testing_available() {
+        return Err("linux-arm64 has no Chrome for Testing build: install chromium or google-chrome so it is on PATH, or set APPBOOK_CHROME to a Chromium binary".into());
+    }
     ensure_chromium_in(&cache_root, log, &|url| {
         reqwest::blocking::get(url)
-            .map_err(|e| format!("could not download Chromium: {e}"))?
+            .map_err(|e| format!("could not reach {url}: {e}"))?
             .bytes()
             .map(|b| b.to_vec())
-            .map_err(|e| format!("could not download Chromium: {e}"))
+            .map_err(|e| format!("could not reach {url}: {e}"))
     })
+}
+
+fn library_package(lib: &str) -> Option<&'static str> {
+    let pairs: &[(&str, &str)] = &[
+        ("libnss3.so", "libnss3"),
+        ("libnssutil3.so", "libnss3"),
+        ("libsmime3.so", "libnss3"),
+        ("libnspr4.so", "libnspr4"),
+        ("libplc4.so", "libnspr4"),
+        ("libplds4.so", "libnspr4"),
+        ("libatk-1.0.so", "libatk1.0-0"),
+        ("libatk-bridge-2.0.so", "libatk-bridge2.0-0"),
+        ("libatspi.so", "libatspi2.0-0"),
+        ("libatomic.so", "libatomic1"),
+        ("libavahi-client.so", "libavahi-client3"),
+        ("libavahi-common.so", "libavahi-common3"),
+        ("libblkid.so", "libblkid1"),
+        ("libbrotlicommon.so", "libbrotli1"),
+        ("libbrotlidec.so", "libbrotli1"),
+        ("libbz2.so", "libbz2-1.0"),
+        ("libcairo.so", "libcairo2"),
+        ("libcom_err.so", "libcom-err2"),
+        ("libcups.so", "libcups2"),
+        ("libdatrie.so", "libdatrie1"),
+        ("libdbus-1.so", "libdbus-1-3"),
+        ("libdrm.so", "libdrm2"),
+        ("libexpat.so", "libexpat1"),
+        ("libffi.so", "libffi8"),
+        ("libfontconfig.so", "libfontconfig1"),
+        ("libfreetype.so", "libfreetype6"),
+        ("libfribidi.so", "libfribidi0"),
+        ("libgbm.so", "libgbm1"),
+        ("libgio-2.0.so", "libglib2.0-0"),
+        ("libglib-2.0.so", "libglib2.0-0"),
+        ("libgmodule-2.0.so", "libglib2.0-0"),
+        ("libgobject-2.0.so", "libglib2.0-0"),
+        ("libgmp.so", "libgmp10"),
+        ("libgnutls.so", "libgnutls30"),
+        ("libgraphite2.so", "libgraphite2-3"),
+        ("libgssapi_krb5.so", "libgssapi-krb5-2"),
+        ("libharfbuzz.so", "libharfbuzz0b"),
+        ("libhogweed.so", "libhogweed6"),
+        ("libidn2.so", "libidn2-0"),
+        ("libk5crypto.so", "libk5crypto3"),
+        ("libkeyutils.so", "libkeyutils1"),
+        ("libkrb5.so", "libkrb5-3"),
+        ("libkrb5support.so", "libkrb5support0"),
+        ("libmount.so", "libmount1"),
+        ("libnettle.so", "libnettle8"),
+        ("libp11-kit.so", "libp11-kit0"),
+        ("libpango-1.0.so", "libpango-1.0-0"),
+        ("libpcre2-8.so", "libpcre2-8-0"),
+        ("libpixman-1.so", "libpixman-1-0"),
+        ("libpng16.so", "libpng16-16"),
+        ("libselinux.so", "libselinux1"),
+        ("libsystemd.so", "libsystemd0"),
+        ("libtasn1.so", "libtasn1-6"),
+        ("libthai.so", "libthai0"),
+        ("libudev.so", "libudev1"),
+        ("libunistring.so", "libunistring5"),
+        ("libX11.so", "libx11-6"),
+        ("libXau.so", "libxau6"),
+        ("libxcb-render.so", "libxcb-render0"),
+        ("libxcb-shm.so", "libxcb-shm0"),
+        ("libxcb.so", "libxcb1"),
+        ("libXcomposite.so", "libxcomposite1"),
+        ("libXdamage.so", "libxdamage1"),
+        ("libXdmcp.so", "libxdmcp6"),
+        ("libXext.so", "libxext6"),
+        ("libXfixes.so", "libxfixes3"),
+        ("libXi.so", "libxi6"),
+        ("libxkbcommon.so", "libxkbcommon0"),
+        ("libXrandr.so", "libxrandr2"),
+        ("libXrender.so", "libxrender1"),
+        ("libXRes.so", "libxres1"),
+        ("libXtst.so", "libxtst6"),
+        ("libXss.so", "libxss1"),
+        ("libz.so", "zlib1g"),
+        ("libasound.so", "libasound2"),
+    ];
+    pairs
+        .iter()
+        .find(|(prefix, _)| lib.starts_with(prefix))
+        .map(|(_, package)| *package)
+}
+
+pub fn missing_libraries_from_ldd(output: &str) -> Vec<String> {
+    let mut out = Vec::<String>::new();
+    for line in output.lines() {
+        if !line.contains("=> not found") {
+            continue;
+        }
+        let lib = line
+            .split("=>")
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .next()
+            .unwrap_or("");
+        if !lib.is_empty() && !out.iter().any(|x| x == lib) {
+            out.push(lib.to_string());
+        }
+    }
+    out
+}
+
+pub fn missing_libraries_message(output: &str) -> Option<String> {
+    let libs = missing_libraries_from_ldd(output);
+    if libs.is_empty() {
+        return None;
+    }
+    let mut packages = Vec::<String>::new();
+    for lib in &libs {
+        if let Some(package) = library_package(lib) {
+            if !packages.iter().any(|x| x == package) {
+                packages.push(package.to_string());
+            }
+        }
+    }
+    let install = if packages.is_empty() {
+        "install the packages that provide them with your system package manager".to_string()
+    } else {
+        format!("sudo apt-get install -y {}", packages.join(" "))
+    };
+    Some(format!(
+        "Chrome is missing shared libraries: {}\n{install}",
+        libs.join(", ")
+    ))
+}
+
+fn ldd_missing_libraries(chrome: &Path) -> Option<String> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let out = Command::new("ldd").arg(chrome).output().ok()?;
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    missing_libraries_message(&text)
+}
+
+fn chrome_start_error(chrome: &Path, base: impl AsRef<str>) -> String {
+    let base = base.as_ref();
+    if let Some(missing) = ldd_missing_libraries(chrome) {
+        format!("{base}\n{missing}")
+    } else {
+        base.to_string()
+    }
 }
 
 struct CdpBrowser {
@@ -171,7 +373,7 @@ impl CdpBrowser {
             .stderr(Stdio::piped())
             .stdout(Stdio::null())
             .spawn()
-            .map_err(|e| format!("{}: {e}", chrome.display()))?;
+            .map_err(|e| chrome_start_error(&chrome, format!("{}: {e}", chrome.display())))?;
         let stderr = child.stderr.take().ok_or("Chromium stderr was not piped")?;
         let mut reader = BufReader::new(stderr);
         let mut line = String::new();
@@ -179,7 +381,13 @@ impl CdpBrowser {
         let wsurl = loop {
             line.clear();
             match reader.read_line(&mut line) {
-                Ok(0) => return Err("Chromium exited before exposing CDP".into()),
+                Ok(0) => {
+                    let _ = child.kill();
+                    return Err(chrome_start_error(
+                        &chrome,
+                        "Chromium exited before exposing CDP",
+                    ));
+                }
                 Ok(_) => {
                     if let Some(at) = line.find("DevTools listening on ") {
                         let u = line[at + "DevTools listening on ".len()..]
@@ -191,7 +399,11 @@ impl CdpBrowser {
                 Err(e) => return Err(e.to_string()),
             }
             if Instant::now() > deadline {
-                return Err("timed out waiting for Chromium CDP".into());
+                let _ = child.kill();
+                return Err(chrome_start_error(
+                    &chrome,
+                    "timed out waiting for Chromium CDP",
+                ));
             }
         };
         let (mut ws, _) = connect(&wsurl).map_err(|e| format!("{wsurl}: {e}"))?;
@@ -373,6 +585,10 @@ fn open_page(
         Some(&p.session),
     )?;
     let nav = browser.send("Page.navigate", json!({"url":url}), Some(&p.session))?;
+    if let Some(error) = nav.get("errorText").and_then(|x| x.as_str()) {
+        browser.close_target(&p.target);
+        return Err(format!("page could not be reached: {error}"));
+    }
     if let Some(frame) = nav.get("frameId").and_then(|x| x.as_str()) {
         browser
             .document_frame
@@ -580,18 +796,16 @@ fn capture_landing(
         let p = open_page(browser, &x.url, x.w, x.h, scale)?;
         // networkidle is intentionally bounded: long-poll pages must not hang a capture.
         network_idle(browser, &p.session);
-        if x.competitor.is_some() {
-            match browser.main_document_status(&p.session) {
-                None => {
-                    browser.close_target(&p.target);
-                    return Err("no response".into());
-                }
-                Some(status) if !(200..300).contains(&status) => {
-                    browser.close_target(&p.target);
-                    return Err(format!("HTTP {status}"));
-                }
-                _ => {}
+        match browser.main_document_status(&p.session) {
+            None => {
+                browser.close_target(&p.target);
+                return Err("page could not be reached: no response".into());
             }
+            Some(status) if !(200..300).contains(&status) => {
+                browser.close_target(&p.target);
+                return Err(format!("page could not be reached: HTTP {status}"));
+            }
+            _ => {}
         }
         let height = eval_f64(
             browser,

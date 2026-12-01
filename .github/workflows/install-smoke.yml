@@ -1,0 +1,97 @@
+name: Install smoke
+
+on:
+  pull_request:
+    branches: ["main"]
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+env:
+  DIST_VERSION: 0.34.0
+
+jobs:
+  build-linux-artifact:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install dist
+        shell: bash
+        run: curl --proto '=https' --tlsv1.2 -LsSf "https://github.com/axodotdev/cargo-dist/releases/download/v${DIST_VERSION}/cargo-dist-installer.sh" | sh
+      - name: Build the linux artifact and installer
+        run: dist build --target x86_64-unknown-linux-gnu --output-format=json > dist-manifest.json
+      - name: Pack dist output
+        run: tar -cf appbook-dist.tar -C target distrib
+      - name: Upload dist output
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: appbook-dist-linux
+          path: appbook-dist.tar
+          retention-days: 1
+
+  smoke-local-artifact:
+    if: github.event_name == 'pull_request'
+    needs: build-linux-artifact
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download dist output
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: appbook-dist-linux
+      - name: Unpack dist output
+        run: tar -xf appbook-dist.tar
+      - name: Install with the generated installer
+        env:
+          APPBOOK_DOWNLOAD_URL: file://${{ github.workspace }}/distrib
+          APPBOOK_INSTALL_DIR: ${{ github.workspace }}/smoke-install
+          APPBOOK_NO_MODIFY_PATH: 1
+        run: sh distrib/appbook-installer.sh
+      - name: Smoke a URL and an idea
+        env:
+          APPBOOK: ${{ github.workspace }}/smoke-install/bin/appbook
+        shell: bash
+        run: |
+          set -euo pipefail
+          smoke="$(mktemp -d)"
+          mkdir "$smoke/url" "$smoke/idea"
+          (cd "$smoke/url" && "$APPBOOK" https://example.com)
+          test -f "$smoke/url/product/appbook/book/compare.html"
+          test -f "$smoke/url/product/appbook/book/design.html"
+          test -f "$smoke/url/product/appbook/book/shots/landing/home-390.jpg"
+          (cd "$smoke/idea" && "$APPBOOK" "a test idea")
+          test -f "$smoke/idea/product/appbook/book/compare.html"
+          test -f "$smoke/idea/product/appbook/book/design.html"
+
+  smoke-published-release:
+    if: github.event_name == 'release'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-14, macos-13]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Install the published release with the README one-liner
+        env:
+          APPBOOK_INSTALL_DIR: ${{ runner.temp }}/appbook-install
+          APPBOOK_NO_MODIFY_PATH: 1
+        run: curl --proto '=https' --tlsv1.2 -LsSf https://github.com/kirmalyshev/appbook/releases/latest/download/appbook-installer.sh | sh
+      - name: Smoke a URL and an idea
+        env:
+          APPBOOK: ${{ runner.temp }}/appbook-install/bin/appbook
+        shell: bash
+        run: |
+          set -euo pipefail
+          smoke="$(mktemp -d)"
+          mkdir "$smoke/url" "$smoke/idea"
+          (cd "$smoke/url" && "$APPBOOK" https://example.com)
+          test -f "$smoke/url/product/appbook/book/compare.html"
+          test -f "$smoke/url/product/appbook/book/design.html"
+          test -f "$smoke/url/product/appbook/book/shots/landing/home-390.jpg"
+          (cd "$smoke/idea" && "$APPBOOK" "a test idea")
+          test -f "$smoke/idea/product/appbook/book/compare.html"
+          test -f "$smoke/idea/product/appbook/book/design.html"

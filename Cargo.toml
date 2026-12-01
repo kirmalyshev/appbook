@@ -32,3 +32,11 @@ zip = { version = "=9.8.2", default-features = false, features = ["deflate-flate
 
 [dev-dependencies]
 tempfile = "3"
+
+[package.metadata.dist]
+dist = true
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"
