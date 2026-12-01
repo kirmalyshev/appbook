@@ -438,6 +438,24 @@ fn failed_competitor_url_logs_http_once_and_is_not_fatal() {
 }
 
 #[test]
+fn failed_landing_url_is_one_line_and_not_repeated() {
+    let _guard = test_lock();
+    let t = tmp();
+    let dir = t.path();
+    let (port, _) = serve(|_| (500, "text/plain", b"no".to_vec()));
+    let url = format!("http://127.0.0.1:{port}/");
+    let s = yaml(&format!("parts:\n  landing:\n    url: {url}\n"));
+    let http = Mock(|_| HttpResponse {
+        status: 404,
+        body: vec![],
+    });
+    let lines = RefCell::new(vec![]);
+    let failed = collect(&lines, &s, dir, &http);
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0].matches("HTTP 500").count(), 1);
+}
+
+#[test]
 fn tall_mobile_landing_drops_to_1x_before_texture_cap() {
     let _guard = test_lock();
     let t = tmp();

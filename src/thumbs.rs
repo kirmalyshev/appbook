@@ -790,6 +790,16 @@ pub fn reference_captures(s: &Spec, out: &Path) -> Vec<LandingCapture> {
     outv
 }
 
+fn dedup_errors(errs: Vec<String>) -> Vec<String> {
+    let mut out = Vec::<String>::new();
+    for err in errs {
+        if !out.iter().any(|x| x == &err) {
+            out.push(err);
+        }
+    }
+    out
+}
+
 fn capture_landing(
     browser: &mut CdpBrowser,
     x: &LandingCapture,
@@ -928,15 +938,19 @@ pub fn thumbs(s: &Spec, dir: &Path, log: &mut dyn FnMut(&str), http: &dyn HttpGe
                     .map(|c| format!("{c}: "))
                     .unwrap_or_default(),
                 x.url,
-                errs.join(", then ")
+                dedup_errors(errs).join(", then ")
             );
             if let Some(comp) = &x.competitor {
                 if reference_logged.insert(format!("{comp}\0{}", x.url)) {
                     log(&line);
                 }
             } else {
-                landing_failed.push(line.clone());
-                failed.push(line);
+                if !landing_failed.iter().any(|x| x == &line) {
+                    landing_failed.push(line.clone());
+                }
+                if !failed.iter().any(|x| x == &line) {
+                    failed.push(line);
+                }
             }
         }
     }
@@ -958,7 +972,11 @@ pub fn thumbs(s: &Spec, dir: &Path, log: &mut dyn FnMut(&str), http: &dyn HttpGe
             }
         }
         if errs.len() == 3 {
-            failed.push(format!("{}: {}", b.file.display(), errs.join(", then ")));
+            failed.push(format!(
+                "{}: {}",
+                b.file.display(),
+                dedup_errors(errs).join(", then ")
+            ));
         }
     }
     failed
