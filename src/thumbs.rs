@@ -172,10 +172,10 @@ pub fn ensure_chromium(log: &mut dyn FnMut(&str)) -> Result<PathBuf, String> {
     if pinned.exists() {
         return Ok(pinned);
     }
-    if let Some(path) = system_chromium() {
-        return Ok(path);
-    }
     if !chrome_for_testing_available() {
+        if let Some(path) = system_chromium() {
+            return Ok(path);
+        }
         return Err("linux-arm64 has no Chrome for Testing build: install chromium or google-chrome so it is on PATH, or set APPBOOK_CHROME to a Chromium binary".into());
     }
     ensure_chromium_in(&cache_root, log, &|url| {
@@ -299,8 +299,13 @@ pub fn missing_libraries_message(output: &str) -> Option<String> {
     let mut packages = Vec::<String>::new();
     for lib in &libs {
         if let Some(package) = library_package(lib) {
-            if !packages.iter().any(|x| x == package) {
-                packages.push(package.to_string());
+            let package = if package == "libasound2" {
+                "$(if apt-cache show libasound2t64 >/dev/null 2>&1; then echo libasound2t64; else echo libasound2; fi)".to_string()
+            } else {
+                package.to_string()
+            };
+            if !packages.iter().any(|x| x == &package) {
+                packages.push(package);
             }
         }
     }

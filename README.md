@@ -29,7 +29,7 @@ From source instead:
 cargo install --git https://github.com/kirmalyshev/appbook
 ```
 
-You need [Rust](https://www.rust-lang.org/tools/install) for a source install. From a source checkout, `cargo install --path .` is the same install. Nothing else to set up: appbook uses a Chromium already on `PATH` when there is one and otherwise downloads the pinned Chrome for Testing build the first time it uses one. On Linux, if Chromium cannot start because shared libraries are absent, appbook names the missing libraries and the `apt-get install` line that provides them. Linux arm64 has no Chrome for Testing build; install `chromium` or `google-chrome` there, or set `APPBOOK_CHROME` to a Chromium binary.
+You need [Rust](https://www.rust-lang.org/tools/install) for a source install. From a source checkout, `cargo install --path .` is the same install. Nothing else to set up: appbook downloads the pinned Chrome for Testing build the first time it uses one. On Linux, if Chromium cannot start because shared libraries are absent, appbook names the missing libraries and the `apt-get install` line that provides them. Linux arm64 has no Chrome for Testing build; install `chromium` or `google-chrome` there, or set `APPBOOK_CHROME` to a Chromium binary.
 
 ### Keys
 

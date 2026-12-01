@@ -145,4 +145,8 @@ fn missing_library_message_names_libs_and_one_apt_install_line() {
     assert!(message.contains("libatk-1.0.so.0"));
     assert!(message.contains("sudo apt-get install -y libnss3 libatk1.0-0"));
     assert_eq!(message.matches("apt-get install").count(), 1);
+
+    let message = missing_libraries_message("\tlibasound.so.2 => not found\n").unwrap();
+    assert!(message.contains("apt-cache show libasound2t64"));
+    assert!(message.contains("echo libasound2"));
 }

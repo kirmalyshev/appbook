@@ -72,14 +72,25 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-14, macos-13]
+        # macos-13 was retired by GitHub; macos-15-intel is the x86_64 replacement.
+        os: [ubuntu-latest, macos-14, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Install the published release with the README one-liner
         env:
           APPBOOK_INSTALL_DIR: ${{ runner.temp }}/appbook-install
           APPBOOK_NO_MODIFY_PATH: 1
-        run: curl --proto '=https' --tlsv1.2 -LsSf https://github.com/kirmalyshev/appbook/releases/latest/download/appbook-installer.sh | sh
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 30); do
+            if curl --proto '=https' --tlsv1.2 -LsSf https://github.com/kirmalyshev/appbook/releases/latest/download/appbook-installer.sh | sh; then
+              exit 0
+            fi
+            echo "release assets are not all available yet; retrying ($attempt/30)"
+            sleep 10
+          done
+          echo "the release installer did not install successfully after 30 attempts"
+          exit 1
       - name: Smoke a URL and an idea
         env:
           APPBOOK: ${{ runner.temp }}/appbook-install/bin/appbook

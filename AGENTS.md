@@ -4,7 +4,7 @@ A CLI (`src/`) and a Claude Code skill (`skill/`) that interview a person about 
 where to find info on them, the market, the visual direction) into ONE file, `appbook.yaml`, and build two pages
 from it: `book/compare.html` (competitors side by side) and `book/design.html` (the six filterable app parts).
 
-- **Runtime:** one Rust binary. `cargo install --path .` installs `appbook`; `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` are the checks. `appbook thumbs` uses `APPBOOK_CHROME`, a cached pinned Chrome for Testing, or a system Chromium on PATH; on a supported desktop platform with none of those it downloads the pinned Chrome for Testing build on first run. linux-arm64 has no Chrome for Testing build and must use a system binary or `APPBOOK_CHROME`.
+- **Runtime:** one Rust binary. `cargo install --path .` installs `appbook`; `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` are the checks. `appbook thumbs` uses `APPBOOK_CHROME` or the pinned Chrome for Testing build, downloaded on first run on supported desktops. linux-arm64 has no Chrome for Testing build and uses a system `chromium`/`google-chrome` on PATH, or `APPBOOK_CHROME`.
 - **Product data lives in the product's project, never here.** `appbook` run from a project writes to
   `<project>/product/appbook/` (`src/project.rs`); it exits 2 rather than write inside this repo. An explicit yaml path still works.
 - **appbook.yaml is the only input.** Every command reads it; nothing else holds an answer. `appbook <url|idea>` is the non-interactive quickstart: it seeds only the minimal missing yaml fields, skips the interview, builds both books, and opens `design.html` when a display exists. The interview asks only
