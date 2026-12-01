@@ -2,7 +2,8 @@ use appbook::books::build;
 use appbook::detect::{detect_now, ReqwestGet};
 use appbook::interview::interview;
 use appbook::project::{locate, LocateOptions};
-use appbook::run::run;
+use appbook::quick::{open_design, quick_input, seed};
+use appbook::run::{run, run_quick};
 use appbook::skill::{link_skill, materialize_skill};
 use appbook::spec::{load, missing, save};
 use appbook::store::fetch_store;
@@ -10,7 +11,7 @@ use appbook::thumbs::thumbs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const USAGE: &str = "usage: appbook [appbook.yaml] [--project <dir>] [--dir <path>] | interview | missing | fetch [--refresh] | build | thumbs [appbook.yaml] | skill";
+const USAGE: &str = "usage: appbook [appbook.yaml | <https-url> | <idea>] [--project <dir>] [--dir <path>] | interview | missing | fetch [--refresh] | build | thumbs [appbook.yaml] | skill";
 
 fn parse_args() -> (String, Option<String>, Option<String>, bool, Vec<String>) {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -52,18 +53,49 @@ fn parse_args() -> (String, Option<String>, Option<String>, bool, Vec<String>) {
     (cmd, project, dir, refresh, pos)
 }
 
+fn locate_path(project: Option<&str>, dirflag: Option<&str>, ask: bool) -> Result<PathBuf, String> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    locate(
+        &cwd,
+        LocateOptions {
+            project,
+            dir: dirflag,
+            ask: if ask {
+                Some(Box::new(appbook::prompt))
+            } else {
+                None
+            },
+            root: None,
+        },
+    )
+    .map(|dir| dir.join("appbook.yaml"))
+}
+
 fn main() {
     let (cmd, project, dirflag, refresh, pos) = parse_args();
     let file = pos.first();
-    if cmd == "run" {
+    let quick = if cmd == "run" {
+        file.and_then(|x| quick_input(x))
+    } else {
+        None
+    };
+    if cmd == "run" && quick.is_none() {
         if let Some(file) = file {
-            if !(file.ends_with(".yaml") || file.ends_with(".yml")) {
+            if !(file.ends_with(".yaml") || file.ends_with(".yml") || Path::new(file).exists()) {
                 eprintln!("{USAGE}");
                 std::process::exit(2);
             }
         }
     }
-    let path: PathBuf = if let Some(file) = file {
+    let path: PathBuf = if quick.is_some() {
+        match locate_path(project.as_deref(), dirflag.as_deref(), false) {
+            Ok(path) => path,
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+        }
+    } else if let Some(file) = file {
         PathBuf::from(file)
             .canonicalize()
             .unwrap_or_else(|_| PathBuf::from(file))
@@ -71,30 +103,8 @@ fn main() {
         PathBuf::new()
     } else {
         let ask_needed = cmd == "run" || cmd == "interview";
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let result = if ask_needed {
-            locate(
-                &cwd,
-                LocateOptions {
-                    project: project.as_deref(),
-                    dir: dirflag.as_deref(),
-                    ask: Some(Box::new(appbook::prompt)),
-                    root: None,
-                },
-            )
-        } else {
-            locate(
-                &cwd,
-                LocateOptions {
-                    project: project.as_deref(),
-                    dir: dirflag.as_deref(),
-                    ask: None,
-                    root: None,
-                },
-            )
-        };
-        match result {
-            Ok(dir) => dir.join("appbook.yaml"),
+        match locate_path(project.as_deref(), dirflag.as_deref(), ask_needed) {
+            Ok(path) => path,
             Err(e) => {
                 eprintln!("{e}");
                 std::process::exit(2);
@@ -125,6 +135,16 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+    if let Some(input) = quick {
+        let http = ReqwestGet::default();
+        if let Err(e) = seed(&path, &input, &http) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        let failed = run_quick(&path);
+        open_design(&dir.join("book"), &mut |line: &str| println!("{line}"));
+        std::process::exit(if failed.is_empty() { 0 } else { 1 });
     }
     if cmd == "run" {
         std::process::exit(if run(&path).is_empty() { 0 } else { 1 });

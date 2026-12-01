@@ -5,8 +5,8 @@ description: Grill the person about an App Store app (competitors and where to f
 
 # appbook
 
-The CLI is `appbook` (installed with `cargo install --git ssh://git@github.com/kirmalyshev/appbook.git`; this skill is linked by `appbook skill`).
-`appbook <yaml>` alone runs the whole flow below in the terminal. Every answer lives in ONE file,
+The CLI is `appbook` (installed with the README quickstart installer, or from source with `cargo install --git https://github.com/kirmalyshev/appbook`; this skill is linked by `appbook skill`).
+`appbook <yaml>` alone runs the whole flow below in the terminal; `appbook <url|idea>` is the non-interactive quickstart. Every answer lives in ONE file,
 `appbook.yaml`, in the person's own project.
 **Run from inside that project** (the CLI takes the git toplevel of the cwd, or `--project <dir>`); the checkpoint is
 `<project>/product/appbook/appbook.yaml`. The first run asks where it lives, recommending that default (`--dir <path>`,

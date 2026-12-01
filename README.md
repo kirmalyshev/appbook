@@ -3,19 +3,37 @@
 You answer questions about your App Store app: your competitors, your market, the look you want. appbook turns
 the answers into two web pages you can open in a browser.
 
+## Quickstart
+
+```sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/kirmalyshev/appbook/releases/latest/download/appbook-installer.sh | sh
+appbook https://your-site.com        # or: appbook "a habit tracker for runners"
+```
+
+The first line installs a prebuilt binary; no Rust and no API keys. The second line creates `product/appbook/` in the
+current project, builds both books without an interview, and opens `design.html` when a graphical display is available.
+A URL becomes the app's Landing capture; quoted text that is neither a URL nor a file is treated as the idea's name and pitch.
+
 ## What you get
 
 - **compare-book** (`book/compare.html`): your app first (name, pitch and price points, even with no App Store listing), then your competitors side by side, with their App Store listings, prices and claims.
 - **design-book** (`book/design.html`): six app parts behind one switch — Landing, Mobile app, Web application, Desktop app, App Store & Play, and Reference — with locale, design-type and part filters kept in the URL hash and collapsible sections.
 
-## Install
+## Install details
+
+The Quickstart installer is the normal install. Prebuilt archives, checksums and the shell installer are attached to each GitHub release for Apple Silicon macOS, Intel macOS and x86_64 Linux.
+
+From source instead:
 
 ```sh
-cargo install --git ssh://git@github.com/kirmalyshev/appbook.git
+cargo install --git https://github.com/kirmalyshev/appbook
 ```
 
-You need [Rust](https://www.rust-lang.org/tools/install) and an SSH key with access to this private GitHub
-repository. From a source checkout, `cargo install --path .` is the same install. Nothing else to set up: appbook downloads the browser it needs the first time it uses one.
+You need [Rust](https://www.rust-lang.org/tools/install) for a source install. From a source checkout, `cargo install --path .` is the same install. Nothing else to set up: appbook downloads the pinned Chrome for Testing build the first time it uses one. On Linux, if Chromium cannot start because shared libraries are absent, appbook names the missing libraries and the `apt-get install` line that provides them. Linux arm64 has no Chrome for Testing build; install `chromium` or `google-chrome` there, or set `APPBOOK_CHROME` to a Chromium binary.
+
+### Keys
+
+None. The basic run uses Apple's public lookup API and public web pages, so nothing needs an API key today.
 
 ## Use
 
@@ -24,6 +42,8 @@ Run it from inside your app's project (any subdirectory of its git repo):
 ```sh
 cd path/to/your-app && appbook
 ```
+
+For the non-interactive one-command run, pass a URL or an idea instead: `appbook https://example.com` or `appbook "a habit tracker for runners"`. A first URL run writes only the minimal answers (`app.name` from the page title or domain, the landing URL, market `US`, locale `en`); an existing `appbook.yaml` keeps its answers and gains that URL once. An idea run writes the text as `app.name` and `app.pitch`. Both then fetch, capture, build, print both paths, and open the design book when possible. Plain `appbook` remains the incremental interview:
 
 Everything about the app lives in that project, in `product/appbook/`; the first run asks for the folder and
 recommends that one (`--dir <path>`, relative to the project, picks another; `--project <dir>` another project).
@@ -54,7 +74,7 @@ Run it again any time: it redoes only what changed. `appbook path/to/appbook.yam
 ## Try the demo
 
 ```sh
-git clone git@github.com:kirmalyshev/appbook.git && appbook appbook/examples/mealmark/product/appbook/appbook.yaml
+git clone https://github.com/kirmalyshev/appbook.git && appbook appbook/examples/mealmark/product/appbook/appbook.yaml
 ```
 
 It builds both pages for a sample calorie-tracking app into `appbook/examples/mealmark/product/appbook/book/`.

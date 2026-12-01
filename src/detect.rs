@@ -78,9 +78,12 @@ impl HttpGet for ReqwestGet {
             .client
             .get(url)
             .send()
-            .map_err(|e| format!("{url}: {e}"))?;
+            .map_err(|e| format!("{url} could not be reached: {e}"))?;
         let status = r.status().as_u16();
-        let body = r.bytes().map_err(|e| format!("{url}: {e}"))?.to_vec();
+        let body = r
+            .bytes()
+            .map_err(|e| format!("{url} could not be reached: {e}"))?
+            .to_vec();
         Ok(HttpResponse { status, body })
     }
 }
