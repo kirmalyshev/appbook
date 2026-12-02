@@ -4,7 +4,7 @@
 |---|---|
 | `main.rs` | `appbook [appbook.yaml | <url> | <idea>]` or `appbook <command> [appbook.yaml]`: dispatch only; no path → `locate` (flags `--project`, `--dir`); quick URL/idea input locates without asking |
 | `project.rs` | `locate`: project (--project, else git toplevel, else cwd) → data folder `product/appbook/`, first-run layout + `.gitignore`, refuses to resolve inside the appbook repo |
-| `run.rs` | `appbook` with no command: interview what is missing → fetch → thumbs → build, prints both pages; quick mode and `--no-interview` are the same pipeline without the interview |
+| `run.rs` | `appbook` with no command: interview what is missing → fetch → thumbs → build, prints both pages; quick mode is the same pipeline without the interview |
 | `skill.rs` | `appbook skill`: links `skill/` into `~/.claude/skills/appbook`, refuses to overwrite anything else |
 | `spec.rs` | the appbook.yaml types, the questions, `missing`, load/save |
 | `detect.rs` | product-kind detection: cached own-store lookup + cached landing HTML (answered parts only as fallback evidence) → ios/android/mac/desktop/web/idea and the parts to build; `prime_detection` fetches each signal once, `detect` is pure over the caches; explicit part objects/false override the pick |

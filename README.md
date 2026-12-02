@@ -78,8 +78,6 @@ with `app_store_id: ""` is answered as not on the App Store: no search, and one 
 A competitor with no id is searched by name; fetch prints the proposed match, its store URL and the other candidates, uses the
 match only for that run's gitignored store cache, and never writes it into `appbook.yaml`. Write the id there only after the person confirms it.
 Run it again any time: it redoes only what changed. `appbook path/to/appbook.yaml` still works with an explicit file.
-An agent or automation that writes the yaml itself can run the same fetch-capture-build pipeline without the interview:
-`appbook --no-interview path/to/appbook.yaml`.
 
 ## Try the demo
 

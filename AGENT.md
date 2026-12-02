@@ -86,15 +86,17 @@ Now edit `product/appbook/appbook.yaml`:
 
 ## 6. Build and report — no question
 
-Run the combined fetch, capture and build pipeline without the long interview:
+Run the fetch, capture and build steps explicitly. These three subcommands never start the long interview, including in released appbook versions:
 
 ```sh
-appbook --no-interview product/appbook/appbook.yaml
+appbook fetch product/appbook/appbook.yaml
+appbook thumbs product/appbook/appbook.yaml
+appbook build product/appbook/appbook.yaml
 ```
 
 `appbook missing product/appbook/appbook.yaml` may still name direction, boards, sources and parts. That is expected in the fast pass; do not ask about them here.
 
-When the pipeline finishes, report:
+When the build finishes, report:
 
 1. the path to `product/appbook/book/compare.html`,
 2. the path to `product/appbook/book/design.html`,
