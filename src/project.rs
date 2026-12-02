@@ -59,6 +59,26 @@ pub fn inside(path: &Path, root: &Path) -> bool {
     canonicalish(path).starts_with(canonicalish(root))
 }
 
+fn looks_like_appbook_checkout(project: &Path) -> bool {
+    let cargo = fs::read_to_string(project.join("Cargo.toml")).unwrap_or_default();
+    let mut package = false;
+    for line in cargo.lines().map(str::trim) {
+        if line.starts_with('[') {
+            package = line == "[package]";
+            continue;
+        }
+        if package {
+            let mut parts = line.splitn(2, '=');
+            if parts.next().map(str::trim) == Some("name")
+                && parts.next().map(str::trim) == Some("\"appbook\"")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 type AskFn<'a> = Box<dyn FnMut(&str) -> Option<String> + 'a>;
 
 pub struct LocateOptions<'a> {
@@ -99,7 +119,8 @@ pub fn locate(cwd: &Path, mut o: LocateOptions<'_>) -> Result<PathBuf, String> {
         .root
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
-    if inside(&data, &root) {
+    let own_checkout = looks_like_appbook_checkout(&project) && inside(&data, &project);
+    if inside(&data, &root) || own_checkout {
         return Err(format!(
             "{} is inside appbook itself; run it from the product's project (or pass --project <dir>)",
             data.display()

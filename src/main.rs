@@ -13,7 +13,21 @@ use std::time::Instant;
 
 const USAGE: &str = "usage: appbook [appbook.yaml | <https-url> | <idea>] [--project <dir>] [--dir <path>] | interview | missing | fetch [--refresh] | build | thumbs [appbook.yaml] | skill";
 
-fn parse_args() -> (String, Option<String>, Option<String>, bool, Vec<String>) {
+enum Meta {
+    Help,
+    Version,
+}
+
+struct CliArgs {
+    cmd: String,
+    project: Option<String>,
+    dir: Option<String>,
+    refresh: bool,
+    pos: Vec<String>,
+    meta: Option<Meta>,
+}
+
+fn parse_args() -> Result<CliArgs, String> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let commands = ["interview", "missing", "fetch", "build", "thumbs", "skill"];
     let cmd = if args
@@ -29,20 +43,38 @@ fn parse_args() -> (String, Option<String>, Option<String>, bool, Vec<String>) {
     let mut dir = None;
     let mut refresh = false;
     let mut pos = Vec::new();
+    let mut meta = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--project" if i + 1 < args.len() => {
-                project = Some(args[i + 1].clone());
+            "--help" | "-h" => {
+                meta = Some(Meta::Help);
+                i += 1;
+            }
+            "--version" => {
+                meta = Some(Meta::Version);
+                i += 1;
+            }
+            "--project" => {
+                let Some(value) = args.get(i + 1) else {
+                    return Err(format!("--project needs a directory\n{USAGE}"));
+                };
+                project = Some(value.clone());
                 i += 2;
             }
-            "--dir" if i + 1 < args.len() => {
-                dir = Some(args[i + 1].clone());
+            "--dir" => {
+                let Some(value) = args.get(i + 1) else {
+                    return Err(format!("--dir needs a path\n{USAGE}"));
+                };
+                dir = Some(value.clone());
                 i += 2;
             }
             "--refresh" => {
                 refresh = true;
                 i += 1;
+            }
+            x if x.starts_with('-') => {
+                return Err(format!("unknown flag {x}\n{USAGE}"));
             }
             x => {
                 pos.push(x.to_string());
@@ -50,7 +82,14 @@ fn parse_args() -> (String, Option<String>, Option<String>, bool, Vec<String>) {
             }
         }
     }
-    (cmd, project, dir, refresh, pos)
+    Ok(CliArgs {
+        cmd,
+        project,
+        dir,
+        refresh,
+        pos,
+        meta,
+    })
 }
 
 fn locate_path(project: Option<&str>, dirflag: Option<&str>, ask: bool) -> Result<PathBuf, String> {
@@ -72,7 +111,26 @@ fn locate_path(project: Option<&str>, dirflag: Option<&str>, ask: bool) -> Resul
 }
 
 fn main() {
-    let (cmd, project, dirflag, refresh, pos) = parse_args();
+    let args = match parse_args() {
+        Ok(args) => args,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
+    match args.meta {
+        Some(Meta::Help) => {
+            println!("{USAGE}");
+            return;
+        }
+        Some(Meta::Version) => {
+            println!("appbook {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        None => {}
+    }
+    let (cmd, project, dirflag, refresh, pos) =
+        (args.cmd, args.project, args.dir, args.refresh, args.pos);
     let file = pos.first();
     let quick = if cmd == "run" {
         file.and_then(|x| quick_input(x))

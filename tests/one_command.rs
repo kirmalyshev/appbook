@@ -43,8 +43,12 @@ fn serve() -> u16 {
 }
 
 fn appbook_in(dir: &std::path::Path, arg: &str) -> std::process::Output {
+    appbook_args_in(dir, &[arg])
+}
+
+fn appbook_args_in(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_appbook"))
-        .arg(arg)
+        .args(args)
         .current_dir(dir)
         .stdin(Stdio::null())
         .env_remove("DISPLAY")
@@ -133,6 +137,56 @@ fn existing_yaml_gains_the_url_once() {
     );
     assert!(get(&spec, "market.countries").is_none());
     assert!(get(&spec, "parts.reference").is_none());
+}
+
+fn fake_appbook_checkout(root: &std::path::Path) {
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"appbook\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn version_help_and_unknown_flags_are_never_ideas() {
+    assert_eq!(quick_input("--bogus"), None);
+    let t = tempfile::tempdir().unwrap();
+    let project = t.path().join("project");
+    fs::create_dir(&project).unwrap();
+
+    let version = appbook_args_in(&project, &["--version"]);
+    assert_eq!(version.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&version.stdout).trim(),
+        concat!("appbook ", env!("CARGO_PKG_VERSION"))
+    );
+
+    for flag in ["--help", "-h"] {
+        let help = appbook_args_in(&project, &[flag]);
+        assert_eq!(help.status.code(), Some(0));
+        assert!(String::from_utf8_lossy(&help.stdout).contains("usage: appbook"));
+    }
+
+    let bogus = appbook_args_in(&project, &["--bogus"]);
+    assert_eq!(bogus.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bogus.stderr).contains("usage: appbook"));
+    assert!(!project.join("product").exists());
+}
+
+#[test]
+fn url_and_idea_modes_refuse_inside_an_appbook_checkout() {
+    let t = tempfile::tempdir().unwrap();
+    let checkout = t.path().join("appbook-clone");
+    fs::create_dir(&checkout).unwrap();
+    fake_appbook_checkout(&checkout);
+
+    let url = format!("http://127.0.0.1:{}", serve());
+    for input in [url, "a test idea".to_string()] {
+        let out = appbook_in(&checkout, &input);
+        assert_eq!(out.status.code(), Some(2), "input {input}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("inside appbook itself"));
+        assert!(!checkout.join("product").exists(), "input {input}");
+    }
 }
 
 #[test]
