@@ -23,7 +23,12 @@ Before any question, find out what can reach the data. Check all of these yourse
 Tell the person the result in one line, for example `Data: shell net blocked; web fetch yes; browser no -> agent mode.` Then choose the mode yourself:
 
 - **Full mode:** the shell reaches `itunes.apple.com`. Continue with step 1.
-- **Agent mode:** the shell cannot reach Apple, but your own web fetch can. Use your own tools for every lookup in Q1–Q3: Apple's API URLs below, the App Store pages, and each site's pricing page. In step 4, write each competitor's `url` and `prices` from what you read. If you have a browser that takes screenshots, save each landing screenshot to `product/appbook/ref/<competitor>/landing/` and set `captures.landing` to that folder. The book will say that App Store ratings and screenshots are missing; name that in the report.
+- **Agent mode:** the shell cannot reach Apple, but your own web fetch can. Use your own tools for every lookup in Q1–Q3: Apple's API URLs below, the App Store pages, and each site's pricing page. Save the raw files into `product/appbook/import/` using these exact names so `appbook fetch --import product/appbook/import product/appbook/appbook.yaml` populates the store and landing cache with no network:
+  - `lookup-<id>-<cc>.json`: raw `https://itunes.apple.com/lookup?id=<id>&country=<cc>` JSON
+  - `search-<cc>-*.json`: raw `https://itunes.apple.com/search?term=...&entity=software&country=<cc>` (or `entity=macSoftware`) JSON for `proposed App Store match` lines
+  - `reviews-<id>-<cc>.json`: optional raw customer-reviews RSS JSON
+  - `landing-<host>/*.png|jpg`: optional landing screenshots captured with a browser tool
+  In step 4, write each competitor's `url` and `prices` from what you read. Image URLs on `*.mzstatic.com` that cannot be downloaded are listed as missing, not fatal; the book still shows ratings, prices, descriptions and reviews.
 - **No data:** neither the shell nor your tools reach Apple or the landing page. Stop before Q1. Name the blocked hosts (`itunes.apple.com`, `*.mzstatic.com`, `storage.googleapis.com` and the landing host). Then say the person can allow them in the agent's network settings, or send the same request to an agent on their own computer, such as Claude Code.
 
 Free data sources, in this order:
@@ -119,7 +124,14 @@ Now edit `product/appbook/appbook.yaml`:
 
 ## 6. Build and report — no question
 
-In agent mode, skip `appbook fetch` and `appbook thumbs` when the shell cannot reach their hosts, and run only `appbook build`. Otherwise, run the fetch, capture and build steps explicitly. These three subcommands never start the long interview, including in released appbook versions:
+In agent mode, import the files you saved and build without running `appbook thumbs` when the shell cannot reach the hosts:
+
+```sh
+appbook fetch --import product/appbook/import product/appbook/appbook.yaml
+appbook build product/appbook/appbook.yaml
+```
+
+In full mode, run the fetch, capture and build steps explicitly. These three subcommands never start the long interview, including in released appbook versions:
 
 ```sh
 appbook fetch product/appbook/appbook.yaml
