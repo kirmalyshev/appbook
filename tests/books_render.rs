@@ -736,3 +736,40 @@ fn compare_store_screenshots_shows_own_app_first_when_on_app_store() {
     assert!(store.contains("src=\"../store/my-app/us/01.jpg\""));
     assert!(store.contains("src=\"../store/rival/us/01.jpg\""));
 }
+
+#[test]
+fn design_section_note_renders_escaped_under_h2_for_mobile_web_and_desktop() {
+    let t = tmp();
+    let dir = t.path();
+    fs::create_dir_all(dir.join("boards/mobile")).unwrap();
+    fs::create_dir_all(dir.join("boards/desktop")).unwrap();
+    fs::create_dir_all(dir.join("boards/web")).unwrap();
+    fs::write(dir.join("boards/mobile/home.html"), "<p>m</p>").unwrap();
+    fs::write(dir.join("boards/desktop/editor.html"), "<p>d</p>").unwrap();
+    fs::write(dir.join("boards/web/dash.html"), "<p>w</p>").unwrap();
+    fs::write(dir.join("web-map.json"), "[]").unwrap();
+
+    let s = yaml(
+        "parts:\n  mobile:\n    sections:\n      - section: Home\n        note: \"Captured on iOS 18 <beta> & dark mode\"\n        boards: boards/mobile/*.html\n      - section: EmptyNote\n        note: \"   \"\n        boards: boards/mobile/*.html\n  desktop:\n    sections:\n      - section: Editor\n        note: Recorded at 1280px on macOS.\n        boards: boards/desktop/*.html\n  web:\n    map: web-map.json\n    sections:\n      - section: Dashboard\n        note: Captured from staging build.\n        screens: [dash]\n",
+    );
+    let d = design_book(&s, dir);
+    assert!(d.contains(
+        "<h2 class=\"g\" id=\"m-home\">Home</h2><p class=\"note\">Captured on iOS 18 &#60;beta&#62; &#38; dark mode</p>"
+    ));
+    assert!(!d.contains("<beta>"));
+    assert!(d.contains("<h2 class=\"g\" id=\"m-emptynote\">EmptyNote</h2><div class=\"grp\">"));
+    assert!(d.contains(
+        "<h2 class=\"g\" id=\"d-editor\">Editor</h2><p class=\"note\">Recorded at 1280px on macOS.</p>"
+    ));
+    assert!(d.contains(
+        "<h2 class=\"g\" id=\"w-dashboard\">Dashboard</h2><p class=\"note\">Captured from staging build.</p>"
+    ));
+
+    let web_boards = yaml(
+        "parts:\n  web:\n    sections:\n      - section: Dash\n        note: Plain web board section note.\n        boards: boards/web/*.html\n",
+    );
+    let dw = design_book(&web_boards, dir);
+    assert!(dw.contains(
+        "<h2 class=\"g\" id=\"w-dash\">Dash</h2><p class=\"note\">Plain web board section note.</p>"
+    ));
+}
