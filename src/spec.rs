@@ -26,7 +26,7 @@ pub const QUESTIONS: &[Question] = &[
     Question { key: "market.audience", ask: "Who buys it (age, situation, what they tried before)", kind: None },
     Question { key: "direction.mood", ask: "Visual mood in a few words (e.g. calm, editorial, warm off-white)", kind: None },
     Question { key: "direction.references", ask: "Visual references: URLs or image paths you want it to feel like, separated by ;", kind: Some("list") },
-    Question { key: "direction.colours", ask: "Colours as hex, background first, accent last (e.g. #FFFFFF #171717 #404040)", kind: Some("codes") },
+    Question { key: "direction.colours", ask: "Colours as hex, background first, accent last (e.g. #FFFFFF #171717 #404040)", kind: Some("colours") },
     Question { key: "direction.type", ask: "Typeface (e.g. Montserrat)", kind: None },
     Question { key: "direction.avoid", ask: "What to avoid (e.g. gradients; stock photos; gamification)", kind: Some("list") },
     Question { key: "parts.landing", ask: "Landing part: a shots glob or landing URLs, separated by ; (- skips the part)", kind: None },
@@ -175,7 +175,7 @@ pub fn missing(s: &Value, detected_parts: Option<&[String]>) -> Vec<String> {
         .and_then(Value::as_sequence)
         .cloned()
         .unwrap_or_default();
-    if competitors.is_empty() {
+    if !matches!(get(s, "competitors"), Some(Value::Sequence(_))) {
         out.push("competitors".into());
     }
     for (i, c) in competitors.iter().enumerate() {
@@ -216,7 +216,7 @@ pub fn parse(raw: &str, kind: Option<&str>) -> Option<Value> {
         return Some(Value::String(v.to_string()));
     }
     let kind = kind.unwrap();
-    let items: Vec<String> = if kind == "codes" || kind == "locales" {
+    let items: Vec<String> = if kind == "codes" || kind == "locales" || kind == "colours" {
         v.split(|c: char| c.is_whitespace() || c == ',' || c == ';')
             .map(str::trim)
             .filter(|x| !x.is_empty())
@@ -239,6 +239,17 @@ pub fn parse(raw: &str, kind: Option<&str>) -> Option<Value> {
         "locales" | "list" => Some(Value::Sequence(
             items.into_iter().map(Value::String).collect(),
         )),
+        "colours" => {
+            let valid = !items.is_empty()
+                && items.iter().all(|x| {
+                    x.strip_prefix('#')
+                        .map(|hex| {
+                            matches!(hex.len(), 3 | 6) && hex.chars().all(|c| c.is_ascii_hexdigit())
+                        })
+                        .unwrap_or(false)
+                });
+            valid.then(|| Value::Sequence(items.into_iter().map(Value::String).collect()))
+        }
         "pairs" => {
             let mut map = Mapping::new();
             for item in items {

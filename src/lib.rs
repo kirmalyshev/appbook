@@ -11,7 +11,7 @@ pub mod thumbs;
 
 pub fn prompt(question: &str) -> Option<String> {
     use std::io::Write;
-    print!("{question}:");
+    print!("{question}: ");
     let _ = std::io::stdout().flush();
     let mut line = String::new();
     match std::io::stdin().read_line(&mut line) {

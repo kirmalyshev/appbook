@@ -82,6 +82,8 @@ fn missing_names_every_gap_and_competitor_gaps() {
     );
     assert!(!missing(&s, None).contains(&"competitors.0.prices".to_string()));
     assert!(!missing(&s, None).contains(&"competitors".to_string()));
+    assert!(!missing(&yaml("competitors: []\n"), None).contains(&"competitors".to_string()));
+    assert!(missing(&yaml("competitors:\n"), None).contains(&"competitors".to_string()));
 }
 
 #[test]
@@ -134,6 +136,97 @@ fn interview_asks_where_branches_and_saves_grouped() {
         .and_then(|v| v.as_sequence())
         .unwrap()
         .is_empty());
+}
+
+#[test]
+fn interview_colours_reask_once_with_example_and_keep_case() {
+    let mut s = yaml("app:\n  name: Demo\n");
+    let colour_answers = RefCell::new(vec!["bright primaries on white", "#fFf, #000"]);
+    let asked = RefCell::new(Vec::<String>::new());
+    {
+        let mut ask = |q: &str| {
+            asked.borrow_mut().push(q.to_string());
+            if q.contains("Colours as hex") || q.contains("hex colours") {
+                Some(colour_answers.borrow_mut().remove(0).to_string())
+            } else {
+                Some("".into())
+            }
+        };
+        interview(&mut s, &mut ask, |_| {}, Some(&[]));
+    }
+    let colour_prompts: Vec<_> = asked
+        .borrow()
+        .iter()
+        .filter(|q| q.contains("Colours as hex") || q.contains("hex colours"))
+        .cloned()
+        .collect();
+    assert_eq!(colour_prompts.len(), 2);
+    assert!(colour_prompts[1].contains("#FFFFFF #171717 #404040"));
+    assert_eq!(
+        appbook::spec::get(&s, "direction.colours.0").and_then(|v| v.as_str()),
+        Some("#fFf")
+    );
+    assert_eq!(
+        appbook::spec::get(&s, "direction.colours.1").and_then(|v| v.as_str()),
+        Some("#000")
+    );
+}
+
+#[test]
+fn interview_colours_reask_only_once() {
+    let mut s = yaml("app:\n  name: Demo\n");
+    let asked = RefCell::new(Vec::<String>::new());
+    {
+        let mut ask = |q: &str| {
+            asked.borrow_mut().push(q.to_string());
+            if q.contains("Colours as hex") {
+                Some("bright primaries on white".into())
+            } else {
+                Some("".into())
+            }
+        };
+        interview(&mut s, &mut ask, |_| {}, Some(&[]));
+    }
+    assert_eq!(
+        asked
+            .borrow()
+            .iter()
+            .filter(|q| q.contains("Colours as hex"))
+            .count(),
+        2
+    );
+    assert!(appbook::spec::get(&s, "direction.colours").is_none());
+}
+
+#[test]
+fn interview_dash_means_no_competitors() {
+    let mut s = yaml(
+        "app:\n  name: Demo\n  pitch: Demo app\n  app_store_id: ''\nmarket:\n  category: Health\n  countries: [US]\n  locales: [en]\n  price_points: []\n  audience: adults\ndirection:\n  mood: calm\n  references: []\n  colours: []\n  type: Inter\n  avoid: []\nparts:\n  landing: false\n  mobile: false\n  web: false\n  desktop: false\n  store: false\n  reference: false\ndiscovery: []\n",
+    );
+    let asked = RefCell::new(Vec::<String>::new());
+    {
+        let mut ask = |q: &str| {
+            asked.borrow_mut().push(q.to_string());
+            if q == "Competitor name (blank when done)" {
+                Some("-".into())
+            } else {
+                Some("".into())
+            }
+        };
+        interview(&mut s, &mut ask, |_| {}, Some(&[]));
+    }
+    assert!(appbook::spec::get(&s, "competitors")
+        .and_then(|v| v.as_sequence())
+        .is_some_and(|xs| xs.is_empty()));
+    assert!(!missing(&s, Some(&[])).contains(&"competitors".to_string()));
+    assert_eq!(
+        asked
+            .borrow()
+            .iter()
+            .filter(|q| q.contains("Competitor name"))
+            .count(),
+        1
+    );
 }
 
 #[test]
