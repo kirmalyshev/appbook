@@ -20,7 +20,7 @@ pub fn quick_input(arg: &str) -> Option<QuickInput> {
         return None;
     }
     let idea = arg.trim();
-    if idea.is_empty() {
+    if idea.is_empty() || idea.starts_with('-') {
         None
     } else {
         Some(QuickInput::Idea(idea.to_string()))
