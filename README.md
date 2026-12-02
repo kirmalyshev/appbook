@@ -3,15 +3,27 @@
 You answer questions about your App Store app: your competitors, your market, the look you want. appbook turns
 the answers into two web pages you can open in a browser.
 
-## Quickstart
+## If you are an AI agent
 
-In your app's project, run:
+Read [`AGENT.md`](AGENT.md) and follow it. Do not start before you have read it.
 
-```sh
-claude "Read https://raw.githubusercontent.com/kirmalyshev/appbook/main/AGENT.md and make an appbook for this project."
+## If you are a person
+
+Give your agent (Claude Code, Claude Desktop, Codex, Cursor, Gemini CLI) this repository's link and say what you want. For example:
+
+> Make an appbook for my app: https://github.com/kirmalyshev/appbook
+
+> https://github.com/kirmalyshev/appbook — make an appbook for my site https://example.com
+
+> https://github.com/kirmalyshev/appbook — make an appbook for my idea: a habit tracker for runners
+
+Or, in your agent, run:
+
+```text
+Read https://raw.githubusercontent.com/kirmalyshev/appbook/main/AGENT.md and make an appbook for this project.
 ```
 
-Claude installs appbook, asks you three questions, and builds both books. In Codex, Cursor, Gemini CLI or any other agent, paste the same sentence.
+The agent installs appbook, asks you three questions, and builds both books.
 
 ## What you get
 
