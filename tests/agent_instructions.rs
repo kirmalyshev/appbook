@@ -54,7 +54,7 @@ fn appbook_commands(agent: &str) -> Vec<String> {
 #[test]
 fn readme_one_liner_points_at_the_agent_file_that_exists() {
     let readme = read("README.md");
-    let line = "Read https://raw.githubusercontent.com/kirmalyshev/appbook/main/AGENT.md and make an appbook for this project.";
+    let line = r#"claude "Read https://raw.githubusercontent.com/kirmalyshev/appbook/main/AGENT.md and make an appbook for this project.""#;
     assert_eq!(readme.matches(line).count(), 1);
     let prefix = "https://raw.githubusercontent.com/kirmalyshev/appbook/main/";
     let at = line.find(prefix).unwrap() + prefix.len();

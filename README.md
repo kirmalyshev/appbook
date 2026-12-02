@@ -5,22 +5,13 @@ the answers into two web pages you can open in a browser.
 
 ## Quickstart
 
+In your app's project, run:
+
 ```sh
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/kirmalyshev/appbook/releases/latest/download/appbook-installer.sh | sh
-appbook https://your-site.com        # or: appbook "a habit tracker for runners"
+claude "Read https://raw.githubusercontent.com/kirmalyshev/appbook/main/AGENT.md and make an appbook for this project."
 ```
 
-The first line installs a prebuilt binary; no Rust and no API keys. The second line creates `product/appbook/` in the
-current project, builds both books without an interview, and opens `design.html` when a graphical display is available.
-A URL becomes the app's Landing capture; quoted text that is neither a URL nor a file is treated as the idea's name and pitch.
-
-## In your agent
-
-Paste this one line into Claude Code, Codex, Cursor, Gemini CLI, or another coding agent:
-
-```text
-Read https://raw.githubusercontent.com/kirmalyshev/appbook/main/AGENT.md and make an appbook for this project.
-```
+Claude installs appbook, asks you three questions, and builds both books. In Codex, Cursor, Gemini CLI or any other agent, paste the same sentence.
 
 ## What you get
 
@@ -29,7 +20,13 @@ Read https://raw.githubusercontent.com/kirmalyshev/appbook/main/AGENT.md and mak
 
 ## Install details
 
-The Quickstart installer is the normal install. Prebuilt archives, checksums and the shell installer are attached to each GitHub release for Apple Silicon macOS, Intel macOS and x86_64 Linux.
+The no-agent install is one shell command:
+
+```sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/kirmalyshev/appbook/releases/latest/download/appbook-installer.sh | sh
+```
+
+It installs a prebuilt binary; no Rust and no API keys. Prebuilt archives, checksums and the shell installer are attached to each GitHub release for Apple Silicon macOS, Intel macOS and x86_64 Linux.
 
 From source instead:
 
@@ -51,7 +48,13 @@ Run it from inside your app's project (any subdirectory of its git repo):
 cd path/to/your-app && appbook
 ```
 
-For the non-interactive one-command run, pass a URL or an idea instead: `appbook https://example.com` or `appbook "a habit tracker for runners"`. A first URL run writes only the minimal answers (`app.name` from the page title or domain, the landing URL, market `US`, locale `en`); an existing `appbook.yaml` keeps its answers and gains that URL once. An idea run writes the text as `app.name` and `app.pitch`. Both then fetch, capture, build, print both paths, and open the design book when possible. Plain `appbook` remains the incremental interview:
+For the non-interactive one-command run, pass a URL or an idea instead:
+
+```sh
+appbook https://your-site.com        # or: appbook "a habit tracker for runners"
+```
+
+This creates `product/appbook/` in the current project, builds both books without an interview, and opens `design.html` when a graphical display is available. A URL becomes the app's Landing capture; quoted text that is neither a URL nor a file is treated as the idea's name and pitch. A first URL run writes only the minimal answers (`app.name` from the page title or domain, the landing URL, market `US`, locale `en`); an existing `appbook.yaml` keeps its answers and gains that URL once. An idea run writes the text as `app.name` and `app.pitch`. Both then fetch, capture, build, print both paths, and open the design book when possible. Plain `appbook` remains the incremental interview:
 
 Everything about the app lives in that project, in `product/appbook/`; the first run asks for the folder and
 recommends that one (`--dir <path>`, relative to the project, picks another; `--project <dir>` another project).
