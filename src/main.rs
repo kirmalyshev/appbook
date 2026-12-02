@@ -11,7 +11,7 @@ use appbook::thumbs::thumbs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const USAGE: &str = "usage: appbook [appbook.yaml | <https-url> | <idea>] [--project <dir>] [--dir <path>] | interview | missing | fetch [--refresh] | build | thumbs [appbook.yaml] | skill";
+const USAGE: &str = "usage: appbook [--version] [--help] [appbook.yaml | <https-url> | <idea>] [--project <dir>] [--dir <path>] | interview | missing | fetch [--refresh] | build | thumbs [appbook.yaml] | skill";
 
 enum Meta {
     Help,

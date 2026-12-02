@@ -14,6 +14,14 @@ The first line installs a prebuilt binary; no Rust and no API keys. The second l
 current project, builds both books without an interview, and opens `design.html` when a graphical display is available.
 A URL becomes the app's Landing capture; quoted text that is neither a URL nor a file is treated as the idea's name and pitch.
 
+## In your agent
+
+Paste this one line into Claude Code, Codex, Cursor, Gemini CLI, or another coding agent:
+
+```text
+Read https://raw.githubusercontent.com/kirmalyshev/appbook/main/AGENT.md and make an appbook for this project.
+```
+
 ## What you get
 
 - **compare-book** (`book/compare.html`): your app first (name, pitch and price points, even with no App Store listing), then your competitors side by side, with their App Store listings, prices and claims.
