@@ -5,7 +5,7 @@ the answers into two web pages you can open in a browser.
 
 ## If you are an AI agent
 
-Read [`AGENT.md`](AGENT.md) and follow it. Do not start before you have read it.
+Read [`ONBOARDING.md`](ONBOARDING.md) and follow it. Do not start before you have read it.
 
 ## If you are a person
 
@@ -20,7 +20,7 @@ Give your agent (Claude Code, Claude Desktop, Codex, Cursor, Gemini CLI) this re
 Or, in your agent, run:
 
 ```text
-Read https://raw.githubusercontent.com/kirmalyshev/appbook/main/AGENT.md and make an appbook for this project.
+Read https://raw.githubusercontent.com/kirmalyshev/appbook/main/ONBOARDING.md and make an appbook for this project.
 ```
 
 The agent installs appbook, asks you three questions, and builds both books.
