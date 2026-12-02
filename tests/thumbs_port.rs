@@ -27,6 +27,24 @@ fn test_lock() -> MutexGuard<'static, ()> {
     TEST_LOCK.lock().unwrap()
 }
 
+struct EnvVarReset(&'static str, Option<std::ffi::OsString>);
+impl EnvVarReset {
+    fn set(key: &'static str, value: &str) -> Self {
+        let old = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self(key, old)
+    }
+}
+impl Drop for EnvVarReset {
+    fn drop(&mut self) {
+        if let Some(value) = &self.1 {
+            std::env::set_var(self.0, value);
+        } else {
+            std::env::remove_var(self.0);
+        }
+    }
+}
+
 // A tiny local HTTP server: one thread per connection, one response per connection.
 // The handler receives the request path and returns (status, content-type, body).
 fn serve<F>(handler: F) -> (u16, Arc<AtomicUsize>)
@@ -345,6 +363,12 @@ fn landing_urls_capture_full_pages_one_set_per_path() {
     let before = lines.borrow().len();
     assert_eq!(collect(&lines, &s, dir, &http), Vec::<String>::new());
     assert_eq!(lines.borrow()[before], "0 of 4 captures to render");
+    let empty = dir.join("book/shots/landing/home-390.jpg");
+    fs::write(&empty, "").unwrap();
+    let before = lines.borrow().len();
+    assert_eq!(collect(&lines, &s, dir, &http), Vec::<String>::new());
+    assert_eq!(lines.borrow()[before], "1 of 4 captures to render");
+    assert!(fs::metadata(&empty).map(|x| x.len() > 0).unwrap_or(false));
 }
 
 #[test]
@@ -451,8 +475,89 @@ fn failed_landing_url_is_one_line_and_not_repeated() {
     });
     let lines = RefCell::new(vec![]);
     let failed = collect(&lines, &s, dir, &http);
-    assert_eq!(failed.len(), 1, "{failed:?}");
-    assert_eq!(failed[0].matches("HTTP 500").count(), 1);
+    assert_eq!(failed.len(), 2, "{failed:?}");
+    for width in [390, 1280] {
+        let matching: Vec<_> = failed
+            .iter()
+            .filter(|line| line.contains(&format!("({width}px)")))
+            .collect();
+        assert_eq!(matching.len(), 1, "{failed:?}");
+        assert_eq!(matching[0].matches("HTTP 500").count(), 1);
+    }
+}
+
+#[test]
+fn never_finishing_landing_logs_timeout_with_url_and_width() {
+    let _guard = test_lock();
+    let _cdp_timeout = EnvVarReset::set("APPBOOK_CDP_TIMEOUT_MS", "1000");
+    let t = tmp();
+    let dir = t.path();
+    let (port, _) = serve(|_| -> (u16, &'static str, Vec<u8>) {
+        loop {
+            std::thread::sleep(Duration::from_secs(3600));
+        }
+    });
+    let url = format!("http://127.0.0.1:{port}/never");
+    let s = yaml(&format!(
+        "parts:
+  landing:
+    url: {url}
+"
+    ));
+    let http = Mock(|_| HttpResponse {
+        status: 404,
+        body: vec![],
+    });
+    let lines = RefCell::new(vec![]);
+    let failed = collect(&lines, &s, dir, &http);
+    assert_eq!(failed.len(), 2, "{failed:?}");
+    for width in [390, 1280] {
+        let line = failed
+            .iter()
+            .find(|line| line.contains(&format!("({width}px)")))
+            .unwrap_or_else(|| panic!("no failure line for {width}: {failed:?}"));
+        assert!(line.contains(&url), "{line}");
+        assert!(line.contains("timed out"), "{line}");
+        assert!(!dir
+            .join(format!("book/shots/landing/never-{width}.jpg"))
+            .exists());
+    }
+}
+
+#[test]
+fn never_finishing_subresource_is_stopped_and_captured() {
+    let _guard = test_lock();
+    let _network_idle = EnvVarReset::set("APPBOOK_NETWORK_IDLE_TIMEOUT_MS", "250");
+    let t = tmp();
+    let dir = t.path();
+    let (port, _) = serve(|path| {
+        if path.starts_with("/asset.css") {
+            loop {
+                std::thread::sleep(Duration::from_secs(3600));
+            }
+        }
+        (
+            200,
+            "text/html",
+            br#"<!doctype html><html><head><link rel="stylesheet" href="/asset.css"></head><body><main style="height:1200px">partial</main></body></html>"#.to_vec(),
+        )
+    });
+    let s = yaml(&format!(
+        "parts:
+  landing:
+    url: http://127.0.0.1:{port}/page
+"
+    ));
+    let http = Mock(|_| HttpResponse {
+        status: 404,
+        body: vec![],
+    });
+    let lines = RefCell::new(vec![]);
+    assert_eq!(collect(&lines, &s, dir, &http), Vec::<String>::new());
+    for width in [390, 1280] {
+        let shot = dir.join(format!("book/shots/landing/page-{width}.jpg"));
+        assert!(fs::metadata(&shot).map(|x| x.len() > 0).unwrap_or(false));
+    }
 }
 
 #[test]
