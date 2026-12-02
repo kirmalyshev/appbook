@@ -160,6 +160,17 @@ collect_proc_cwds() {
       }
     ' > "$raw" || true
   fi
+  norm="$TMP_WORK/norm_cwds.tsv"
+  map="$TMP_WORK/cwd_map.tsv"
+  : > "$map"
+  awk -F '\t' '$2 != "" && !seen[$2]++ { print $2 }' "$raw" |
+    while IFS= read -r cwd; do
+      printf '%s\t%s\n' "$cwd" "$(phys_path "$cwd")" >> "$map"
+    done
+  awk -F '\t' '
+    NR == FNR { phys[$1] = $2; next }
+    { printf "%s\t%s\n", $1, (($2 in phys) ? phys[$2] : $2) }
+  ' "$map" "$raw" > "$norm"
   awk -F '\t' -v self="$$" '
     NR == FNR { ppid[$1] = $2; comm[$1] = $3; next }
     {
@@ -167,7 +178,7 @@ collect_proc_cwds() {
       if (p == self || ppid[p] == self) next
       printf "%s\t%s\t%s\t%s\n", p, (ppid[p] ? ppid[p] : "0"), (comm[p] ? comm[p] : "unknown"), c
     }
-  ' "$ps_file" "$raw" > "$out"
+  ' "$ps_file" "$norm" > "$out"
 }
 
 collect_live_agents() {
@@ -307,8 +318,8 @@ merged_reason() {
     fi
   fi
   if [ -s "$prs_file" ]; then
-    pr_num=$(awk -F '\t' -v b="$branch" -v t="$tip" '
-      $2 == t && (b == "" || $1 == b) { print $3; exit }
+    pr_num=$(awk -F '\t' -v t="$tip" '
+      $2 == t { print $3; exit }
     ' "$prs_file")
     if [ -n "$pr_num" ]; then
       printf 'PR #%s merged at this tip\n' "$pr_num"

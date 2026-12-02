@@ -231,6 +231,7 @@ fn dev_clean_end_to_end_dry_run_and_apply() {
     run_git(&wt_squash, &["add", "sq2.txt"]);
     run_git(&wt_squash, &["commit", "-m", "squash part 2"]);
     let wt_squash_tip = run_git(&wt_squash, &["rev-parse", "HEAD"]);
+    run_git(&main, &["branch", "br-copy-squash", &wt_squash_tip]);
 
     // 4. Standalone squash-merged branch (no worktree) + reused branch whose tip moved past PR.
     run_git(&main, &["checkout", "-b", "br-squash"]);
@@ -431,6 +432,7 @@ fn dev_clean_end_to_end_dry_run_and_apply() {
     assert!(has("branch", "wt-cherry"), "{dry_stale:?}");
     assert!(has("branch", "wt-squash"), "{dry_stale:?}");
     assert!(has("branch", "br-squash"), "{dry_stale:?}");
+    assert!(has("branch", "br-copy-squash"), "{dry_stale:?}");
     assert!(
         has("target", main.join("target").to_str().unwrap()),
         "{dry_stale:?}"
@@ -504,6 +506,7 @@ fn dev_clean_end_to_end_dry_run_and_apply() {
     assert!(!branch_exists(&main, "wt-cherry"));
     assert!(!branch_exists(&main, "wt-squash"));
     assert!(!branch_exists(&main, "br-squash"));
+    assert!(!branch_exists(&main, "br-copy-squash"));
     assert!(!main.join("target").exists());
     assert!(!wt_unmerged.join("target").exists());
     assert!(!old_chrome.exists());
@@ -565,7 +568,7 @@ fn dev_clean_skips_target_when_cargo_is_running_in_worktree() {
     let _cargo_guard = KillOnDrop(
         Command::new("/bin/sh")
             .arg0("cargo")
-            .args(["-c", "sleep 60"])
+            .args(["-c", "sleep 60; :"])
             .current_dir(&main)
             .spawn()
             .expect("failed to spawn fake cargo"),
