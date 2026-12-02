@@ -942,3 +942,129 @@ fn cli_subdirectory_repo_refusal_and_explicit_path() {
     assert_eq!(r4.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&r4.stdout).contains("app.pitch"));
 }
+
+// ---- fetch: Mac App Store search fallback and desktop/Mac preference ----
+
+#[test]
+fn fetch_mac_only_competitor_falls_back_to_mac_software_and_labels_proposal() {
+    let t = tmp();
+    let dir = t.path();
+    let urls = RefCell::new(Vec::<String>::new());
+    let http = Mock(|u| {
+        urls.borrow_mut().push(u.to_string());
+        if u.contains("/rss/customerreviews/") {
+            return feed(vec![]);
+        }
+        if u.contains("entity=software") && u.contains("term=Adobe%20Lightroom") {
+            return json(serde_json::json!({"results":[
+                {"trackId":878783582,"trackName":"Lightroom Photo & Video Editor","sellerName":"Adobe Inc."}
+            ]}));
+        }
+        if u.contains("entity=macSoftware") && u.contains("term=Adobe%20Lightroom") {
+            return json(serde_json::json!({"results":[
+                {"trackId":1451544217,"trackName":"Adobe Lightroom: Photo Editor","sellerName":"Adobe Inc.","trackViewUrl":"https://apps.apple.com/de/app/adobe-lightroom-photo-editor/id1451544217"}
+            ]}));
+        }
+        if u.contains("id=1451544217") {
+            return json(serde_json::json!({"results":[
+                {"trackId":1451544217,"trackName":"Adobe Lightroom: Photo Editor","sellerName":"Adobe Inc.","kind":"mac-software","screenshotUrls":[]}
+            ]}));
+        }
+        resp("img")
+    });
+    let s = yaml("market:\n  countries: [DE]\ncompetitors:\n  - name: Adobe Lightroom\n");
+    let mut logs = Vec::<String>::new();
+    let failed = fetch_store(&s, dir, &http, false, &mut |l| logs.push(l.to_string()));
+    assert_eq!(failed, Vec::<String>::new());
+    let searches: Vec<String> = urls
+        .borrow()
+        .iter()
+        .filter(|u| u.contains("/search?"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        searches,
+        vec![
+            "https://itunes.apple.com/search?term=Adobe%20Lightroom&entity=software&country=de&limit=5"
+                .to_string(),
+            "https://itunes.apple.com/search?term=Adobe%20Lightroom&entity=macSoftware&country=de&limit=5"
+                .to_string(),
+        ]
+    );
+    assert!(logs.iter().any(|l| l.contains(
+        "Adobe Lightroom: proposed App Store match \"Adobe Lightroom: Photo Editor\" by Adobe Inc. (Mac App Store), id 1451544217, https://apps.apple.com/de/app/adobe-lightroom-photo-editor/id1451544217"
+    )));
+    assert_eq!(
+        store_meta(dir, "Adobe Lightroom", "de").unwrap().id,
+        "1451544217"
+    );
+    assert!(get(&s, "competitors.0.app_store_id").is_none());
+}
+
+#[test]
+fn fetch_desktop_app_searches_mac_software_first_and_falls_back_to_ios() {
+    let t = tmp();
+    let dir = t.path();
+    let urls = RefCell::new(Vec::<String>::new());
+    let http = Mock(|u| {
+        urls.borrow_mut().push(u.to_string());
+        if u.contains("/rss/customerreviews/") {
+            return feed(vec![]);
+        }
+        if u.contains("entity=macSoftware") && u.contains("term=DualApp") {
+            return json(serde_json::json!({"results":[
+                {"trackId":200001,"trackName":"DualApp for Mac","sellerName":"Maker"}
+            ]}));
+        }
+        if u.contains("entity=macSoftware") && u.contains("term=MobileOnly") {
+            return json(serde_json::json!({"results":[]}));
+        }
+        if u.contains("entity=software") && u.contains("term=MobileOnly") {
+            return json(serde_json::json!({"results":[
+                {"trackId":300002,"trackName":"MobileOnly Companion","sellerName":"Maker"}
+            ]}));
+        }
+        if u.contains("id=200001") {
+            return json(serde_json::json!({"results":[
+                {"trackId":200001,"trackName":"DualApp for Mac","screenshotUrls":[]}
+            ]}));
+        }
+        if u.contains("id=300002") {
+            return json(serde_json::json!({"results":[
+                {"trackId":300002,"trackName":"MobileOnly Companion","screenshotUrls":[]}
+            ]}));
+        }
+        resp("img")
+    });
+    let s = yaml(
+        "market:\n  countries: [US]\nparts:\n  desktop:\n    sections:\n      - section: Editor\n        boards: boards/*.html\ncompetitors:\n  - name: DualApp\n  - name: MobileOnly\n",
+    );
+    let mut logs = Vec::<String>::new();
+    let failed = fetch_store(&s, dir, &http, false, &mut |l| logs.push(l.to_string()));
+    assert_eq!(failed, Vec::<String>::new());
+    let searches: Vec<String> = urls
+        .borrow()
+        .iter()
+        .filter(|u| u.contains("/search?"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        searches,
+        vec![
+            "https://itunes.apple.com/search?term=DualApp&entity=macSoftware&country=us&limit=5"
+                .to_string(),
+            "https://itunes.apple.com/search?term=MobileOnly&entity=macSoftware&country=us&limit=5"
+                .to_string(),
+            "https://itunes.apple.com/search?term=MobileOnly&entity=software&country=us&limit=5"
+                .to_string(),
+        ]
+    );
+    assert!(logs.iter().any(|l| l.contains(
+        "DualApp: proposed App Store match \"DualApp for Mac\" by Maker (Mac App Store), id 200001"
+    )));
+    assert!(logs.iter().any(|l| l.contains(
+        "MobileOnly: proposed App Store match \"MobileOnly Companion\" by Maker, id 300002"
+    ) && !l.contains("(Mac App Store)")));
+    assert_eq!(store_meta(dir, "DualApp", "us").unwrap().id, "200001");
+    assert_eq!(store_meta(dir, "MobileOnly", "us").unwrap().id, "300002");
+}

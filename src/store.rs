@@ -1,5 +1,5 @@
 use crate::books::{reviews, store_dir, Review, StoreMeta};
-use crate::detect::{cached_lookup, HttpGet};
+use crate::detect::{cached_lookup, detect, DetectionKind, HttpGet};
 use crate::spec::{countries, get, not_on_store, opt_string, slug, store_id, Spec};
 use serde_norway::Value;
 use std::collections::HashMap;
@@ -122,6 +122,87 @@ fn parse_reviews(v: &serde_json::Value) -> Vec<Review> {
         .collect()
 }
 
+fn track_id(v: &serde_json::Value) -> String {
+    v.get("trackId")
+        .and_then(|x| {
+            x.as_u64()
+                .map(|n| n.to_string())
+                .or_else(|| x.as_str().map(str::to_string))
+        })
+        .unwrap_or_default()
+}
+
+fn search_entities(s: &Spec, dir: &Path) -> [&'static str; 2] {
+    if matches!(
+        detect(s, dir).kind,
+        DetectionKind::Mac | DetectionKind::Desktop
+    ) {
+        ["macSoftware", "software"]
+    } else {
+        ["software", "macSoftware"]
+    }
+}
+
+fn search_store_match(
+    http: &dyn HttpGet,
+    api: &str,
+    name: &str,
+    cc: &str,
+    entities: &[&str],
+    log: &mut dyn FnMut(&str),
+) -> Result<Option<String>, String> {
+    let needle = name.to_lowercase();
+    for &entity in entities {
+        let search = format!(
+            "{api}/search?term={}&entity={entity}&country={cc}&limit=5",
+            encode_query(name)
+        );
+        let v = json(http, &search)?;
+        let results = v
+            .get("results")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let hit = results.iter().find(|h| {
+            jstr(h, "trackName")
+                .unwrap_or("")
+                .to_lowercase()
+                .contains(&needle)
+        });
+        if let Some(hit) = hit {
+            let got = track_id(hit);
+            let seller = jstr(hit, "sellerName").unwrap_or("unknown seller");
+            let title = jstr(hit, "trackName").unwrap_or("");
+            let url = jstr(hit, "trackViewUrl")
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("https://apps.apple.com/{cc}/app/id{got}"));
+            let store_label = if entity == "macSoftware" {
+                " (Mac App Store)"
+            } else {
+                ""
+            };
+            log(&format!(
+                "{name}: proposed App Store match \"{title}\" by {seller}{store_label}, id {got}, {url}"
+            ));
+            let candidates = results
+                .iter()
+                .map(|h| {
+                    format!(
+                        "{} \"{}\" by {}",
+                        track_id(h),
+                        jstr(h, "trackName").unwrap_or(""),
+                        jstr(h, "sellerName").unwrap_or("unknown seller")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            log(&format!("{name}: candidates: {candidates}"));
+            return Ok(Some(got));
+        }
+    }
+    Ok(None)
+}
+
 pub fn fetch_store(
     s: &Spec,
     dir: &Path,
@@ -130,6 +211,7 @@ pub fn fetch_store(
     log: &mut dyn FnMut(&str),
 ) -> Vec<String> {
     let ccs = countries(s);
+    let entities = search_entities(s, dir);
     let api = "https://itunes.apple.com";
     let mut apps: Vec<Value> = vec![];
     if get(s, "app.app_store_id").is_some() {
@@ -185,66 +267,14 @@ pub fn fetch_store(
             Some(store_id(&raw).unwrap_or(raw.clone()))
         };
         if id.is_none() {
-            let search = format!(
-                "{api}/search?term={}&entity=software&country={}&limit=5",
-                encode_query(&name),
-                ccs[0]
-            );
-            match json(http, &search) {
-                Ok(v) => {
-                    let results = v
-                        .get("results")
-                        .and_then(|x| x.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-                    let hit = results.iter().find(|h| {
-                        jstr(h, "trackName")
-                            .unwrap_or("")
-                            .to_lowercase()
-                            .contains(&name.to_lowercase())
-                    });
-                    if let Some(hit) = hit {
-                        let got = hit
-                            .get("trackId")
-                            .and_then(|x| {
-                                x.as_u64()
-                                    .map(|n| n.to_string())
-                                    .or_else(|| x.as_str().map(str::to_string))
-                            })
-                            .unwrap_or_default();
-                        let seller = jstr(hit, "sellerName").unwrap_or("unknown seller");
-                        let title = jstr(hit, "trackName").unwrap_or("");
-                        let url = jstr(hit, "trackViewUrl")
-                            .map(str::to_string)
-                            .unwrap_or_else(|| {
-                                format!("https://apps.apple.com/{}/app/id{}", ccs[0], got)
-                            });
-                        log(&format!("{name}: proposed App Store match \"{title}\" by {seller}, id {got}, {url}"));
-                        let candidates = results
-                            .iter()
-                            .map(|h| {
-                                let tid = h
-                                    .get("trackId")
-                                    .and_then(|x| {
-                                        x.as_u64()
-                                            .map(|n| n.to_string())
-                                            .or_else(|| x.as_str().map(str::to_string))
-                                    })
-                                    .unwrap_or_default();
-                                format!(
-                                    "{tid} \"{}\" by {}",
-                                    jstr(h, "trackName").unwrap_or(""),
-                                    jstr(h, "sellerName").unwrap_or("unknown seller")
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                            .join("; ");
-                        log(&format!("{name}: candidates: {candidates}"));
-                        id = Some(got);
-                    } else {
-                        failed.push(format!("{name}: no App Store app titled \"{name}\" in {}: set app_store_id by hand", ccs[0].to_uppercase()));
-                        continue;
-                    }
+            match search_store_match(http, api, &name, &ccs[0], &entities, log) {
+                Ok(Some(got)) => id = Some(got),
+                Ok(None) => {
+                    failed.push(format!(
+                        "{name}: no App Store app titled \"{name}\" in {}: set app_store_id by hand",
+                        ccs[0].to_uppercase()
+                    ));
+                    continue;
                 }
                 Err(e) => {
                     failed.push(format!("{name}: {e}"));
