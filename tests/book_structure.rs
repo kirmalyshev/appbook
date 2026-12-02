@@ -5,7 +5,7 @@
 // it launches appbook::thumbs::ensure_chromium with remote debugging and evaluates JS over a
 // websocket (tungstenite), reading DOM facts back as JSON (serde_json).
 use appbook::books::build;
-use appbook::spec::{countries, get, load, set, value_string, Spec};
+use appbook::spec::{countries, get, load, not_on_store, set, value_string, Spec};
 use serde_json::{json, Value as J};
 use serde_norway::Value;
 use std::fs;
@@ -286,13 +286,18 @@ fn sorted_strings(v: &J) -> Vec<String> {
     xs
 }
 
-fn competitor_names(s: &Spec) -> Vec<String> {
+fn competitors(s: &Spec) -> Vec<(String, bool)> {
     get(s, "competitors")
         .and_then(Value::as_sequence)
         .cloned()
         .unwrap_or_default()
         .iter()
-        .map(|c| value_string(get(c, "name").unwrap_or(&Value::Null)))
+        .map(|c| {
+            (
+                value_string(get(c, "name").unwrap_or(&Value::Null)),
+                not_on_store(c),
+            )
+        })
         .collect()
 }
 
@@ -302,10 +307,15 @@ fn competitor_names(s: &Spec) -> Vec<String> {
 fn compare_every_country_value_every_check() {
     let _guard = test_lock();
     let dir = mk();
-    let s = load(&dir.path().join("appbook.yaml"));
+    let mut s = load(&dir.path().join("appbook.yaml"));
+    set(
+        &mut s,
+        "competitors.0.app_store_id",
+        Value::String("640000001".into()),
+    );
     build(&s, dir.path());
     let ccs = countries(&s);
-    let apps = competitor_names(&s);
+    let apps = competitors(&s);
     let mut br = Browser::launch();
     let page = br.open_book(dir.path(), "compare.html");
     let mut values: Vec<String> = ccs.clone();
@@ -327,7 +337,7 @@ fn compare_every_country_value_every_check() {
             vec![v.clone()]
         };
         for id in ["store", "reviews"] {
-            for app in &apps {
+            for (app, off_store) in &apps {
                 let rows: Vec<&J> = sec[id]
                     .as_array()
                     .unwrap_or_else(|| panic!("no section {id}"))
@@ -339,10 +349,15 @@ fn compare_every_country_value_every_check() {
                     .map(|r| r["country"].as_str().unwrap_or("").to_string())
                     .collect();
                 got.sort();
-                assert_eq!(got, want, "{id}/{app} rows wrong for country '{v}'");
+                let want_rows = if *off_store {
+                    vec![String::new()]
+                } else {
+                    want.clone()
+                };
+                assert_eq!(got, want_rows, "{id}/{app} rows wrong for country '{v}'");
             }
         }
-        for app in &apps {
+        for (app, _) in &apps {
             let rows: Vec<&J> = sec["creatives"]
                 .as_array()
                 .expect("no creatives section")

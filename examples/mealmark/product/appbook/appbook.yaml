@@ -3,7 +3,7 @@
 app:
   name: Mealmark
   pitch: Photo calorie tracker that turns one photo of a plate into calories and macros, with a coach in chat
-  app_store_id: ""  # not given: the compare-book has no "you" row
+  app_store_id: ""  # not live on the App Store; the glance table still shows Mealmark as "(you)"
 market:
   category: Health & Fitness
   countries: [US, GB, DE]
@@ -16,34 +16,32 @@ discovery:
   - Health & Fitness top free charts per country
 competitors:
   - name: NutriFaux
-    app_store_id: "640000001"
+    app_store_id: ""  # fictional demo app: not on the App Store
     url: []  # none captured in the demo; keeps `appbook thumbs` deterministic
     sources:
-      store:
-        - https://apps.apple.com/us/app/nutrifaux-calorie-tracker/id640000001
-        - https://apps.apple.com/de/app/nutrifaux-calorie-tracker/id640000001
-      screens: [Store screenshots via appbook fetch, https://www.nutrifaux.example]
+      store: []
+      screens: [Reference captures in ref/nutrifaux, https://www.nutrifaux.example]
       creatives:
         - https://www.facebook.com/ads/library/?q=nutrifaux&search_type=keyword_unordered
         - https://adstransparency.google.com/?region=anywhere&query=nutrifaux
-      reviews: ["App Store reviews US/GB/DE: complaints, praised features"]
-      pricing: [Store in-app purchase list, https://www.nutrifaux.example]
+      reviews: []
+      pricing: [https://www.nutrifaux.example]
     prices: []  # not captured yet
     captures:
       landing: ref/nutrifaux/landing
       store: ref/nutrifaux/appstore
       onboarding: ref/nutrifaux/onboarding
       product: ref/nutrifaux/product
-    claims: ["Store title: NutriFaux - Calorie Tracker"]
+    claims: ["NutriFaux - Calorie Tracker"]
   - name: FitFable
-    app_store_id: "640000002"
+    app_store_id: ""  # fictional demo app: not on the App Store
     url: []  # none captured in the demo
     sources:
-      store: [https://apps.apple.com/us/app/id640000002]
-      screens: [Store screenshots via appbook fetch, https://www.fitfable.example]
+      store: []
+      screens: [Reference captures in ref/fitfable, https://www.fitfable.example]
       creatives: ["Meta Ad Library: FitFable"]
-      reviews: ["App Store reviews US/GB/DE: complaints, praised features"]
-      pricing: [Store in-app purchase list, https://www.fitfable.example]
+      reviews: []
+      pricing: [https://www.fitfable.example]
     prices: []  # not captured yet
     captures:
       landing: ref/fitfable/landing
@@ -51,14 +49,14 @@ competitors:
       product: ref/fitfable/product
     claims: ["Eat better, train smarter, and hit your goals", "Calorie counter and nutrition tracker with a built-in AI Coach"]
   - name: PlatePal
-    app_store_id: "640000003"
+    app_store_id: ""  # fictional demo app: not on the App Store
     url: []  # none captured in the demo
     sources:
-      store: [https://apps.apple.com/us/app/id640000003]
-      screens: [Store screenshots via appbook fetch, https://www.platepal.example]
+      store: []
+      screens: [Reference captures in ref/platepal, https://www.platepal.example]
       creatives: ["Meta Ad Library: PlatePal"]
-      reviews: ["App Store reviews US/GB/DE: complaints, praised features"]
-      pricing: [Store in-app purchase list, https://www.platepal.example]
+      reviews: []
+      pricing: [https://www.platepal.example]
     prices: []  # not captured yet
     captures: {}
     claims: ["Personal calorie counter, diet planner, nutrition-focused food tracker"]
