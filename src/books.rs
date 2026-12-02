@@ -497,6 +497,40 @@ td img.icon{width:56px;height:56px;border-radius:13px;border:1px solid var(--hai
 .cmp-shot.empty{display:flex;align-items:center;justify-content:center;text-align:center;padding:16px;border-style:dashed;color:var(--muted);font-size:13px;line-height:1.4}
 .cmp-shot.empty:hover{outline:none}
 .cmp-card.you .cmp-shot{border-color:var(--accent)}
+.mk-country{margin-top:14px}
+.mk{display:flex;gap:22px;flex-wrap:wrap;align-items:flex-start;margin-top:10px}
+.dev{width:300px;height:900px;background:#fff;border-radius:44px;border:10px solid #111;box-shadow:0 16px 40px rgba(0,0,0,.35);overflow:hidden;position:relative;padding:46px 0 0;color:#111;font:11px -apple-system,BlinkMacSystemFont,system-ui,sans-serif;flex:none;display:flex;flex-direction:column}
+.dev .mk-notch{position:absolute;left:50%;top:8px;width:84px;height:24px;margin-left:-42px;background:#111;border-radius:16px}
+.dev .mk-top{padding:0 12px 6px;font-weight:700;font-size:14px;border-bottom:1px solid #eee;flex:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dev .mk-body{flex:1;overflow-y:auto}
+.dev .mk-row{padding:9px 9px 5px;border-bottom:1px solid #f0f0f3}
+.dev .mk-row.ad{background:#eef4ff}
+.dev .mk-app{display:flex;align-items:center;gap:8px;margin-bottom:7px}
+.dev .mk-ic{width:40px;height:40px;border-radius:10px;flex:none;border:1px solid #e5e5ea;background:#1c1c1e;color:#fff;font-weight:800;font-size:17px;display:flex;align-items:center;justify-content:center;overflow:hidden}
+.dev .mk-ic.big{width:66px;height:66px;border-radius:15px;font-size:26px}
+.dev .mk-ic img{width:100%;height:100%;object-fit:cover;display:block}
+.dev .mk-tx{flex:1;min-width:0}
+.dev .mk-tx b{display:block;font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dev .mk-tx span{display:block;color:#8a8a8e;font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dev .mk-get{background:#f0f0f5;color:#0a6cff;font-weight:700;border-radius:13px;padding:4px 14px;font-size:11px;display:inline-block}
+.dev .mk-adt{color:#8a8a8e;font-size:9px;text-align:center;margin-top:3px}
+.dev .mk-shots{display:flex;gap:5px;height:181px;overflow-x:auto;overflow-y:hidden}
+.dev .mk-shots>a,.dev .mk-shots>img{flex:none;height:181px;display:block}
+.dev .mk-shots img{height:181px;width:auto;border-radius:8px;display:block;border:1px solid #e5e5ea}
+.dev .mk-empty{display:flex;align-items:center;justify-content:center;width:100%;height:100%;border:1px dashed #d1d1d6;border-radius:8px;color:#8a8a8e;font-size:10px;text-align:center;padding:8px}
+.dev .mk-pp{padding:10px 0 0}
+.dev .mk-hd{display:flex;gap:11px;padding:0 12px;align-items:center}
+.dev .mk-hd b{display:block;font-size:14px;line-height:1.2}
+.dev .mk-hd span{display:block;color:#8a8a8e;margin:2px 0 8px;font-size:11px}
+.dev .mk-pv{font-weight:700;font-size:16px;padding:14px 12px 6px}
+.dev .mk-strip{display:flex;gap:8px;padding:0 12px;overflow-x:auto;overflow-y:hidden;height:300px}
+.dev .mk-strip>a,.dev .mk-strip>img{flex:none;height:300px;display:block}
+.dev .mk-strip img{height:300px;width:auto;border-radius:13px;border:1px solid #e5e5ea;display:block}
+.dev .mk-more{padding:12px;color:#8a8a8e}
+.dev .mk-shots .mk-slice{width:83px;height:181px;flex:none;overflow:hidden;border-radius:8px;border:1px solid #e5e5ea;position:relative;display:block}
+.dev .mk-strip .mk-slice{width:138px;height:300px;flex:none;overflow:hidden;border-radius:13px;border:1px solid #e5e5ea;position:relative;display:block}
+.dev .mk-slice img{position:absolute;top:0;left:calc(var(--i) * -100%);width:calc(var(--n) * 100%);height:100%;max-width:none;object-fit:cover;border:0;border-radius:0;display:block}
+.mk-off{margin-top:10px;font-size:13px}
 [hidden]{display:none!important}.flt{display:flex;gap:14px;flex-wrap:wrap;margin-top:12px;font-size:13px;font-weight:600}.flt label{cursor:pointer}"#;
 
 fn page(title: &str, nav: &[(&str, &str)], body: String) -> String {
@@ -909,6 +943,615 @@ fn landing_compare_row(
 }
 
 const MAX_STORE_SCREENSHOTS: usize = 5;
+const MAX_MOCK_COMPETITORS: usize = 4;
+
+#[derive(Clone)]
+struct MockFrame {
+    file: PathBuf,
+    slice: Option<(usize, usize)>,
+}
+
+struct CreativeSet {
+    id: String,
+    name: String,
+    ad: bool,
+    frames_by_cc: HashMap<String, Vec<MockFrame>>,
+}
+
+fn country_locale_candidates(s: &Spec, cc: &str) -> Vec<String> {
+    let cc_low = cc.to_ascii_lowercase();
+    let mut out = vec![cc_low.clone()];
+    let mapped: &[&str] = match cc_low.as_str() {
+        "us" => &["en-us", "en"],
+        "gb" => &["en-gb", "en"],
+        "au" => &["en-au", "en"],
+        "ca" => &["en-ca", "en"],
+        "my" => &["en-gb", "en-us", "en", "ms"],
+        "de" | "at" | "ch" => &["de-de", "de"],
+        "fr" => &["fr-fr", "fr"],
+        "es" => &["es-es", "es"],
+        "mx" => &["es-mx", "es"],
+        "br" => &["pt-br", "pt"],
+        "it" => &["it-it", "it"],
+        "nl" => &["nl-nl", "nl"],
+        "jp" => &["ja-jp", "ja"],
+        "kr" => &["ko-kr", "ko"],
+        "ru" => &["ru-ru", "ru"],
+        "id" => &["id-id", "id"],
+        _ => &[],
+    };
+    for x in mapped {
+        if !out.iter().any(|y| y == x) {
+            out.push((*x).to_string());
+        }
+    }
+    let dflt = first_locale(s).to_ascii_lowercase();
+    for x in [dflt.as_str(), "default", "*", "us", "en-us", "en"] {
+        if !x.is_empty() && !out.iter().any(|y| y == x) {
+            out.push(x.to_string());
+        }
+    }
+    out
+}
+
+fn store_dir_for_locale(s: &Spec, loc: &str) -> Option<String> {
+    let dirs = part_obj(s, "store").and_then(|m| obj(m.get(yaml_key("dirs"))))?;
+    for (k, v) in dirs {
+        if value_string(k).eq_ignore_ascii_case(loc) {
+            return Some(value_string(v));
+        }
+    }
+    None
+}
+
+fn resolve_pattern_for_country(s: &Spec, dir: &Path, raw: &str, cc: &str) -> Vec<PathBuf> {
+    if raw.contains("{locale}") || raw.contains("{country}") {
+        for cand in country_locale_candidates(s, cc) {
+            let mut tries = Vec::new();
+            if let Some(mapped) = store_dir_for_locale(s, &cand) {
+                tries.push(mapped);
+            }
+            tries.push(cand.clone());
+            if let Some((a, b)) = cand.split_once('-') {
+                tries.push(format!("{a}-{}", b.to_uppercase()));
+            }
+            for loc in tries {
+                for country_val in [cc.to_string(), cc.to_uppercase()] {
+                    let expanded = raw
+                        .replace("{locale}", &loc)
+                        .replace("{country}", &country_val);
+                    let found = scan_files(dir, Some(&Value::String(expanded)), true);
+                    if !found.is_empty() {
+                        return found;
+                    }
+                }
+            }
+        }
+        return vec![];
+    }
+    scan_files(dir, Some(&Value::String(raw.to_string())), true)
+}
+
+fn store_meta_with_fallback(
+    dir: &Path,
+    name: &str,
+    cc: &str,
+    primary: &str,
+) -> Option<(String, StoreMeta)> {
+    let mut tries = vec![cc.to_string()];
+    if cc != "us" {
+        tries.push("us".into());
+    }
+    if cc != primary && primary != "us" {
+        tries.push(primary.to_string());
+    }
+    for try_cc in &tries {
+        if let Some(meta) = store_meta(dir, name, try_cc) {
+            if !meta.screenshots.is_empty() || meta.icon.is_some() || !meta.name.is_empty() {
+                return Some((try_cc.clone(), meta));
+            }
+        }
+    }
+    for try_cc in tries {
+        if let Some(meta) = store_meta(dir, name, &try_cc) {
+            return Some((try_cc, meta));
+        }
+    }
+    None
+}
+
+fn live_store_screenshots(dir: &Path, name: &str, cc: &str, primary: &str) -> Vec<PathBuf> {
+    let mut tries = vec![cc.to_string()];
+    if cc != "us" {
+        tries.push("us".into());
+    }
+    if cc != primary && primary != "us" {
+        tries.push(primary.to_string());
+    }
+    for try_cc in tries {
+        if let Some(meta) = store_meta(dir, name, &try_cc) {
+            if !meta.screenshots.is_empty() {
+                return meta
+                    .screenshots
+                    .iter()
+                    .map(|f| store_dir(dir).join(slug(name)).join(&try_cc).join(f))
+                    .collect();
+            }
+        }
+    }
+    vec![]
+}
+
+fn expand_slices(files: Vec<PathBuf>, slices: usize) -> Vec<MockFrame> {
+    if slices > 1 && !files.is_empty() {
+        let mut out: Vec<MockFrame> = (0..slices)
+            .map(|i| MockFrame {
+                file: files[0].clone(),
+                slice: Some((i, slices)),
+            })
+            .collect();
+        for f in files.into_iter().skip(1) {
+            out.push(MockFrame {
+                file: f,
+                slice: None,
+            });
+        }
+        out
+    } else {
+        files
+            .into_iter()
+            .map(|f| MockFrame {
+                file: f,
+                slice: None,
+            })
+            .collect()
+    }
+}
+
+fn resolve_set_frames(
+    s: &Spec,
+    dir: &Path,
+    app_name: &str,
+    set_val: &Value,
+    cc: &str,
+    primary: &str,
+) -> Vec<MockFrame> {
+    let slices = prop(Some(set_val), "slices")
+        .and_then(Value::as_u64)
+        .unwrap_or(1) as usize;
+    let raw_frames = prop(Some(set_val), "frames");
+    let is_live = raw_frames.is_none()
+        || raw_frames
+            .and_then(Value::as_str)
+            .map(|x| x.trim().eq_ignore_ascii_case("live"))
+            .unwrap_or(false);
+    let files = if is_live {
+        live_store_screenshots(dir, app_name, cc, primary)
+    } else if let Some(Value::Mapping(m)) = raw_frames {
+        let mut picked: Option<&Value> = None;
+        for cand in country_locale_candidates(s, cc) {
+            if let Some((_, v)) = m
+                .iter()
+                .find(|(k, _)| value_string(k).eq_ignore_ascii_case(&cand))
+            {
+                picked = Some(v);
+                break;
+            }
+        }
+        if picked.is_none() {
+            picked = m.values().next();
+        }
+        let mut out = Vec::new();
+        for raw in listify(picked) {
+            for f in resolve_pattern_for_country(s, dir, &raw, cc) {
+                if !out.contains(&f) {
+                    out.push(f);
+                }
+            }
+        }
+        out
+    } else {
+        let mut out = Vec::new();
+        for raw in listify(raw_frames) {
+            for f in resolve_pattern_for_country(s, dir, &raw, cc) {
+                if !out.contains(&f) {
+                    out.push(f);
+                }
+            }
+        }
+        out
+    };
+    expand_slices(files, slices)
+}
+
+fn resolve_store_sets(
+    s: &Spec,
+    dir: &Path,
+    app_name: &str,
+    ccs: &[String],
+    primary: &str,
+) -> Vec<CreativeSet> {
+    let has_live = ccs
+        .iter()
+        .any(|cc| !live_store_screenshots(dir, app_name, cc, primary).is_empty());
+    let declared = get(s, "app.store.sets")
+        .and_then(Value::as_sequence)
+        .cloned()
+        .unwrap_or_default();
+    let mut raw_sets: Vec<(String, bool, HashMap<String, Vec<MockFrame>>)> = Vec::new();
+    let has_declared_live = declared.iter().any(|st| {
+        let name = opt_string(prop(Some(st), "name")).unwrap_or_default();
+        let frames = prop(Some(st), "frames");
+        name.eq_ignore_ascii_case("live")
+            || frames.is_none()
+            || frames
+                .and_then(Value::as_str)
+                .map(|x| x.trim().eq_ignore_ascii_case("live"))
+                .unwrap_or(false)
+    });
+    if has_live && !has_declared_live {
+        let mut by_cc = HashMap::new();
+        for cc in ccs {
+            by_cc.insert(
+                cc.clone(),
+                expand_slices(live_store_screenshots(dir, app_name, cc, primary), 1),
+            );
+        }
+        raw_sets.push(("Live".into(), false, by_cc));
+    }
+    if !declared.is_empty() {
+        for (i, st) in declared.iter().enumerate() {
+            let name =
+                opt_string(prop(Some(st), "name")).unwrap_or_else(|| format!("Set {}", i + 1));
+            let ad = prop(Some(st), "ad")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut by_cc = HashMap::new();
+            for cc in ccs {
+                by_cc.insert(
+                    cc.clone(),
+                    resolve_set_frames(s, dir, app_name, st, cc, primary),
+                );
+            }
+            raw_sets.push((name, ad, by_cc));
+        }
+    } else if raw_sets.is_empty() {
+        if let Some(frames_pat) =
+            part_obj(s, "store").and_then(|m| opt_string(m.get(yaml_key("frames"))))
+        {
+            let mut by_cc = HashMap::new();
+            let mut any = false;
+            for cc in ccs {
+                let files = resolve_pattern_for_country(s, dir, &frames_pat, cc);
+                if !files.is_empty() {
+                    any = true;
+                }
+                by_cc.insert(cc.clone(), expand_slices(files, 1));
+            }
+            if any {
+                raw_sets.push(("Store frames".into(), false, by_cc));
+            }
+        }
+    }
+    if raw_sets.is_empty() {
+        let mut by_cc = HashMap::new();
+        for cc in ccs {
+            by_cc.insert(cc.clone(), vec![]);
+        }
+        raw_sets.push(("Store".into(), false, by_cc));
+    }
+    let mut used = HashSet::new();
+    raw_sets
+        .into_iter()
+        .enumerate()
+        .map(|(i, (name, ad, frames_by_cc))| {
+            let base = slug(&name);
+            let base = if base.is_empty() {
+                format!("set-{}", i + 1)
+            } else {
+                base
+            };
+            let mut id = base.clone();
+            let mut n = 2usize;
+            while !used.insert(id.clone()) {
+                id = format!("{base}-{n}");
+                n += 1;
+            }
+            CreativeSet {
+                id,
+                name,
+                ad,
+                frames_by_cc,
+            }
+        })
+        .collect()
+}
+
+fn resolve_app_icon(
+    s: &Spec,
+    dir: &Path,
+    app_name: &str,
+    cc: &str,
+    primary: &str,
+) -> Option<PathBuf> {
+    if let Some(raw) = opt_string(get(s, "app.icon")) {
+        let p = dir.join(raw);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(brand) = part_obj(s, "brand") {
+        if let Some(icons) = brand.get(yaml_key("icons")).and_then(Value::as_sequence) {
+            for input in icons {
+                let file = if input.is_string() {
+                    opt_string(Some(input))
+                } else {
+                    opt_string(prop(Some(input), "file"))
+                };
+                if let Some(f) = file {
+                    if let Some(hit) = scan_files(dir, Some(&Value::String(f)), true)
+                        .into_iter()
+                        .next()
+                    {
+                        return Some(hit);
+                    }
+                }
+            }
+        }
+    }
+    if let Some((meta_cc, meta)) = store_meta_with_fallback(dir, app_name, cc, primary) {
+        if let Some(icon) = meta.icon {
+            let p = store_dir(dir)
+                .join(slug(app_name))
+                .join(&meta_cc)
+                .join(icon);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn mock_icon_html(out: &Path, icon: Option<&Path>, name: &str, big: bool) -> String {
+    let cls = if big { "mk-ic big" } else { "mk-ic" };
+    if let Some(file) = icon {
+        let r = e(rel_media(out, file));
+        format!("<div class=\"{cls}\"><img src=\"{r}\" loading=\"lazy\" alt=\"\"></div>")
+    } else {
+        let letter = name
+            .chars()
+            .find(|c| c.is_alphanumeric())
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_else(|| "A".into());
+        format!("<div class=\"{cls}\">{}</div>", e(letter))
+    }
+}
+
+fn mock_frames_html(
+    out: &Path,
+    frames: &[MockFrame],
+    alt_prefix: &str,
+    limit: Option<usize>,
+) -> String {
+    let take_n = limit.unwrap_or(frames.len());
+    let slice = &frames[..frames.len().min(take_n)];
+    if slice.is_empty() {
+        return "<div class=\"mk-empty\">No screenshots yet</div>".into();
+    }
+    slice
+        .iter()
+        .enumerate()
+        .map(|(idx, f)| {
+            let r = e(rel_media(out, &f.file));
+            let alt = e(format!("{alt_prefix} {}", idx + 1));
+            if let Some((si, total)) = f.slice {
+                format!(
+                    "<a class=\"mk-slice\" href=\"{r}\" target=\"_blank\" style=\"--n:{total};--i:{si}\"><img src=\"{r}\" loading=\"lazy\" alt=\"{alt}\"></a>"
+                )
+            } else {
+                format!(
+                    "<a href=\"{r}\" target=\"_blank\"><img src=\"{r}\" loading=\"lazy\" alt=\"{alt}\"></a>"
+                )
+            }
+        })
+        .join("")
+}
+
+fn set_switcher_html(sets: &[CreativeSet]) -> String {
+    if sets.len() < 2 {
+        return String::new();
+    }
+    let inputs = sets
+        .iter()
+        .enumerate()
+        .map(|(i, st)| {
+            format!(
+                "<label><input type=\"radio\" name=\"set\" value=\"{}\"{}> {}</label>",
+                e(&st.id),
+                if i == 0 { " checked" } else { "" },
+                e(&st.name)
+            )
+        })
+        .join("");
+    format!(
+        "<form class=\"flt\" data-flt=\"set\">Creative set: {inputs}</form><script>(function(){{var f=document.querySelector('[data-flt=\"set\"]');if(!f)return;function val(n){{var c=document.querySelector('input[name=\"'+n+'\"]:checked');return c?c.value:null}}function apply(){{var v=val('set');document.querySelectorAll('[data-set]').forEach(function(x){{x.hidden=x.dataset.set!==v}})}}function writeHash(){{var p=new URLSearchParams();var c=val('country');if(c!==null)p.set('country',c);var s=val('set');if(s!==null)p.set('set',s);history.replaceState(null,'','#'+p.toString())}}function fromHash(){{var h=location.hash.slice(1);if(h&&h.indexOf('=')>=0){{var p=new URLSearchParams(h);var s=p.get('set');if(s){{var el=f.querySelector('input[value=\"'+CSS.escape(s)+'\"]');if(el)el.checked=true}}var c=p.get('country');if(c!==null){{var cf=document.querySelector('[data-flt=\"country\"]');if(cf){{var ce=cf.querySelector('input[value=\"'+CSS.escape(c)+'\"]');if(ce){{ce.checked=true;cf.dispatchEvent(new Event('change'))}}}}}}}}apply()}}f.addEventListener('change',function(){{apply();writeHash()}});var cf=document.querySelector('[data-flt=\"country\"]');if(cf)cf.addEventListener('change',writeHash);addEventListener('hashchange',fromHash);document.addEventListener('DOMContentLoaded',fromHash);fromHash()}})()</script>"
+    )
+}
+
+fn in_store_section(
+    s: &Spec,
+    dir: &Path,
+    out: &Path,
+    you: Option<&Value>,
+    cs: &[Value],
+    ccs: &[String],
+    primary: &str,
+) -> String {
+    let app_name = opt_string(get(s, "app.name")).unwrap_or_else(|| "Your app".into());
+    let query = string_list(get(s, "app.keywords"))
+        .into_iter()
+        .find(|x| !x.trim().is_empty())
+        .unwrap_or_else(|| app_name.clone());
+    let app_subtitle = opt_string(get(s, "app.subtitle"))
+        .or_else(|| opt_string(get(s, "app.pitch")))
+        .or_else(|| opt_string(get(s, "market.category")))
+        .unwrap_or_default();
+    let category = opt_string(get(s, "market.category")).unwrap_or_default();
+    let on_store_comps: Vec<&Value> = cs
+        .iter()
+        .filter(|c| !not_on_store(c))
+        .take(MAX_MOCK_COMPETITORS)
+        .collect();
+    let off_store_names: Vec<String> = cs
+        .iter()
+        .filter(|c| not_on_store(c))
+        .filter_map(|c| opt_string(prop(Some(c), "name")))
+        .filter(|n| !n.is_empty())
+        .collect();
+    if you.is_none() && on_store_comps.is_empty() {
+        let off = if off_store_names.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "<p class=\"note mk-off\">Not on the App Store: {}.</p>",
+                e(off_store_names.join(", "))
+            )
+        };
+        return format!("<p class=\"none\">No App Store creatives yet.</p>{off}");
+    }
+    let sets = resolve_store_sets(s, dir, &app_name, ccs, primary);
+    let mut html = set_switcher_html(&sets);
+    for cc in ccs {
+        let app_meta = store_meta_with_fallback(dir, &app_name, cc, primary);
+        let display_name = app_meta
+            .as_ref()
+            .map(|(_, m)| m.name.as_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or(app_name.as_str());
+        let genre = app_meta
+            .as_ref()
+            .and_then(|(_, m)| m.genre.as_deref())
+            .filter(|g| !g.is_empty())
+            .unwrap_or(category.as_str());
+        let app_icon = resolve_app_icon(s, dir, &app_name, cc, primary);
+        let own_rows = if you.is_some() {
+            sets.iter()
+                .enumerate()
+                .map(|(si, st)| {
+                    let frames = st.frames_by_cc.get(cc).map(Vec::as_slice).unwrap_or(&[]);
+                    let ad_cls = if st.ad { " ad" } else { "" };
+                    let ad_tag = if st.ad {
+                        "<div class=\"mk-adt\">Ad</div>"
+                    } else {
+                        ""
+                    };
+                    let hidden_attr = if sets.len() > 1 && si > 0 {
+                        " hidden"
+                    } else {
+                        ""
+                    };
+                    let set_attr = if sets.len() > 1 {
+                        format!(" data-set=\"{}\"", e(&st.id))
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "<div class=\"mk-row mk-you{ad_cls}\"{set_attr}{hidden_attr}><div class=\"mk-app\">{}<div class=\"mk-tx\"><b>{}</b><span>{}</span></div><div><div class=\"mk-get\">GET</div>{ad_tag}</div></div><div class=\"mk-shots\">{}</div></div>",
+                        mock_icon_html(out, app_icon.as_deref(), display_name, false),
+                        e(display_name),
+                        e(&app_subtitle),
+                        mock_frames_html(out, frames, display_name, Some(3)),
+                    )
+                })
+                .join("")
+        } else {
+            String::new()
+        };
+        let comp_rows = on_store_comps
+            .iter()
+            .map(|c| {
+                let cname = opt_string(prop(Some(c), "name")).unwrap_or_default();
+                let meta_pair = store_meta_with_fallback(dir, &cname, cc, primary);
+                let title = meta_pair
+                    .as_ref()
+                    .map(|(_, m)| m.name.as_str())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(cname.as_str());
+                let sub = meta_pair
+                    .as_ref()
+                    .and_then(|(_, m)| m.genre.as_deref().or(m.seller.as_deref()))
+                    .unwrap_or("");
+                let icon_path = meta_pair.as_ref().and_then(|(mcc, m)| {
+                    m.icon
+                        .as_ref()
+                        .map(|ic| store_dir(dir).join(slug(&cname)).join(mcc).join(ic))
+                        .filter(|p| p.is_file())
+                });
+                let shot_files = live_store_screenshots(dir, &cname, cc, primary);
+                let frames = expand_slices(shot_files, 1);
+                format!(
+                    "<div class=\"mk-row mk-comp\"><div class=\"mk-app\">{}<div class=\"mk-tx\"><b>{}</b><span>{}</span></div><div><div class=\"mk-get\">GET</div></div></div><div class=\"mk-shots\">{}</div></div>",
+                    mock_icon_html(out, icon_path.as_deref(), title, false),
+                    e(title),
+                    e(sub),
+                    mock_frames_html(out, &frames, title, Some(3)),
+                )
+            })
+            .join("");
+        let pp_strips = sets
+            .iter()
+            .enumerate()
+            .map(|(si, st)| {
+                let frames = st.frames_by_cc.get(cc).map(Vec::as_slice).unwrap_or(&[]);
+                let hidden_attr = if sets.len() > 1 && si > 0 {
+                    " hidden"
+                } else {
+                    ""
+                };
+                let set_attr = if sets.len() > 1 {
+                    format!(" data-set=\"{}\"", e(&st.id))
+                } else {
+                    String::new()
+                };
+                format!(
+                    "<div class=\"mk-strip\"{set_attr}{hidden_attr}>{}</div>",
+                    mock_frames_html(out, frames, display_name, None)
+                )
+            })
+            .join("");
+        let cc_suffix = if ccs.len() > 1 {
+            format!(" · {}", e(cc.to_uppercase()))
+        } else {
+            String::new()
+        };
+        let product_phone = if you.is_some() {
+            format!(
+                "<div class=\"dev mk-product\"><div class=\"mk-notch\"></div><div class=\"mk-top\">Product page{cc_suffix}</div><div class=\"mk-body\"><div class=\"mk-pp\"><div class=\"mk-hd\">{}<div><b>{}</b><span>{}</span><div class=\"mk-get\">GET</div></div></div><div class=\"mk-pv\">Preview</div>{pp_strips}<div class=\"mk-more\">{}</div></div></div></div>",
+                mock_icon_html(out, app_icon.as_deref(), display_name, true),
+                e(display_name),
+                e(&app_subtitle),
+                e(genre),
+            )
+        } else {
+            String::new()
+        };
+        let off = if off_store_names.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "<p class=\"note mk-off\">Not on the App Store: {}.</p>",
+                e(off_store_names.join(", "))
+            )
+        };
+        html.push_str(&format!(
+            "<div class=\"mk-country\" data-country=\"{}\"><div class=\"mk\"><div class=\"dev mk-search\"><div class=\"mk-notch\"></div><div class=\"mk-top\">Search · {}{cc_suffix}</div><div class=\"mk-body\">{own_rows}{comp_rows}</div></div>{product_phone}</div>{off}</div>",
+            e(cc),
+            e(&query),
+        ));
+    }
+    html
+}
 
 pub fn compare_book(s: &Spec, dir: &Path) -> String {
     let out = book_dir(dir);
@@ -1001,10 +1644,16 @@ pub fn compare_book(s: &Spec, dir: &Path) -> String {
     body.push_str("<h2 id=\"glance\">At a glance</h2><table><tr><th></th><th>App</th><th>Rating</th><th>Store price</th><th>Prices seen</th><th>Claims</th></tr>");
     body.push_str(&rows);
     body.push_str("</table>");
-    body.push_str("<h2 id=\"landing-desktop\">Landing, desktop (1280 px)</h2><p class=\"note\">Above-the-fold desktop landing heroes side by side, from <code>appbook thumbs</code>; click any card or <code>open</code> for the full capture.</p>");
-    body.push_str(&landing_compare_row(s, dir, &out, you.as_ref(), &cs, 1280));
-    body.push_str("<h2 id=\"landing-mobile\">Landing, mobile (390 px)</h2><p class=\"note\">Above-the-fold mobile landing heroes side by side, from <code>appbook thumbs</code>; click any card or <code>open</code> for the full capture.</p>");
-    body.push_str(&landing_compare_row(s, dir, &out, you.as_ref(), &cs, 390));
+    body.push_str("<h2 id=\"in-store\">In the store</h2><p class=\"note\">Our store creatives inside an App Store search-results and product-page mock beside competitors; set <code>app.store.sets</code> in appbook.yaml to compare drafts against Live.</p>");
+    body.push_str(&in_store_section(
+        s,
+        dir,
+        &out,
+        you.as_ref(),
+        &cs,
+        &ccs,
+        &primary,
+    ));
     body.push_str(&format!("<h2 id=\"store\">Store screenshots</h2><p class=\"note\">The App Store listing in {}, from <code>appbook fetch</code> (first {MAX_STORE_SCREENSHOTS} per product); the table above reads {}.</p>", e(ccs.iter().map(|c| c.to_uppercase()).collect::<Vec<_>>().join(", ")), e(primary.to_uppercase())));
     for (i, c) in glance.iter().enumerate() {
         let is_you = i == 0 && you.is_some();
@@ -1078,6 +1727,10 @@ pub fn compare_book(s: &Spec, dir: &Path) -> String {
     for c in &cs {
         body.push_str(&creatives_row(c, &ccs, dir, &out));
     }
+    body.push_str("<h2 id=\"landing-desktop\">Landing, desktop (1280 px)</h2><p class=\"note\">Above-the-fold desktop landing heroes side by side, from <code>appbook thumbs</code>; click any card or <code>open</code> for the full capture.</p>");
+    body.push_str(&landing_compare_row(s, dir, &out, you.as_ref(), &cs, 1280));
+    body.push_str("<h2 id=\"landing-mobile\">Landing, mobile (390 px)</h2><p class=\"note\">Above-the-fold mobile landing heroes side by side, from <code>appbook thumbs</code>; click any card or <code>open</code> for the full capture.</p>");
+    body.push_str(&landing_compare_row(s, dir, &out, you.as_ref(), &cs, 390));
     let ts = topics(&cs);
     for t in &ts {
         body.push_str(&format!("<h2 id=\"t-{}\">{}</h2><p class=\"note\">Your own captures, from <code>captures</code> in appbook.yaml.</p>", e(slug(t)), e(t)));
@@ -1113,11 +1766,12 @@ pub fn compare_book(s: &Spec, dir: &Path) -> String {
     }
     let mut nav: Vec<(String, String)> = vec![
         ("glance".into(), "At a glance".into()),
-        ("landing-desktop".into(), "Landing (1280)".into()),
-        ("landing-mobile".into(), "Landing (390)".into()),
+        ("in-store".into(), "In the store".into()),
         ("store".into(), "Store".into()),
         ("reviews".into(), "Reviews".into()),
         ("creatives".into(), "Creatives".into()),
+        ("landing-desktop".into(), "Landing (1280)".into()),
+        ("landing-mobile".into(), "Landing (390)".into()),
     ];
     for t in &ts {
         nav.push((format!("t-{}", slug(t)), t.clone()));
