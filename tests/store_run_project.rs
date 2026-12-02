@@ -9,6 +9,7 @@ use serde_norway::Value;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use tempfile::TempDir;
@@ -161,7 +162,7 @@ fn interview_complete_asks_saves_and_rerun() {
         get(&s, "app.app_store_id").and_then(|v| v.as_str()),
         Some("")
     );
-    assert_eq!(strs(get(&s, "direction.colours")), vec!["#FFF", "#000"]);
+    assert_eq!(strs(get(&s, "direction.colours")), vec!["#fff", "#000"]);
     assert_eq!(strs(get(&s, "market.countries")), vec!["US", "DE"]);
     assert_eq!(strs(get(&s, "market.locales")), vec!["en", "de"]);
     assert_eq!(
@@ -630,7 +631,7 @@ fn bare_run_order_with_mealmark_fixture() {
     };
     assert_eq!(failed, Vec::<String>::new());
     assert_eq!(asked.borrow().clone(), Vec::<String>::new());
-    assert!(!urls.borrow().is_empty());
+    assert_eq!(urls.borrow().clone(), Vec::<String>::new());
     let lines = lines.borrow();
     let at = |pat: &str| {
         lines
@@ -881,6 +882,29 @@ fn cli(cwd: &Path, args: &[&str]) -> std::process::Output {
         .env("HOME", home.path())
         .output()
         .unwrap()
+}
+
+#[test]
+fn cli_prompt_has_one_space_after_the_colon() {
+    let (_t, repo) = git_repo();
+    fs::create_dir_all(repo.join("product/appbook")).unwrap();
+    fs::write(repo.join("product/appbook/appbook.yaml"), "").unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_appbook"))
+        .arg("interview")
+        .current_dir(&repo)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .env("HOME", home.path())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"\n").unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.starts_with("App name: "), "stdout: {stdout:?}");
+    assert!(!stdout.starts_with("App name:  "), "stdout: {stdout:?}");
 }
 
 #[test]

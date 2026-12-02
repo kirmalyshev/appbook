@@ -15,6 +15,7 @@ fn put<F: FnMut(&Spec)>(
     save: &mut F,
 ) {
     let mut prompt = q.to_string();
+    let mut colour_reasked = false;
     while let Some(raw) = ask(&prompt) {
         if raw.trim().is_empty() {
             break;
@@ -35,6 +36,12 @@ fn put<F: FnMut(&Spec)>(
             }
         }
         if p.is_null() {
+            if key == "direction.colours" {
+                if colour_reasked {
+                    return;
+                }
+                colour_reasked = true;
+            }
             prompt = format!("Could not read that. {q}");
             continue;
         }
@@ -74,6 +81,13 @@ fn add_competitors<F: FnMut(&Spec)>(s: &mut Spec, first: bool, ask: &mut Ask<'_>
         else {
             break;
         };
+        if name == "-" {
+            if get(s, "competitors").is_none() {
+                set(s, "competitors", Value::Sequence(vec![]));
+                save(s);
+            }
+            break;
+        }
         first = true;
         let idx = push_mapping(s, "competitors", &[("name", Value::String(name.clone()))]);
         save(s);

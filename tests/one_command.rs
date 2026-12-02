@@ -129,6 +129,41 @@ fn appbook_args_in(dir: &std::path::Path, args: &[&str]) -> std::process::Output
         .unwrap()
 }
 
+fn copy_dir(src: &std::path::Path, dst: &std::path::Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        if entry.file_type().unwrap().is_dir() && (name == "book" || name == "store") {
+            continue;
+        }
+        let to = dst.join(&name);
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &to);
+        } else {
+            fs::copy(entry.path(), to).unwrap();
+        }
+    }
+}
+
+#[test]
+fn readme_demo_exits_zero_without_store_problems() {
+    let source =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/mealmark/product/appbook");
+    let t = tempfile::tempdir().unwrap();
+    let demo = t.path().join("mealmark");
+    copy_dir(&source, &demo);
+    let yaml = demo.join("appbook.yaml");
+    let out = appbook_in(t.path(), yaml.to_str().unwrap());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(!stdout.contains("problems:"), "stdout:\n{stdout}");
+    assert!(!stderr.contains("problems:"), "stderr:\n{stderr}");
+    assert!(demo.join("book/compare.html").exists());
+    assert!(demo.join("book/design.html").exists());
+}
+
 #[test]
 fn url_mode_against_local_server_asks_nothing_and_builds_books() {
     let t = tempfile::tempdir().unwrap();

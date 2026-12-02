@@ -5,6 +5,7 @@ set -eu
 sha=$1
 dir=$(mktemp -d)
 trap 'git worktree remove --force "$dir" >/dev/null 2>&1 || rmdir "$dir" 2>/dev/null || true' EXIT
+git cat-file -e "$sha^{commit}" 2>/dev/null || git fetch -q origin "$sha"
 git worktree add -q --detach "$dir" "$sha"
 cd "$dir"
 cargo fmt --check
