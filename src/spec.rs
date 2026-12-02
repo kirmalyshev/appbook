@@ -175,7 +175,7 @@ pub fn missing(s: &Value, detected_parts: Option<&[String]>) -> Vec<String> {
         .and_then(Value::as_sequence)
         .cloned()
         .unwrap_or_default();
-    if get(s, "competitors").is_none() {
+    if !matches!(get(s, "competitors"), Some(Value::Sequence(_))) {
         out.push("competitors".into());
     }
     for (i, c) in competitors.iter().enumerate() {

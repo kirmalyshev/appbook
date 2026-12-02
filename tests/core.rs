@@ -82,6 +82,8 @@ fn missing_names_every_gap_and_competitor_gaps() {
     );
     assert!(!missing(&s, None).contains(&"competitors.0.prices".to_string()));
     assert!(!missing(&s, None).contains(&"competitors".to_string()));
+    assert!(!missing(&yaml("competitors: []\n"), None).contains(&"competitors".to_string()));
+    assert!(missing(&yaml("competitors:\n"), None).contains(&"competitors".to_string()));
 }
 
 #[test]
