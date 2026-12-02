@@ -688,3 +688,102 @@ fn one_country_one_locale_no_compare_filter_design_still_filters() {
     );
     assert!(types.as_u64().unwrap_or(0) > 1, "type radio count {types}");
 }
+
+#[test]
+fn compare_in_store_set_switcher_swaps_only_app_row_and_keeps_hash() {
+    let _guard = test_lock();
+    let dir = mk();
+    let mut s = load(&dir.path().join("appbook.yaml"));
+    set(
+        &mut s,
+        "competitors.0.app_store_id",
+        Value::String("640000001".into()),
+    );
+    set(
+        &mut s,
+        "competitors.1.app_store_id",
+        Value::String("640000002".into()),
+    );
+    set(
+        &mut s,
+        "app.store.sets",
+        yaml("- name: Draft A\n  frames: creatives/a/*.png\n- name: Draft B\n  frames: creatives/b/*.png\n"),
+    );
+    let sample_png = dir.path().join("ref/nutrifaux/appstore/01.png");
+    for set_dir in ["creatives/a", "creatives/b"] {
+        let p = dir.path().join(set_dir);
+        fs::create_dir_all(&p).unwrap();
+        for f in ["01.png", "02.png", "03.png"] {
+            fs::copy(&sample_png, p.join(f)).unwrap();
+        }
+    }
+    for (comp_slug, id, title) in [
+        ("nutrifaux", "640000001", "NutriFaux"),
+        ("fitfable", "640000002", "FitFable"),
+    ] {
+        let base = dir.path().join("store").join(comp_slug).join("us");
+        fs::create_dir_all(&base).unwrap();
+        for f in ["01.png", "02.png", "03.png", "04.png"] {
+            fs::copy(&sample_png, base.join(f)).unwrap();
+        }
+        fs::write(
+            base.join("meta.json"),
+            serde_json::to_string(&json!({
+                "id": id,
+                "name": title,
+                "seller": "Maker",
+                "genre": "Health & Fitness",
+                "screenshots": ["01.png", "02.png", "03.png", "04.png"],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    build(&s, dir.path());
+
+    let mut br = Browser::launch();
+    let page = br.open_book(dir.path(), "compare.html");
+    let read_rows = r#"(() => {
+      const box = document.querySelector('.mk-country[data-country="us"]');
+      const rows = Array.from(box.querySelectorAll('.mk-search .mk-row')).filter((r) => !r.hidden).map((r) => ({
+        you: r.classList.contains('mk-you'),
+        name: r.querySelector('.mk-tx b').textContent,
+        imgs: Array.from(r.querySelectorAll('.mk-shots img')).map((i) => i.getAttribute('src')),
+      }));
+      const prod = Array.from(box.querySelectorAll('.mk-product .mk-strip')).filter((s) => !s.hidden)
+        .flatMap((s) => Array.from(s.querySelectorAll('img')).map((i) => i.getAttribute('src')));
+      return { rows, prod, hash: location.hash };
+    })()"#;
+
+    let before = br.eval(&page, read_rows);
+    let rows_a = before["rows"].as_array().unwrap();
+    assert_eq!(rows_a.len(), 3, "app + 2 competitors: {before}");
+    assert_eq!(rows_a[0]["you"], json!(true));
+    assert_eq!(rows_a[0]["name"], json!("Mealmark"));
+    assert_eq!(rows_a[0]["imgs"].as_array().unwrap().len(), 3);
+    assert!(rows_a[0]["imgs"][0]
+        .as_str()
+        .unwrap()
+        .contains("creatives/a/"));
+    assert_eq!(rows_a[1]["name"], json!("NutriFaux"));
+    assert_eq!(rows_a[1]["imgs"].as_array().unwrap().len(), 3);
+    assert_eq!(rows_a[2]["name"], json!("FitFable"));
+    assert_eq!(rows_a[2]["imgs"].as_array().unwrap().len(), 3);
+
+    br.pick(&page, "set", "draft-b");
+    let after = br.eval(&page, read_rows);
+    let rows_b = after["rows"].as_array().unwrap();
+    assert_eq!(rows_b.len(), 3);
+    assert!(rows_b[0]["imgs"][0]
+        .as_str()
+        .unwrap()
+        .contains("creatives/b/"));
+    assert_eq!(rows_b[1], rows_a[1], "competitor 1 row must not change");
+    assert_eq!(rows_b[2], rows_a[2], "competitor 2 row must not change");
+    assert!(after["prod"][0].as_str().unwrap().contains("creatives/b/"));
+    assert!(
+        after["hash"].as_str().unwrap_or("").contains("set=draft-b"),
+        "hash should persist set: {}",
+        after["hash"]
+    );
+}

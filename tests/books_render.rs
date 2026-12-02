@@ -590,18 +590,20 @@ fn compare_mealmark_landing_rows_show_app_first_then_every_competitor() {
     let c = compare_book(&s, &dir);
 
     let glance_at = c.find("id=\"glance\"").expect("no glance");
+    let in_store_at = c.find("id=\"in-store\"").expect("no in-store");
+    let store_at = c.find("id=\"store\"").expect("no store");
+    let rev_at = c.find("id=\"reviews\"").expect("no reviews");
+    let cre_at = c.find("id=\"creatives\"").expect("no creatives");
     let desk_at = c
         .find("id=\"landing-desktop\"")
         .expect("no landing-desktop");
     let mob_at = c.find("id=\"landing-mobile\"").expect("no landing-mobile");
-    let store_at = c.find("id=\"store\"").expect("no store");
-    let rev_at = c.find("id=\"reviews\"").expect("no reviews");
-    let cre_at = c.find("id=\"creatives\"").expect("no creatives");
-    assert!(glance_at < desk_at);
-    assert!(desk_at < mob_at);
-    assert!(mob_at < store_at);
+    assert!(glance_at < in_store_at);
+    assert!(in_store_at < store_at);
     assert!(store_at < rev_at);
     assert!(rev_at < cre_at);
+    assert!(cre_at < desk_at);
+    assert!(desk_at < mob_at);
 
     let desk = section(&c, "id=\"landing-desktop\"", "id=\"landing-mobile\"");
     let names = ["Mealmark (you)", "NutriFaux", "FitFable", "PlatePal"];
@@ -619,7 +621,7 @@ fn compare_mealmark_landing_rows_show_app_first_then_every_competitor() {
     assert!(desk.contains("src=\"../ref/fitfable/landing/01.png\""));
     assert!(desk.contains("cmp-shot empty\">no landing captured"));
 
-    let mob = section(&c, "id=\"landing-mobile\"", "id=\"store\"");
+    let mob = section(&c, "id=\"landing-mobile\"", "id=\"t-");
     let mut prev = 0;
     for name in names {
         let pos = mob
@@ -680,7 +682,7 @@ fn compare_url_captures_error_slots_and_store_screenshots_alignment() {
             section(&c, "id=\"landing-desktop\"", "id=\"landing-mobile\""),
             1280,
         ),
-        (section(&c, "id=\"landing-mobile\"", "id=\"store\""), 390),
+        (section(&c, "id=\"landing-mobile\"", "id=\"sources\""), 390),
     ] {
         let f_pos = sec.find("ForthTap (you)").expect("missing ForthTap");
         let a_pos = sec.find("Aftershoot").expect("missing Aftershoot");
@@ -772,4 +774,123 @@ fn design_section_note_renders_escaped_under_h2_for_mobile_web_and_desktop() {
     assert!(dw.contains(
         "<h2 class=\"g\" id=\"w-dash\">Dash</h2><p class=\"note\">Plain web board section note.</p>"
     ));
+}
+
+#[test]
+fn compare_in_store_mock_shows_app_first_competitors_3_frames_and_sets() {
+    let t = tmp();
+    let dir = t.path();
+    fs::create_dir_all(dir.join("assets")).unwrap();
+    fs::write(dir.join("assets/icon.png"), "").unwrap();
+    fs::create_dir_all(dir.join("creatives/store/a")).unwrap();
+    for f in ["01.png", "02.png", "03.png", "04.png"] {
+        fs::write(dir.join("creatives/store/a").join(f), "").unwrap();
+    }
+    fs::create_dir_all(dir.join("creatives/pano")).unwrap();
+    fs::write(dir.join("creatives/pano/banner.png"), "").unwrap();
+
+    for (app_slug, cc, id, title, shots) in [
+        (
+            "mealmark",
+            "us",
+            "640000000",
+            "Mealmark: Photo Log",
+            vec!["01.jpg", "02.jpg", "03.jpg", "04.jpg"],
+        ),
+        (
+            "nutrifaux",
+            "us",
+            "640000001",
+            "NutriFaux Tracker",
+            vec!["01.jpg", "02.jpg", "03.jpg", "04.jpg"],
+        ),
+        (
+            "nutrifaux",
+            "de",
+            "640000001",
+            "NutriFaux Kalorien",
+            vec!["01.jpg", "02.jpg", "03.jpg"],
+        ),
+        (
+            "fitfable",
+            "us",
+            "640000002",
+            "FitFable Coach",
+            vec!["01.jpg", "02.jpg", "03.jpg", "04.jpg"],
+        ),
+    ] {
+        let base = dir.join("store").join(app_slug).join(cc);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("icon.jpg"), "").unwrap();
+        for s in &shots {
+            fs::write(base.join(s), "").unwrap();
+        }
+        fs::write(
+            base.join("meta.json"),
+            serde_json::to_string(&serde_json::json!({
+                "id": id,
+                "name": title,
+                "seller": "Maker",
+                "icon": "icon.jpg",
+                "genre": "Health & Fitness",
+                "screenshots": shots,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    let s = yaml(
+        "app:\n  name: Mealmark\n  subtitle: Snap a plate, get macros\n  icon: assets/icon.png\n  app_store_id: '640000000'\n  keywords: [calorie counter, photo calorie]\n  store:\n    sets:\n      - name: Live\n      - name: Draft A\n        frames: creatives/store/a/*.png\n      - name: Panorama\n        frames: creatives/pano/banner.png\n        slices: 3\n        ad: true\nmarket:\n  category: Health & Fitness\n  countries: [US, DE]\ncompetitors:\n  - name: NutriFaux\n    app_store_id: '640000001'\n  - name: FitFable\n    app_store_id: '640000002'\n  - name: PlatePal\n    app_store_id: ''\n",
+    );
+    let c = compare_book(&s, dir);
+    let sec = section(&c, "id=\"in-store\"", "id=\"store\"");
+
+    // Set switcher radios present
+    assert!(sec.contains("data-flt=\"set\""));
+    assert!(sec.contains("<input type=\"radio\" name=\"set\" value=\"live\" checked> Live"));
+    assert!(sec.contains("<input type=\"radio\" name=\"set\" value=\"draft-a\"> Draft A"));
+    assert!(sec.contains("<input type=\"radio\" name=\"set\" value=\"panorama\"> Panorama"));
+
+    // Query from app.keywords[0]
+    assert!(sec.contains("Search · calorie counter · US"));
+    assert!(sec.contains("Search · calorie counter · DE"));
+
+    // Split US vs DE phone blocks
+    let us_at = sec.find("data-country=\"us\"").expect("no us block");
+    let de_at = sec.find("data-country=\"de\"").expect("no de block");
+    let us = &sec[us_at..de_at];
+    let de = &sec[de_at..];
+
+    // Inside US search phone: app row first, then NutriFaux, then FitFable, each capped to 3 shots
+    let us_search = section(us, "dev mk-search", "dev mk-product");
+    let app_pos = us_search.find("mk-row mk-you").expect("no app row");
+    let nf_pos = us_search.find("NutriFaux Tracker").expect("no NutriFaux");
+    let ff_pos = us_search.find("FitFable Coach").expect("no FitFable");
+    assert!(app_pos < nf_pos && nf_pos < ff_pos);
+    assert!(!us_search.contains("PlatePal"));
+    assert!(us.contains("Not on the App Store: PlatePal."));
+
+    // Live set visible by default; Draft A and Panorama hidden initially; Panorama has 3 slices + Ad
+    assert!(us_search.contains("mk-row mk-you\" data-set=\"live\""));
+    assert!(us_search.contains("mk-row mk-you\" data-set=\"draft-a\" hidden"));
+    assert!(us_search.contains("mk-row mk-you ad\" data-set=\"panorama\" hidden"));
+    assert!(us_search.contains("<div class=\"mk-adt\">Ad</div>"));
+    assert_eq!(us_search.matches("class=\"mk-slice\"").count(), 3);
+    assert!(us_search.contains("../store/nutrifaux/us/03.jpg"));
+    assert!(!us_search.contains("../store/nutrifaux/us/04.jpg"));
+    assert!(us_search.contains("../store/fitfable/us/03.jpg"));
+    assert!(!us_search.contains("../store/fitfable/us/04.jpg"));
+
+    // Product page phone has full 4-frame strip for Draft A
+    let us_prod = &us[us.find("dev mk-product").expect("no product phone")..];
+    assert!(us_prod.contains("../creatives/store/a/04.png"));
+    assert!(us_prod.contains("src=\"../assets/icon.png\""));
+
+    // DE search phone uses localized NutriFaux DE name + falls back to US for FitFable
+    let de_search = section(de, "dev mk-search", "dev mk-product");
+    assert!(de_search.contains("NutriFaux Kalorien"));
+    assert!(de_search.contains("../store/nutrifaux/de/01.jpg"));
+    assert!(de_search.contains("FitFable Coach"));
+    assert!(de_search.contains("../store/fitfable/us/01.jpg"));
 }
