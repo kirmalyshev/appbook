@@ -28,7 +28,7 @@ fn pull_request_smoke_stays_local_and_release_matrix_covers_caller_events() {
     );
     assert!(workflow
         .contains("  smoke-published-release:\n    if: github.event_name != 'pull_request'\n"));
-    assert!(workflow.contains("os: [ubuntu-latest, macos-14, macos-15-intel]"));
+    assert!(workflow.contains("os: [ubuntu-latest, macos-15, macos-15-intel]"));
     assert!(workflow.contains("APPBOOK_DOWNLOAD_URL: file://${{ github.workspace }}/distrib"));
 }
 

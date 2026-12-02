@@ -78,8 +78,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macos-13 was retired by GitHub; macos-15-intel is the x86_64 replacement.
-        os: [ubuntu-latest, macos-14, macos-15-intel]
+        # macos-13 and macos-14 were retired by GitHub; macos-15-intel is the x86_64 replacement.
+        os: [ubuntu-latest, macos-15, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Install the published release with the README one-liner
