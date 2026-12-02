@@ -160,17 +160,28 @@ collect_proc_cwds() {
       }
     ' > "$raw" || true
   fi
-  norm="$TMP_WORK/norm_cwds.tsv"
-  map="$TMP_WORK/cwd_map.tsv"
-  : > "$map"
-  awk -F '\t' '$2 != "" && !seen[$2]++ { print $2 }' "$raw" |
-    while IFS= read -r cwd; do
-      printf '%s\t%s\n' "$cwd" "$(phys_path "$cwd")" >> "$map"
-    done
-  awk -F '\t' '
-    NR == FNR { phys[$1] = $2; next }
-    { printf "%s\t%s\n", $1, (($2 in phys) ? phys[$2] : $2) }
-  ' "$map" "$raw" > "$norm"
+  if [ -d "/proc/$$" ]; then
+    norm="$raw"
+  else
+    norm="$TMP_WORK/norm_cwds.tsv"
+    map="$TMP_WORK/cwd_map.tsv"
+    : > "$map"
+    cwd_base=$PWD
+    awk -F '\t' '$2 != "" && !seen[$2]++ { print $2 }' "$raw" |
+      while IFS= read -r cwd; do
+        printf '%s\t' "$cwd" >> "$map"
+        if [ -d "$cwd" ] && CDPATH='' cd -- "$cwd" 2>/dev/null; then
+          pwd -P >> "$map"
+        else
+          printf '%s\n' "$cwd" >> "$map"
+        fi
+      done
+    CDPATH='' cd -- "$cwd_base" 2>/dev/null || :
+    awk -F '\t' '
+      NR == FNR { phys[$1] = $2; next }
+      { printf "%s\t%s\n", $1, (($2 in phys) ? phys[$2] : $2) }
+    ' "$map" "$raw" > "$norm"
+  fi
   awk -F '\t' -v self="$$" '
     NR == FNR { ppid[$1] = $2; comm[$1] = $3; next }
     {
@@ -298,8 +309,7 @@ cargo_in_dir() {
 # Prints merged reason on stdout and returns 0 if merged; returns 1 otherwise.
 merged_reason() {
   tip="$1"
-  branch="$2"
-  prs_file="$3"
+  prs_file="$2"
   [ "$HAS_ORIGIN_MAIN" = "1" ] || return 1
   [ -n "$tip" ] || return 1
   case "$tip" in
@@ -458,7 +468,7 @@ cmd_clean() {
       continue
     fi
 
-    if reason=$(merged_reason "$head" "$branch" "$PRS_FILE"); then
+    if reason=$(merged_reason "$head" "$PRS_FILE"); then
       bytes=$(dir_bytes "$wt")
       add_plan "worktree" "$wt" "$wt_phys" "$bytes" "$reason"
       printf '%s\n' "$wt_phys" >> "$STALE_WTS"
@@ -527,7 +537,7 @@ cmd_clean() {
     if grep -qxF "$br" "$KEPT_WT_BRANCHES" 2>/dev/null; then
       continue
     fi
-    if reason=$(merged_reason "$tip" "$br" "$PRS_FILE"); then
+    if reason=$(merged_reason "$tip" "$PRS_FILE"); then
       wt_tied=$(awk -v b="$br" 'BEGIN { FS = "\037" } $1 == b { print $2; exit }' "$STALE_WT_BRANCHES")
       if [ -n "$wt_tied" ]; then
         add_plan "branch" "$br" "$wt_tied" "0" "$reason; worktree removed"
