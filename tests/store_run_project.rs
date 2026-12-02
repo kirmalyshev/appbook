@@ -630,7 +630,7 @@ fn bare_run_order_with_mealmark_fixture() {
     };
     assert_eq!(failed, Vec::<String>::new());
     assert_eq!(asked.borrow().clone(), Vec::<String>::new());
-    assert!(!urls.borrow().is_empty());
+    assert_eq!(urls.borrow().clone(), Vec::<String>::new());
     let lines = lines.borrow();
     let at = |pat: &str| {
         lines
