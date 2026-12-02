@@ -11,7 +11,7 @@ use appbook::thumbs::thumbs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const USAGE: &str = "usage: appbook [appbook.yaml | <https-url> | <idea>] [--project <dir>] [--dir <path>] | interview | missing | fetch [--refresh] | build | thumbs [appbook.yaml] | skill";
+const USAGE: &str = "usage: appbook [--version] [--help] [--no-interview] [appbook.yaml | <https-url> | <idea>] [--project <dir>] [--dir <path>] | interview | missing | fetch [--refresh] | build | thumbs [appbook.yaml] | skill";
 
 enum Meta {
     Help,
@@ -23,6 +23,7 @@ struct CliArgs {
     project: Option<String>,
     dir: Option<String>,
     refresh: bool,
+    no_interview: bool,
     pos: Vec<String>,
     meta: Option<Meta>,
 }
@@ -42,6 +43,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut project = None;
     let mut dir = None;
     let mut refresh = false;
+    let mut no_interview = false;
     let mut pos = Vec::new();
     let mut meta = None;
     let mut i = 0;
@@ -73,6 +75,10 @@ fn parse_args() -> Result<CliArgs, String> {
                 refresh = true;
                 i += 1;
             }
+            "--no-interview" => {
+                no_interview = true;
+                i += 1;
+            }
             x if x.starts_with('-') => {
                 return Err(format!("unknown flag {x}\n{USAGE}"));
             }
@@ -87,6 +93,7 @@ fn parse_args() -> Result<CliArgs, String> {
         project,
         dir,
         refresh,
+        no_interview,
         pos,
         meta,
     })
@@ -129,8 +136,14 @@ fn main() {
         }
         None => {}
     }
-    let (cmd, project, dirflag, refresh, pos) =
-        (args.cmd, args.project, args.dir, args.refresh, args.pos);
+    let (cmd, project, dirflag, refresh, no_interview, pos) = (
+        args.cmd,
+        args.project,
+        args.dir,
+        args.refresh,
+        args.no_interview,
+        args.pos,
+    );
     let file = pos.first();
     let quick = if cmd == "run" {
         file.and_then(|x| quick_input(x))
@@ -160,7 +173,7 @@ fn main() {
     } else if cmd == "skill" {
         PathBuf::new()
     } else {
-        let ask_needed = cmd == "run" || cmd == "interview";
+        let ask_needed = (cmd == "run" && !no_interview) || cmd == "interview";
         match locate_path(project.as_deref(), dirflag.as_deref(), ask_needed) {
             Ok(path) => path,
             Err(e) => {
@@ -205,7 +218,12 @@ fn main() {
         std::process::exit(if failed.is_empty() { 0 } else { 1 });
     }
     if cmd == "run" {
-        std::process::exit(if run(&path).is_empty() { 0 } else { 1 });
+        let failed = if no_interview {
+            run_quick(&path)
+        } else {
+            run(&path)
+        };
+        std::process::exit(if failed.is_empty() { 0 } else { 1 });
     }
     let mut spec = load(&path);
     let http = ReqwestGet::default();

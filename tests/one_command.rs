@@ -246,6 +246,22 @@ fn version_help_and_unknown_flags_are_never_ideas() {
 }
 
 #[test]
+fn no_interview_runs_the_pipeline_without_prompting() {
+    let t = tempfile::tempdir().unwrap();
+    let project = t.path().join("project");
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join("appbook.yaml"), "{}\n").unwrap();
+
+    let out = appbook_args_in(&project, &["--no-interview", "appbook.yaml"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(!stdout.contains("App name"), "stdout:\n{stdout}");
+    assert!(project.join("book/compare.html").exists());
+    assert!(project.join("book/design.html").exists());
+}
+
+#[test]
 fn url_and_idea_modes_refuse_inside_an_appbook_checkout() {
     let t = tempfile::tempdir().unwrap();
     let checkout = t.path().join("appbook-clone");

@@ -14,6 +14,14 @@ The first line installs a prebuilt binary; no Rust and no API keys. The second l
 current project, builds both books without an interview, and opens `design.html` when a graphical display is available.
 A URL becomes the app's Landing capture; quoted text that is neither a URL nor a file is treated as the idea's name and pitch.
 
+## In your agent
+
+Paste this one line into Claude Code, Codex, Cursor, Gemini CLI, or another coding agent:
+
+```text
+Read https://raw.githubusercontent.com/kirmalyshev/appbook/main/AGENT.md and make an appbook for this project.
+```
+
 ## What you get
 
 - **compare-book** (`book/compare.html`): your app first (name, pitch and price points, even with no App Store listing), then your competitors side by side, with their App Store listings, prices and claims.
@@ -70,6 +78,8 @@ with `app_store_id: ""` is answered as not on the App Store: no search, and one 
 A competitor with no id is searched by name; fetch prints the proposed match, its store URL and the other candidates, uses the
 match only for that run's gitignored store cache, and never writes it into `appbook.yaml`. Write the id there only after the person confirms it.
 Run it again any time: it redoes only what changed. `appbook path/to/appbook.yaml` still works with an explicit file.
+An agent or automation that writes the yaml itself can run the same fetch-capture-build pipeline without the interview:
+`appbook --no-interview path/to/appbook.yaml`.
 
 ## Try the demo
 

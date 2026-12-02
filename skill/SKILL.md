@@ -18,6 +18,10 @@ product/appbook/  appbook.yaml · store/<competitor>/<cc>/ (fetched, one folder 
 ```
 An explicit `<yaml>` path still works in every command below, and then everything sits next to that file.
 
+## Fast path
+
+For the agent-agnostic setup that asks at most three questions, follow the canonical [AGENT.md](https://github.com/kirmalyshev/appbook/blob/main/AGENT.md). Do not copy or restate its steps here; this skill is the deeper grill for direction, boards and app parts.
+
 ## 1. Grill, only what is missing
 
 Run the interview as a **grill**. If the `/grill-me` (`grilling`) skill is installed, follow it. If not, follow this:
