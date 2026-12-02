@@ -107,6 +107,13 @@ fn agent_md_has_three_questions_and_no_unconfirmed_competitor_ids() {
     for q in ["Q1", "Q2", "Q3"] {
         assert!(agent.contains(&format!("> **{q} —")), "missing {q}");
     }
+    assert_eq!(
+        agent
+            .matches("Reply `ok` to accept the recommendation.")
+            .count(),
+        3
+    );
+    assert!(!agent.contains("Blank accepts the recommendation."));
     assert!(agent.contains("Never write an unconfirmed `app_store_id`"));
     assert!(agent.contains("Do not write `app_store_id` for a competitor before Q3"));
 

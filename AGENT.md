@@ -26,7 +26,7 @@ Inspect the project's README, package metadata, product pages, landing links and
 
 Ask exactly this, with the recommendation filled in:
 
-> **Q1 — the app.** Recommended: `<your recommended URL, id, or idea>`. Reply with a landing URL, an App Store URL or id, or a one-line idea. Blank accepts the recommendation.
+> **Q1 — the app.** Recommended: `<your recommended URL, id, or idea>`. Reply with a landing URL, an App Store URL or id, or a one-line idea. Reply `ok` to accept the recommendation.
 
 ## 3. Q2 — competitors and countries
 
@@ -34,7 +34,7 @@ Infer the app's keywords from the Q1 answer and the repository. Search Apple's p
 
 Ask exactly this, with the recommendations filled in:
 
-> **Q2 — competitors and countries.** Recommended: `<name 1>; <name 2>; <name 3>` in `US`. Reply as competitor names separated by semicolons, followed by country codes after `in`. Blank accepts the recommendation.
+> **Q2 — competitors and countries.** Recommended: `<name 1>; <name 2>; <name 3>` in `US`. Reply as competitor names separated by semicolons, followed by country codes after `in`. Reply `ok` to accept the recommendation.
 
 ## 4. Write the first yaml — no question
 
@@ -75,7 +75,7 @@ Read the output lines of the form `proposed App Store match` and `candidates`. T
 
 Ask exactly this, with one line per competitor filled from the fetch output:
 
-> **Q3 — confirm App Store matches.** Recommended: `<competitor> = yes, <id>, <store title> by <seller>`. Reply for each competitor with `yes`, a corrected id or App Store URL, or `not on store`. Blank accepts the recommendation.
+> **Q3 — confirm App Store matches.** Recommended: `<competitor> = yes, <id>, <store title> by <seller>`. Reply for each competitor with `yes`, a corrected id or App Store URL, or `not on store`. Reply `ok` to accept the recommendation.
 
 Now edit `product/appbook/appbook.yaml`:
 
