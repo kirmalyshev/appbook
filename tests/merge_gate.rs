@@ -93,6 +93,7 @@ fn merge_gate_fetches_an_unseen_head_before_checking_it_out() {
     }
 
     let log = tmp.path().join("cargo.log");
+    let gate_tmp = tmp.path().join("gate-tmp");
     let path = format!(
         "{}:{}",
         bin.display(),
@@ -105,6 +106,7 @@ fn merge_gate_fetches_an_unseen_head_before_checking_it_out() {
         .current_dir(&clone)
         .env("PATH", path)
         .env("APPBOOK_TEST_CARGO_LOG", &log)
+        .env("APPBOOK_GATE_TMP", &gate_tmp)
         .output()
         .unwrap();
     assert!(
@@ -116,6 +118,18 @@ fn merge_gate_fetches_an_unseen_head_before_checking_it_out() {
 
     git(&clone, &["cat-file", "-e", &format!("{sha}^{{commit}}")]);
     let log = fs::read_to_string(log).unwrap();
+    let worktree = Path::new(log.lines().next().unwrap().split('|').next().unwrap());
+    assert!(
+        worktree.starts_with(&gate_tmp),
+        "worktree {} is not under gate tmp {}",
+        worktree.display(),
+        gate_tmp.display()
+    );
+    assert!(
+        !worktree.exists(),
+        "merge gate left worktree {}",
+        worktree.display()
+    );
     let calls: Vec<_> = log
         .lines()
         .map(|line| line.rsplit('|').next().unwrap())
