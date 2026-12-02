@@ -54,7 +54,7 @@ fn appbook_commands(agent: &str) -> Vec<String> {
 #[test]
 fn readme_one_liner_points_at_the_agent_file_that_exists() {
     let readme = read("README.md");
-    let line = "Read https://raw.githubusercontent.com/kirmalyshev/appbook/main/AGENT.md and make an appbook for this project.";
+    let line = "Read https://raw.githubusercontent.com/kirmalyshev/appbook/main/ONBOARDING.md and make an appbook for this project.";
     assert_eq!(readme.matches(line).count(), 1);
     let prefix = "https://raw.githubusercontent.com/kirmalyshev/appbook/main/";
     let at = line.find(prefix).unwrap() + prefix.len();
@@ -64,7 +64,7 @@ fn readme_one_liner_points_at_the_agent_file_that_exists() {
 
 #[test]
 fn agent_md_names_only_real_appbook_subcommands_and_flags() {
-    let agent = read("AGENT.md");
+    let agent = read("ONBOARDING.md");
     let output = Command::new(env!("CARGO_BIN_EXE_appbook"))
         .arg("--help")
         .output()
@@ -74,7 +74,7 @@ fn agent_md_names_only_real_appbook_subcommands_and_flags() {
     let commands = appbook_commands(&agent);
     assert!(
         commands.len() >= 6,
-        "expected the fast-path commands in AGENT.md, got {commands:?}"
+        "expected the fast-path commands in ONBOARDING.md, got {commands:?}"
     );
     for command in commands {
         let words = shell_words(&command);
@@ -98,7 +98,7 @@ fn agent_md_names_only_real_appbook_subcommands_and_flags() {
 
 #[test]
 fn agent_md_has_three_questions_and_no_unconfirmed_competitor_ids() {
-    let agent = read("AGENT.md");
+    let agent = read("ONBOARDING.md");
     let questions = agent
         .lines()
         .filter(|line| line.starts_with("> **Q"))
@@ -122,7 +122,7 @@ fn agent_md_has_three_questions_and_no_unconfirmed_competitor_ids() {
         .captures(&agent)
         .and_then(|x| x.get(1))
         .map(|x| x.as_str())
-        .expect("AGENT.md needs a yaml template");
+        .expect("ONBOARDING.md needs a yaml template");
     let competitors = yaml.split("competitors:").nth(1).unwrap_or("");
     assert!(
         !competitors
@@ -135,6 +135,6 @@ fn agent_md_has_three_questions_and_no_unconfirmed_competitor_ids() {
 #[test]
 fn skill_links_the_single_fast_path_source() {
     let skill = read("skill/SKILL.md");
-    assert!(skill.contains("https://github.com/kirmalyshev/appbook/blob/main/AGENT.md"));
+    assert!(skill.contains("https://github.com/kirmalyshev/appbook/blob/main/ONBOARDING.md"));
     assert!(skill.contains("Do not copy or restate its steps"));
 }

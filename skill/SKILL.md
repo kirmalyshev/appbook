@@ -20,7 +20,7 @@ An explicit `<yaml>` path still works in every command below, and then everythin
 
 ## Fast path
 
-For the agent-agnostic setup that asks at most three questions, follow the canonical [AGENT.md](https://github.com/kirmalyshev/appbook/blob/main/AGENT.md). Do not copy or restate its steps here; this skill is the deeper grill for direction, boards and app parts.
+For the agent-agnostic setup that asks at most three questions, follow the canonical [ONBOARDING.md](https://github.com/kirmalyshev/appbook/blob/main/ONBOARDING.md). Do not copy or restate its steps here; this skill is the deeper grill for direction, boards and app parts.
 
 ## 1. Grill, only what is missing
 
