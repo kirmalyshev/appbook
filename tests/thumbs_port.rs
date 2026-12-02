@@ -1,7 +1,7 @@
 //! Port of the thumbs-specific tests from the old Bun suite.
 //! These launch real Chromium through appbook::thumbs::thumbs; a mutex serializes the browser/env cases.
 
-use appbook::books::{boards, design_book, desktop_images};
+use appbook::books::{boards, compare_book, design_book, desktop_images};
 use appbook::detect::{HttpGet, HttpResponse, ReqwestGet};
 use appbook::spec::Spec;
 use appbook::thumbs::{ensure_chromium, pinned_chrome_path, reference_captures, stale, thumbs};
@@ -459,6 +459,8 @@ fn failed_competitor_url_logs_http_once_and_is_not_fatal() {
     assert!(!dir
         .join("book/shots/reference/imagen/home-390.jpg")
         .exists());
+    let c = compare_book(&s, dir);
+    assert!(c.contains("no landing captured: 403"));
 }
 
 #[test]

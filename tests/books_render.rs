@@ -2,7 +2,7 @@
 //! (src/appbook.test.ts). Thumbs/CDP/server and book-structure browser cases are
 //! intentionally not here.
 
-use appbook::books::{boards, compare_book, design_book, desktop_images};
+use appbook::books::{boards, capture_error_path, compare_book, design_book, desktop_images};
 use appbook::detect::{HttpGet, HttpResponse};
 use appbook::spec::{load, Spec};
 use appbook::store::fetch_store;
@@ -581,4 +581,158 @@ fn design_book_never_inline_style_url() {
         })
     };
     assert!(!re_find(&d), "style attribute with url() found");
+}
+
+#[test]
+fn compare_mealmark_landing_rows_show_app_first_then_every_competitor() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/mealmark/product/appbook");
+    let s = load(&dir.join("appbook.yaml"));
+    let c = compare_book(&s, &dir);
+
+    let glance_at = c.find("id=\"glance\"").expect("no glance");
+    let desk_at = c
+        .find("id=\"landing-desktop\"")
+        .expect("no landing-desktop");
+    let mob_at = c.find("id=\"landing-mobile\"").expect("no landing-mobile");
+    let store_at = c.find("id=\"store\"").expect("no store");
+    let rev_at = c.find("id=\"reviews\"").expect("no reviews");
+    let cre_at = c.find("id=\"creatives\"").expect("no creatives");
+    assert!(glance_at < desk_at);
+    assert!(desk_at < mob_at);
+    assert!(mob_at < store_at);
+    assert!(store_at < rev_at);
+    assert!(rev_at < cre_at);
+
+    let desk = section(&c, "id=\"landing-desktop\"", "id=\"landing-mobile\"");
+    let names = ["Mealmark (you)", "NutriFaux", "FitFable", "PlatePal"];
+    let mut prev = 0;
+    for name in names {
+        let pos = desk
+            .find(name)
+            .unwrap_or_else(|| panic!("missing {name} in desktop landing row"));
+        assert!(pos >= prev, "{name} out of order in desktop landing row");
+        prev = pos;
+    }
+    assert!(desk.contains("src=\"../landing/home-1280.jpg\""));
+    assert!(desk.contains("href=\"../landing/home-1280.jpg\" target=\"_blank\">open</a>"));
+    assert!(desk.contains("src=\"../ref/nutrifaux/landing/01.png\""));
+    assert!(desk.contains("src=\"../ref/fitfable/landing/01.png\""));
+    assert!(desk.contains("cmp-shot empty\">no landing captured"));
+
+    let mob = section(&c, "id=\"landing-mobile\"", "id=\"store\"");
+    let mut prev = 0;
+    for name in names {
+        let pos = mob
+            .find(name)
+            .unwrap_or_else(|| panic!("missing {name} in mobile landing row"));
+        assert!(pos >= prev, "{name} out of order in mobile landing row");
+        prev = pos;
+    }
+    assert!(mob.contains("src=\"../landing/home-390.jpg\""));
+    assert!(mob.contains("href=\"../landing/home-390.jpg\" target=\"_blank\">open</a>"));
+    assert_eq!(mob.matches("cmp-shot empty").count(), 3);
+
+    let store = section(&c, "id=\"store\"", "id=\"reviews\"");
+    assert!(store.contains("<h3>Mealmark (you)</h3><p class=\"none\">Not on the App Store.</p>"));
+    assert!(store.find("Mealmark (you)").unwrap() < store.find("NutriFaux").unwrap());
+}
+
+#[test]
+fn compare_url_captures_error_slots_and_store_screenshots_alignment() {
+    let t = tmp();
+    let dir = t.path();
+    fs::create_dir_all(dir.join("book/shots/landing")).unwrap();
+    fs::create_dir_all(dir.join("book/shots/reference/aftershoot")).unwrap();
+    fs::create_dir_all(dir.join("book/shots/reference/tourbox")).unwrap();
+    fs::create_dir_all(dir.join("book/shots/reference/imagen")).unwrap();
+    for w in [390, 1280] {
+        fs::write(dir.join(format!("book/shots/landing/home-{w}.jpg")), "").unwrap();
+        fs::write(
+            dir.join(format!("book/shots/reference/aftershoot/home-{w}.jpg")),
+            "",
+        )
+        .unwrap();
+        fs::write(
+            dir.join(format!("book/shots/reference/tourbox/home-{w}.jpg")),
+            "",
+        )
+        .unwrap();
+        fs::write(
+            capture_error_path(&dir.join(format!("book/shots/reference/imagen/home-{w}.jpg"))),
+            "403",
+        )
+        .unwrap();
+    }
+    fs::create_dir_all(dir.join("store/tourbox/us")).unwrap();
+    fs::write(
+        dir.join("store/tourbox/us/meta.json"),
+        r#"{"id":"123456","name":"TourBox","screenshots":["01.jpg","02.jpg","03.jpg","04.jpg","05.jpg","06.jpg","07.jpg"]}"#,
+    )
+    .unwrap();
+    let s = yaml(
+        "app:\n  name: ForthTap\n  app_store_id: ''\nmarket:\n  countries: [US]\nparts:\n  landing:\n    url: https://forthtap.com\n  reference: {}\ncompetitors:\n  - name: Aftershoot\n    app_store_id: ''\n    url: https://aftershoot.com\n  - name: TourBox\n    app_store_id: '123456'\n    url: https://tourboxtech.com\n  - name: Imagen\n    app_store_id: ''\n    url: https://imagen-ai.com\n  - name: Rival <X>\n    app_store_id: ''\n",
+    );
+    let c = compare_book(&s, dir);
+    assert!(!c.contains("Rival <X>"));
+
+    for (sec, w) in [
+        (
+            section(&c, "id=\"landing-desktop\"", "id=\"landing-mobile\""),
+            1280,
+        ),
+        (section(&c, "id=\"landing-mobile\"", "id=\"store\""), 390),
+    ] {
+        let f_pos = sec.find("ForthTap (you)").expect("missing ForthTap");
+        let a_pos = sec.find("Aftershoot").expect("missing Aftershoot");
+        let t_pos = sec.find("TourBox").expect("missing TourBox");
+        let i_pos = sec.find("Imagen").expect("missing Imagen");
+        let r_pos = sec
+            .find("Rival &#60;X&#62;")
+            .expect("missing escaped Rival");
+        assert!(f_pos < a_pos && a_pos < t_pos && t_pos < i_pos && i_pos < r_pos);
+        assert!(sec.contains(&format!("src=\"./shots/landing/home-{w}.jpg\"")));
+        assert!(sec.contains(&format!(
+            "src=\"./shots/reference/aftershoot/home-{w}.jpg\""
+        )));
+        assert!(sec.contains(&format!("src=\"./shots/reference/tourbox/home-{w}.jpg\"")));
+        assert!(sec.contains("no landing captured: 403"));
+        assert!(sec.contains("no landing captured: no URL"));
+    }
+
+    let store = section(&c, "id=\"store\"", "id=\"reviews\"");
+    assert!(store.contains("<h3>ForthTap (you)</h3><p class=\"none\">Not on the App Store.</p>"));
+    assert!(store.find("ForthTap (you)").unwrap() < store.find("Aftershoot").unwrap());
+    assert!(store.contains("src=\"../store/tourbox/us/01.jpg\""));
+    assert!(store.contains("src=\"../store/tourbox/us/05.jpg\""));
+    assert!(!store.contains("src=\"../store/tourbox/us/06.jpg\""));
+}
+
+#[test]
+fn compare_store_screenshots_shows_own_app_first_when_on_app_store() {
+    let t = tmp();
+    let dir = t.path();
+    fs::create_dir_all(dir.join("store/my-app/us")).unwrap();
+    fs::create_dir_all(dir.join("store/rival/us")).unwrap();
+    fs::write(
+        dir.join("store/my-app/us/meta.json"),
+        r#"{"id":"111111","name":"My App","screenshots":["01.jpg","02.jpg"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("store/rival/us/meta.json"),
+        r#"{"id":"222222","name":"Rival","screenshots":["01.jpg","02.jpg"]}"#,
+    )
+    .unwrap();
+    let s = yaml(
+        "app:\n  name: My App\n  app_store_id: '111111'\nmarket:\n  countries: [US]\ncompetitors:\n  - name: Rival\n    app_store_id: '222222'\n",
+    );
+    let c = compare_book(&s, dir);
+    let store = section(&c, "id=\"store\"", "id=\"reviews\"");
+    let you_pos = store
+        .find("<h3>My App (you)</h3>")
+        .expect("no own store row");
+    let rival_pos = store.find("<h3>Rival</h3>").expect("no rival store row");
+    assert!(you_pos < rival_pos);
+    assert!(store.contains("src=\"../store/my-app/us/01.jpg\""));
+    assert!(store.contains("src=\"../store/rival/us/01.jpg\""));
 }

@@ -483,6 +483,20 @@ td img.icon{width:56px;height:56px;border-radius:13px;border:1px solid var(--hai
 .sw{display:flex;gap:12px;flex-wrap:wrap;margin-top:12px}.sw div{width:96px;font-size:12px;color:var(--muted)}.sw i{display:block;height:64px;border-radius:12px;border:1px solid var(--hair);margin-bottom:4px}
 .chips{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}.chips span,.chips a{border:1px solid var(--hair);border-radius:999px;padding:4px 12px;font-size:13px;background:var(--surface)}.chips a{color:var(--accent);text-decoration:none}
 .type{font-size:40px;line-height:1.15;margin-top:10px}
+.cmp-row{display:flex;flex-wrap:nowrap;gap:16px;overflow-x:auto;padding-bottom:8px;margin-top:12px;align-items:stretch}
+.cmp-card{flex:none;display:flex;flex-direction:column}
+.cmp-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:6px;font-size:13px}
+.cmp-name{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cmp-head a{color:var(--accent);text-decoration:none;font-size:12px;flex:none}
+.cmp-head a:hover{text-decoration:underline}
+.cmp-shot{position:relative;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:var(--surface)}
+.cmp-row.desktop .cmp-card{width:360px}.cmp-row.desktop .cmp-shot{width:360px;height:225px}
+.cmp-row.mobile .cmp-card{width:180px}.cmp-row.mobile .cmp-shot{width:180px;height:390px}
+.cmp-shot a{display:block;width:100%;height:100%}.cmp-shot img{width:100%;height:100%;object-fit:cover;object-position:top center;display:block}
+.cmp-shot:hover{outline:2px solid var(--accent)}
+.cmp-shot.empty{display:flex;align-items:center;justify-content:center;text-align:center;padding:16px;border-style:dashed;color:var(--muted);font-size:13px;line-height:1.4}
+.cmp-shot.empty:hover{outline:none}
+.cmp-card.you .cmp-shot{border-color:var(--accent)}
 [hidden]{display:none!important}.flt{display:flex;gap:14px;flex-wrap:wrap;margin-top:12px;font-size:13px;font-weight:600}.flt label{cursor:pointer}"#;
 
 fn page(title: &str, nav: &[(&str, &str)], body: String) -> String {
@@ -692,6 +706,210 @@ fn creatives_row(c: &Value, ccs: &[String], dir: &Path, out: &Path) -> String {
     )
 }
 
+pub fn capture_error_path(shot: &Path) -> PathBuf {
+    let mut s = shot.as_os_str().to_os_string();
+    s.push(".err");
+    PathBuf::from(s)
+}
+
+fn read_capture_error(shot: &Path) -> Option<String> {
+    fs::read_to_string(capture_error_path(shot))
+        .ok()
+        .map(|x| x.trim().to_string())
+        .filter(|x| !x.is_empty())
+}
+
+enum LandingSlot {
+    Image(PathBuf),
+    Missing(String),
+}
+
+fn file_width(file: &Path) -> Option<u32> {
+    regex::Regex::new(r"-(\d+)\.[^.]+$")
+        .unwrap()
+        .captures(
+            file.file_name()
+                .and_then(|x| x.to_str())
+                .unwrap_or_default(),
+        )
+        .and_then(|c| c.get(1)?.as_str().parse::<u32>().ok())
+}
+
+fn is_home_like(file: &Path) -> bool {
+    let stem = strip_width(file);
+    stem == "home" || stem == "index"
+}
+
+fn pick_landing_file(
+    files: &[PathBuf],
+    w: u32,
+    allow_unsuffixed_for_desktop: bool,
+) -> Option<PathBuf> {
+    let pick_best = |xs: Vec<&PathBuf>| -> Option<PathBuf> {
+        xs.iter()
+            .find(|f| is_home_like(f))
+            .or_else(|| xs.first())
+            .map(|f| (*f).clone())
+    };
+    let exact: Vec<&PathBuf> = files.iter().filter(|f| file_width(f) == Some(w)).collect();
+    if let Some(hit) = pick_best(exact) {
+        return Some(hit);
+    }
+    if w == 1280 {
+        let wide: Vec<&PathBuf> = files
+            .iter()
+            .filter(|f| file_width(f) == Some(1440))
+            .collect();
+        if let Some(hit) = pick_best(wide) {
+            return Some(hit);
+        }
+        if allow_unsuffixed_for_desktop {
+            let unsuffixed: Vec<&PathBuf> =
+                files.iter().filter(|f| file_width(f).is_none()).collect();
+            if let Some(hit) = pick_best(unsuffixed) {
+                return Some(hit);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_app_landing(s: &Spec, dir: &Path, out: &Path, w: u32) -> LandingSlot {
+    let landing_dir = out.join("shots").join("landing");
+    if let Some(landing) = part_obj(s, "landing") {
+        let manual = scan_files(dir, landing.get(yaml_key("shots")), true);
+        if let Some(hit) = pick_landing_file(&manual, w, true) {
+            return LandingSlot::Image(hit);
+        }
+        let urls: Vec<String> = string_list(landing.get(yaml_key("url")))
+            .into_iter()
+            .filter(|u| http_url(u))
+            .collect();
+        for u in &urls {
+            let shot = landing_dir.join(format!("{}-{w}.jpg", crate::detect::page_name(u)));
+            if shot.is_file() {
+                return LandingSlot::Image(shot);
+            }
+        }
+        let generated = tree(&landing_dir, true);
+        if let Some(hit) = pick_landing_file(&generated, w, false) {
+            return LandingSlot::Image(hit);
+        }
+        if let Some(first) = urls.first() {
+            let shot = landing_dir.join(format!("{}-{w}.jpg", crate::detect::page_name(first)));
+            if let Some(reason) = read_capture_error(&shot) {
+                return LandingSlot::Missing(format!("no landing captured: {reason}"));
+            }
+            return LandingSlot::Missing("no landing captured".into());
+        }
+        if !manual.is_empty() {
+            return LandingSlot::Missing(format!("no {w} px landing captured"));
+        }
+        return LandingSlot::Missing("no landing captured: no URL".into());
+    }
+    let generated = tree(&landing_dir, true);
+    if let Some(hit) = pick_landing_file(&generated, w, false) {
+        return LandingSlot::Image(hit);
+    }
+    LandingSlot::Missing("no landing captured: no URL".into())
+}
+
+fn resolve_competitor_landing(c: &Value, dir: &Path, out: &Path, w: u32) -> LandingSlot {
+    let name = opt_string(prop(Some(c), "name")).unwrap_or_default();
+    let comp_slug = if slug(&name).is_empty() {
+        "competitor".to_string()
+    } else {
+        slug(&name)
+    };
+    let ref_dir = out.join("shots").join("reference").join(&comp_slug);
+    let urls: Vec<String> = string_list(prop(Some(c), "url"))
+        .into_iter()
+        .filter(|u| http_url(u))
+        .collect();
+    for u in &urls {
+        let shot = ref_dir.join(format!("{}-{w}.jpg", crate::detect::page_name(u)));
+        if shot.is_file() {
+            return LandingSlot::Image(shot);
+        }
+    }
+    let generated = tree(&ref_dir, true);
+    if let Some(hit) = pick_landing_file(&generated, w, false) {
+        return LandingSlot::Image(hit);
+    }
+    let manual = captures(c, "landing", dir);
+    if let Some(hit) = pick_landing_file(&manual, w, true) {
+        return LandingSlot::Image(hit);
+    }
+    if let Some(first) = urls.first() {
+        let shot = ref_dir.join(format!("{}-{w}.jpg", crate::detect::page_name(first)));
+        if let Some(reason) = read_capture_error(&shot) {
+            return LandingSlot::Missing(format!("no landing captured: {reason}"));
+        }
+        return LandingSlot::Missing("no landing captured".into());
+    }
+    if !manual.is_empty() {
+        return LandingSlot::Missing(format!("no {w} px landing captured"));
+    }
+    LandingSlot::Missing("no landing captured: no URL".into())
+}
+
+fn landing_compare_row(
+    s: &Spec,
+    dir: &Path,
+    out: &Path,
+    you: Option<&Value>,
+    cs: &[Value],
+    w: u32,
+) -> String {
+    let cls = if w > 500 { "desktop" } else { "mobile" };
+    let mut cards = String::new();
+    let push_card = |cards: &mut String, name: &str, is_you: bool, slot: LandingSlot| {
+        let label = if is_you {
+            format!("{} (you)", e(name))
+        } else {
+            e(name)
+        };
+        let card_cls = if is_you { "cmp-card you" } else { "cmp-card" };
+        match slot {
+            LandingSlot::Image(file) => {
+                let r = e(rel_media(out, &file));
+                cards.push_str(&format!(
+                    "<figure class=\"{card_cls}\" data-product=\"{}\"><div class=\"cmp-head\"><span class=\"cmp-name\">{label}</span><a href=\"{r}\" target=\"_blank\">open</a></div><div class=\"cmp-shot\"><a href=\"{r}\" target=\"_blank\"><img src=\"{r}\" loading=\"lazy\" alt=\"{} landing ({w} px)\"></a></div></figure>",
+                    e(name),
+                    e(name),
+                ));
+            }
+            LandingSlot::Missing(reason) => {
+                cards.push_str(&format!(
+                    "<figure class=\"{card_cls}\" data-product=\"{}\"><div class=\"cmp-head\"><span class=\"cmp-name\">{label}</span></div><div class=\"cmp-shot empty\">{}</div></figure>",
+                    e(name),
+                    e(&reason),
+                ));
+            }
+        }
+    };
+    if let Some(y) = you {
+        let name = opt_string(prop(Some(y), "name")).unwrap_or_else(|| "Your app".into());
+        push_card(&mut cards, &name, true, resolve_app_landing(s, dir, out, w));
+    }
+    for c in cs {
+        let name = opt_string(prop(Some(c), "name")).unwrap_or_default();
+        push_card(
+            &mut cards,
+            &name,
+            false,
+            resolve_competitor_landing(c, dir, out, w),
+        );
+    }
+    if cards.is_empty() {
+        "<p class=\"none\">None yet.</p>".into()
+    } else {
+        format!("<div class=\"cmp-row {cls}\">{cards}</div>")
+    }
+}
+
+const MAX_STORE_SCREENSHOTS: usize = 5;
+
 pub fn compare_book(s: &Spec, dir: &Path) -> String {
     let out = book_dir(dir);
     let cs = get(s, "competitors")
@@ -732,7 +950,9 @@ pub fn compare_book(s: &Spec, dir: &Path) -> String {
     let primary = ccs[0].clone();
     let rows = glance
         .iter()
-        .map(|c| {
+        .enumerate()
+        .map(|(i, c)| {
+            let is_you = i == 0 && you.is_some();
             let name = opt_string(prop(Some(c), "name")).unwrap_or_else(|| "Your app".into());
             let st = if not_on_store(c) { None } else { store_meta(dir, &name, &primary) };
             let icon = st.as_ref().and_then(|x| x.icon.as_ref()).map(|icon| {
@@ -740,7 +960,6 @@ pub fn compare_book(s: &Spec, dir: &Path) -> String {
             }).unwrap_or_default();
             let rating = st.as_ref().and_then(|x| x.rating).map(|r| format!("{r:.1} ★<br><span class=\"note\">{} ratings</span>", st.as_ref().and_then(|x| x.ratings).unwrap_or(0))).unwrap_or_default();
             let name_html = st.as_ref().and_then(|x| x.url.as_ref()).map(|u| format!("<a href=\"{}\" target=\"_blank\">{}</a>", e(u), e(&name))).unwrap_or_else(|| e(&name));
-            let is_you = Some(c) == you.as_ref();
             let about = if is_you { opt_string(get(s, "app.pitch")) } else { st.as_ref().and_then(|x| x.description.as_ref()).and_then(|d| d.lines().next()).map(|x| x.chars().take(200).collect()) };
             format!(
                 "<tr><td>{icon}</td><td><b>{name_html}</b>{}<br><span class=\"note\">{}</span>{}</td><td>{rating}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
@@ -781,29 +1000,26 @@ pub fn compare_book(s: &Spec, dir: &Path) -> String {
     ));
     body.push_str("<h2 id=\"glance\">At a glance</h2><table><tr><th></th><th>App</th><th>Rating</th><th>Store price</th><th>Prices seen</th><th>Claims</th></tr>");
     body.push_str(&rows);
-    body.push_str("</table><h2 id=\"sources\">Where this comes from</h2><p class=\"note\">The WHERE answers in appbook.yaml, by kind.</p>");
-    for c in &all {
-        let name = opt_string(prop(Some(c), "name")).unwrap_or_default();
-        body.push_str(&format!(
-            "<div class=\"row\"><h3>{}</h3>{}</div>",
-            e(&name),
-            {
-                let x = sources_html(c);
-                if x.is_empty() {
-                    "<p class=\"none\">None yet.</p>".into()
-                } else {
-                    x
-                }
-            }
-        ));
-    }
-    body.push_str(&format!("<h2 id=\"store\">Store screenshots</h2><p class=\"note\">The App Store listing in {}, from <code>appbook fetch</code>; the table above reads {}.</p>", e(ccs.iter().map(|c| c.to_uppercase()).collect::<Vec<_>>().join(", ")), e(primary.to_uppercase())));
-    for c in &all {
-        let name = opt_string(prop(Some(c), "name")).unwrap_or_default();
-        if not_on_store(c) {
+    body.push_str("</table>");
+    body.push_str("<h2 id=\"landing-desktop\">Landing, desktop (1280 px)</h2><p class=\"note\">Above-the-fold desktop landing heroes side by side, from <code>appbook thumbs</code>; click any card or <code>open</code> for the full capture.</p>");
+    body.push_str(&landing_compare_row(s, dir, &out, you.as_ref(), &cs, 1280));
+    body.push_str("<h2 id=\"landing-mobile\">Landing, mobile (390 px)</h2><p class=\"note\">Above-the-fold mobile landing heroes side by side, from <code>appbook thumbs</code>; click any card or <code>open</code> for the full capture.</p>");
+    body.push_str(&landing_compare_row(s, dir, &out, you.as_ref(), &cs, 390));
+    body.push_str(&format!("<h2 id=\"store\">Store screenshots</h2><p class=\"note\">The App Store listing in {}, from <code>appbook fetch</code> (first {MAX_STORE_SCREENSHOTS} per product); the table above reads {}.</p>", e(ccs.iter().map(|c| c.to_uppercase()).collect::<Vec<_>>().join(", ")), e(primary.to_uppercase())));
+    for (i, c) in glance.iter().enumerate() {
+        let is_you = i == 0 && you.is_some();
+        let name = opt_string(prop(Some(c), "name")).unwrap_or_else(|| "Your app".into());
+        let heading_name = if is_you {
+            format!("{name} (you)")
+        } else {
+            name.clone()
+        };
+        let off_store =
+            not_on_store(c) || (is_you && opt_string(prop(Some(c), "app_store_id")).is_none());
+        if off_store {
             body.push_str(&format!(
                 "<div class=\"row\"><h3>{}</h3><p class=\"none\">Not on the App Store.</p></div>",
-                e(name)
+                e(&heading_name)
             ));
         } else {
             for cc in &ccs {
@@ -811,6 +1027,7 @@ pub fn compare_book(s: &Spec, dir: &Path) -> String {
                     .map(|m| {
                         m.screenshots
                             .iter()
+                            .take(MAX_STORE_SCREENSHOTS)
                             .map(|f| store_dir(dir).join(slug(&name)).join(cc).join(f))
                             .collect::<Vec<_>>()
                     })
@@ -818,7 +1035,7 @@ pub fn compare_book(s: &Spec, dir: &Path) -> String {
                 body.push_str(&format!(
                     "<div class=\"row\" data-country=\"{}\"><h3>{}{}</h3>{}</div>",
                     e(cc),
-                    e(&name),
+                    e(&heading_name),
                     if ccs.len() > 1 {
                         format!(" · {}", e(cc.to_uppercase()))
                     } else {
@@ -878,9 +1095,26 @@ pub fn compare_book(s: &Spec, dir: &Path) -> String {
             ));
         }
     }
+    body.push_str("<h2 id=\"sources\">Where this comes from</h2><p class=\"note\">The WHERE answers in appbook.yaml, by kind.</p>");
+    for c in &all {
+        let name = opt_string(prop(Some(c), "name")).unwrap_or_default();
+        body.push_str(&format!(
+            "<div class=\"row\"><h3>{}</h3>{}</div>",
+            e(&name),
+            {
+                let x = sources_html(c);
+                if x.is_empty() {
+                    "<p class=\"none\">None yet.</p>".into()
+                } else {
+                    x
+                }
+            }
+        ));
+    }
     let mut nav: Vec<(String, String)> = vec![
         ("glance".into(), "At a glance".into()),
-        ("sources".into(), "Sources".into()),
+        ("landing-desktop".into(), "Landing (1280)".into()),
+        ("landing-mobile".into(), "Landing (390)".into()),
         ("store".into(), "Store".into()),
         ("reviews".into(), "Reviews".into()),
         ("creatives".into(), "Creatives".into()),
@@ -888,6 +1122,7 @@ pub fn compare_book(s: &Spec, dir: &Path) -> String {
     for t in &ts {
         nav.push((format!("t-{}", slug(t)), t.clone()));
     }
+    nav.push(("sources".into(), "Sources".into()));
     nav.push(("design.html".into(), "Design book →".into()));
     let nav_refs: Vec<(&str, &str)> = nav.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
     page(

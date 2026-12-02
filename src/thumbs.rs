@@ -1,4 +1,4 @@
-use crate::books::{boards, book_dir, desktop_images, Board};
+use crate::books::{boards, book_dir, capture_error_path, desktop_images, Board};
 use crate::detect::HttpGet;
 use crate::spec::{get, http_url, slug, string_list, Spec};
 use base64::Engine;
@@ -854,6 +854,35 @@ fn dedup_errors(errs: Vec<String>) -> Vec<String> {
     out
 }
 
+fn short_capture_reason(errs: &[String]) -> String {
+    let joined = dedup_errors(errs.to_vec()).join("; ");
+    if let Some(at) = joined.find("HTTP ") {
+        let digits: String = joined[at + 5..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if !digits.is_empty() {
+            return digits;
+        }
+    }
+    if joined.contains("timed out") {
+        return "timed out".into();
+    }
+    if let Some(at) = joined.find("page could not be reached: ") {
+        let rest = joined[at + "page could not be reached: ".len()..].trim();
+        let first = rest.split(';').next().unwrap_or(rest).trim();
+        if !first.is_empty() {
+            return first.chars().take(60).collect();
+        }
+    }
+    let first = joined.lines().next().unwrap_or("capture failed").trim();
+    if first.is_empty() {
+        "capture failed".into()
+    } else {
+        first.chars().take(60).collect()
+    }
+}
+
 fn capture_error(load_timed_out: bool, err: String) -> String {
     if load_timed_out {
         format!("timed out waiting for the page to finish loading; {err}")
@@ -1030,6 +1059,11 @@ pub fn thumbs(s: &Spec, dir: &Path, log: &mut dyn FnMut(&str), http: &dyn HttpGe
             }
         }
         if gave_up {
+            let err_path = capture_error_path(&x.shot);
+            if let Some(parent) = err_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(&err_path, short_capture_reason(&errs));
             let line = format!(
                 "{}{} ({}px): {}",
                 x.competitor
@@ -1052,6 +1086,8 @@ pub fn thumbs(s: &Spec, dir: &Path, log: &mut dyn FnMut(&str), http: &dyn HttpGe
                     failed.push(line);
                 }
             }
+        } else {
+            let _ = fs::remove_file(capture_error_path(&x.shot));
         }
     }
     if !wanted.is_empty() && landing_failed.is_empty() {
