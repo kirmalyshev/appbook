@@ -66,7 +66,7 @@ Ask exactly this, with the recommendation filled in:
 
 ## 3. Q2 — competitors and countries
 
-Infer the app's keywords from the Q1 answer and the repository. Search Apple's public API, for example `https://itunes.apple.com/search?term=<keywords>&entity=software&country=us&limit=10`, and use normal web search when useful. Recommend three to five competitors whose category and promise genuinely overlap. A competitor that is sold only from its own site, such as a direct-download Mac app or a plugin, is a valid competitor. Do not write down their ids yet.
+Infer two to five App Store keyword phrases from the Q1 answer and the repository, and infer the country recommendation. Before asking, create or update `product/appbook/appbook.yaml` with the facts already known: `app.name`, `app.pitch`, those phrases as `app.keywords`, and the country recommendation in `market.countries`. Then run `appbook discover product/appbook/appbook.yaml`: it searches every keyword in every country across the iOS and Mac App Stores, reads the category top charts, and prints ranked candidates without writing anything to yaml. Use those candidates plus normal web search for site-only apps. Recommend three to five competitors whose category and promise genuinely overlap. A competitor that is sold only from its own site, such as a direct-download Mac app or a plugin, is a valid competitor. Do not write down their ids yet.
 
 Ask exactly this, with the recommendations filled in:
 
@@ -74,17 +74,18 @@ Ask exactly this, with the recommendations filled in:
 
 ## 4. Write the first yaml — no question
 
-Create `product/appbook/` in the project and write `product/appbook/appbook.yaml`. Replace every `<...>` placeholder with the best answer already gathered. Use the competitor names from Q2. Do not write `app_store_id` for a competitor before Q3.
+Create `product/appbook/` in the project and write `product/appbook/appbook.yaml`, or complete the seed already written before Q2. Replace every `<...>` placeholder with the best answer already gathered. Use the competitor names from Q2. Do not write `app_store_id` for a competitor before Q3.
 
 ```yaml
 app:
   name: "<app name>"
   pitch: "<one-line pitch>"
+  keywords: ["<app store keyword phrase>", "<another keyword phrase>"]
 market:
   countries: ["<primary country code>"]
   locales: ["<primary locale>"]
 discovery:
-  - "fast agent setup; App Store search for <keywords>"
+  - "fast agent setup; appbook discover for <keywords>"
 competitors:
   - name: "<competitor name>"
     url: ["<competitor website>"]

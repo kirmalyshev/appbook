@@ -1,4 +1,4 @@
-use crate::books::build;
+use crate::books::{build, thin_competitor_warning};
 use crate::detect::{detect_now, HttpGet, ReqwestGet};
 use crate::interview::interview;
 use crate::spec::{load, missing, save};
@@ -65,6 +65,9 @@ pub fn run_with_interview(
     let t = Instant::now();
     log("building the books");
     let out = build(&spec, dir);
+    if let Some(warning) = thin_competitor_warning(&spec, dir) {
+        log(&warning);
+    }
     log(&format!("  ({} ms)", t.elapsed().as_millis()));
     if !failed.is_empty() {
         log(&format!(

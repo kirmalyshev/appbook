@@ -1,5 +1,6 @@
-use appbook::books::build;
+use appbook::books::{build, thin_competitor_warning};
 use appbook::detect::{detect_now, ReqwestGet};
+use appbook::discover::{discover as discover_candidates, format_candidate};
 use appbook::interview::interview;
 use appbook::project::{locate, LocateOptions};
 use appbook::quick::{open_design, quick_input, seed};
@@ -11,7 +12,7 @@ use appbook::thumbs::thumbs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const USAGE: &str = "usage: appbook [--version] [--help] [appbook.yaml | <https-url> | <idea>] [--project <dir>] [--dir <path>] | interview | missing | fetch [--refresh] [--import <dir>] | build | thumbs [appbook.yaml] | skill";
+const USAGE: &str = "usage: appbook [--version] [--help] [appbook.yaml | <https-url> | <idea>] [--project <dir>] [--dir <path>] | interview | missing | discover | fetch [--refresh] [--import <dir>] | build | thumbs [appbook.yaml] | skill";
 
 const HELP_IMPORT: &str = "fetch --import <dir> reads agent-fetched files with no network:\n  <dir>/lookup-<id>-<cc>.json      raw Apple lookup?id=<id>&country=<cc> JSON\n  <dir>/search-<cc>-*.json         raw Apple search?term=...&country=<cc> JSON\n  <dir>/reviews-<id>-<cc>.json     raw Apple customerreviews RSS JSON (optional)\n  <dir>/landing-<host>/*.png|jpg   landing screenshots per host (optional)";
 
@@ -32,7 +33,15 @@ struct CliArgs {
 
 fn parse_args() -> Result<CliArgs, String> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let commands = ["interview", "missing", "fetch", "build", "thumbs", "skill"];
+    let commands = [
+        "interview",
+        "missing",
+        "discover",
+        "fetch",
+        "build",
+        "thumbs",
+        "skill",
+    ];
     let cmd = if args
         .first()
         .map(|x| commands.contains(&x.as_str()))
@@ -255,6 +264,22 @@ fn main() {
             }
             std::process::exit(if m.is_empty() { 0 } else { 1 });
         }
+        "discover" => {
+            let t = Instant::now();
+            let (candidates, failed) = discover_candidates(&spec, &dir, &http);
+            if candidates.is_empty() {
+                println!("no candidates");
+            } else {
+                for candidate in &candidates {
+                    println!("{}", format_candidate(candidate));
+                }
+            }
+            println!("({} ms)", t.elapsed().as_millis());
+            if !failed.is_empty() {
+                eprintln!("failed:\n{}", failed.join("\n"));
+                std::process::exit(1);
+            }
+        }
         "fetch" => {
             let t = Instant::now();
             let mut log = |line: &str| println!("{line}");
@@ -274,6 +299,9 @@ fn main() {
             let mut quiet = |_: &str| {};
             detect_now(&spec, &dir, &http, &mut quiet);
             let out = build(&spec, &dir);
+            if let Some(warning) = thin_competitor_warning(&spec, &dir) {
+                eprintln!("{warning}");
+            }
             println!(
                 "{}/compare.html\n{}/design.html\n({} ms)",
                 out.display(),

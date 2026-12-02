@@ -1,5 +1,6 @@
 pub mod books;
 pub mod detect;
+pub mod discover;
 pub mod interview;
 pub mod project;
 pub mod quick;

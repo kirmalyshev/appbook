@@ -42,9 +42,10 @@ The tree, each node with what to look up first and the recommended answer:
    Countries and category gate the store lookups below, so ask them first. `market.locales` (right after countries) is the
    languages the app ships, first is the default; `-` means one language. A board file `<name>-<locale>.html` is that locale's
    variant, any other board the default's; both books get a Country / Locale filter only when there are two or more.
-2. **Competitor list** (`discovery`, `competitors`). Search the App Store for the app's keywords in each
-   `market.countries`, read "You might also like" on each hit, read the category top charts per country; add names
-   the person already has. Recommend the 3–5 apps that recur. `discovery` records how the list was found.
+2. **Competitor list** (`discovery`, `competitors`). Fill `app.keywords` (two to five App Store keyword phrases), then run
+   `appbook discover <yaml>`: it searches every keyword in each `market.countries` across the iOS and Mac App Stores,
+   reads the category top charts per country, and ranks recurring candidates without writing them to yaml. Add names
+   the person already has and use web search for site-only apps. Recommend the 3–5 apps that recur. `discovery` records how the list was found.
 3. **WHERE branches, per competitor** (`competitors.<i>.sources.<kind>`; ask all competitors' branches in one round):
    - `store`: Apple lookup per country in `market.countries` (`appbook fetch` does it); recommend the store page URLs.
    - `screens`: store screenshots (fetched), the person's own captures, onboarding and paywall recordings: where

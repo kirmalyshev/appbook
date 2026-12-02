@@ -92,6 +92,7 @@ designs, builds both pages and prints where they are. A competitor
 with `app_store_id: ""` is answered as not on the App Store: no search, and one line saying so in the compare-book.
 A competitor with no id is searched by name; fetch prints the proposed match, its store URL and the other candidates, uses the
 match only for that run's gitignored store cache, and never writes it into `appbook.yaml`. Write the id there only after the person confirms it.
+Optional `app.keywords` are App Store search phrases used by `appbook discover`; when absent, discovery derives up to five phrases from the app's name and pitch. Discovery prints at most ten cache-only candidates and writes nothing. When fewer than three competitors have store or landing capture data, the build and compare-book warn to run discovery.
 Run it again any time: it redoes only what changed. `appbook path/to/appbook.yaml` still works with an explicit file.
 
 ## Try the demo
@@ -167,6 +168,7 @@ Each of these takes the same optional `path/to/appbook.yaml` (default: the proje
 ```sh
 appbook interview   # ask what is missing
 appbook missing     # list what is still unanswered
+appbook discover    # rank App Store competitor candidates by keyword, country, iOS/Mac and category charts
 appbook fetch       # download the competitors' App Store listings and latest reviews, one folder per country (--refresh: again)
 appbook thumbs      # take pictures of changed screen designs, landing URLs and competitor public pages
 appbook build       # write the two pages
