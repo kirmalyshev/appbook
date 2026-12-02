@@ -14,6 +14,16 @@ use tungstenite::{connect, stream::MaybeTlsStream, Message, WebSocket};
 
 const CHROME_VERSION: &str = "156.0.8078.4";
 const MAX_DEVICE_HEIGHT: u32 = 16384;
+const LOAD_TIMEOUT_MS: u64 = 15_000;
+
+fn duration_env_ms(name: &str, default_ms: u64) -> Duration {
+    std::env::var(name)
+        .ok()
+        .and_then(|x| x.parse::<u64>().ok())
+        .filter(|x| *x > 0)
+        .map(Duration::from_millis)
+        .unwrap_or_else(|| Duration::from_millis(default_ms))
+}
 
 fn mtime_ms(p: &Path) -> u128 {
     p.metadata()
@@ -353,6 +363,20 @@ struct CdpBrowser {
     document_frame: HashMap<String, String>,
 }
 
+fn cdp_error(e: tungstenite::Error) -> String {
+    match e {
+        tungstenite::Error::Io(io)
+            if matches!(
+                io.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            "timed out waiting for Chromium".into()
+        }
+        e => e.to_string(),
+    }
+}
+
 impl CdpBrowser {
     fn launch(log: &mut dyn FnMut(&str)) -> Result<Self, String> {
         let chrome = ensure_chromium(log)?;
@@ -414,7 +438,8 @@ impl CdpBrowser {
         let (mut ws, _) = connect(&wsurl).map_err(|e| format!("{wsurl}: {e}"))?;
         if let MaybeTlsStream::Plain(stream) = ws.get_mut() {
             // A page must never hang the whole run: treat half a minute without a CDP reply as that capture's failure.
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+            let _ =
+                stream.set_read_timeout(Some(duration_env_ms("APPBOOK_CDP_TIMEOUT_MS", 30_000)));
         }
         let mut browser = Self {
             child,
@@ -455,9 +480,9 @@ impl CdpBrowser {
         }
         self.ws
             .send(Message::Text(msg.to_string().into()))
-            .map_err(|e| e.to_string())?;
+            .map_err(cdp_error)?;
         loop {
-            let read = self.ws.read().map_err(|e| e.to_string())?;
+            let read = self.ws.read().map_err(cdp_error)?;
             if let Message::Text(text) = read {
                 let v: serde_json::Value =
                     serde_json::from_str(&text).map_err(|e| e.to_string())?;
@@ -536,6 +561,7 @@ impl Drop for CdpBrowser {
 struct PageSession {
     target: String,
     session: String,
+    load_timed_out: bool,
 }
 
 fn open_page(
@@ -569,7 +595,11 @@ fn open_page(
         .and_then(|x| x.as_str())
         .unwrap_or_default()
         .to_string();
-    let p = PageSession { target, session };
+    let p = PageSession {
+        target,
+        session,
+        load_timed_out: false,
+    };
     browser.send("Page.enable", json!({}), Some(&p.session))?;
     browser.send("Runtime.enable", json!({}), Some(&p.session))?;
     browser.send("Network.enable", json!({}), Some(&p.session))?;
@@ -589,7 +619,13 @@ fn open_page(
         json!({"features":[{"name":"prefers-reduced-motion","value":"reduce"}]}),
         Some(&p.session),
     )?;
-    let nav = browser.send("Page.navigate", json!({"url":url}), Some(&p.session))?;
+    let nav = match browser.send("Page.navigate", json!({"url":url}), Some(&p.session)) {
+        Ok(nav) => nav,
+        Err(e) => {
+            browser.close_target(&p.target);
+            return Err(e);
+        }
+    };
     if let Some(error) = nav.get("errorText").and_then(|x| x.as_str()) {
         browser.close_target(&p.target);
         return Err(format!("page could not be reached: {error}"));
@@ -599,12 +635,13 @@ fn open_page(
             .document_frame
             .insert(p.session.clone(), frame.to_string());
     }
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + duration_env_ms("APPBOOK_LOAD_TIMEOUT_MS", LOAD_TIMEOUT_MS);
+    let mut p = p;
     loop {
-        let v = browser
+        let state = browser
             .send(
                 "Runtime.evaluate",
-                json!({"expression":"document.readyState","returnByValue":true}),
+                json!({"expression":"(document.readyState || \"\") + \"\\n\" + (location.href || \"\")","returnByValue":true}),
                 Some(&p.session),
             )
             .ok()
@@ -614,25 +651,32 @@ fn open_page(
                     .and_then(|x| x.as_str().map(str::to_string))
             })
             .unwrap_or_default();
-        if v == "complete" || v == "interactive" {
+        let mut lines = state.lines();
+        let ready = lines.next().unwrap_or_default();
+        let href = lines.next().unwrap_or_default();
+        if (ready == "complete" || ready == "interactive") && href != "about:blank" {
             break;
         }
         if Instant::now() > deadline {
+            p.load_timed_out = true;
+            let _ = browser.send("Page.stopLoading", json!({}), Some(&p.session));
             break;
         }
         std::thread::sleep(Duration::from_millis(40));
     }
-    let _ = browser.send(
-        "Runtime.evaluate",
-        json!({"expression":"document.fonts ? document.fonts.ready.then(()=>true) : true","awaitPromise":true,"returnByValue":true}),
-        Some(&p.session),
-    );
+    if !p.load_timed_out {
+        let _ = browser.send(
+            "Runtime.evaluate",
+            json!({"expression":"Promise.race([document.fonts ? document.fonts.ready.then(()=>true) : Promise.resolve(true), new Promise(resolve => setTimeout(() => resolve(false), 1500))])","awaitPromise":true,"returnByValue":true}),
+            Some(&p.session),
+        );
+    }
     Ok(p)
 }
 
-fn network_idle(browser: &mut CdpBrowser, session: &str) {
+fn network_idle(browser: &mut CdpBrowser, session: &str) -> bool {
     let start = Instant::now();
-    let timeout = Duration::from_secs(5);
+    let timeout = duration_env_ms("APPBOOK_NETWORK_IDLE_TIMEOUT_MS", 5_000);
     loop {
         let active = browser.network_active.get(session).copied().unwrap_or(0);
         let quiet_for = browser
@@ -640,11 +684,11 @@ fn network_idle(browser: &mut CdpBrowser, session: &str) {
             .get(session)
             .map(|x| x.elapsed())
             .unwrap_or_else(|| start.elapsed());
-        if active == 0 && quiet_for >= Duration::from_millis(500) {
-            return;
+        if active == 0 && quiet_for >= timeout.min(Duration::from_millis(500)) {
+            return false;
         }
         if start.elapsed() >= timeout {
-            return;
+            return true;
         }
         let _ = browser.send(
             "Runtime.evaluate",
@@ -685,16 +729,26 @@ fn screenshot(
         .and_then(|x| x.as_str())
         .unwrap_or_default()
         .to_string();
+    if data.is_empty() {
+        return Err("screenshot returned no image data".into());
+    }
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data)
         .map_err(|e| e.to_string())?;
+    if bytes.is_empty() {
+        return Err("screenshot returned empty image data".into());
+    }
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let tmp = to.with_extension("tmp");
     fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
     fs::rename(&tmp, to).map_err(|e| e.to_string())?;
-    Ok(())
+    match fs::metadata(to) {
+        Ok(meta) if meta.len() > 0 => Ok(()),
+        Ok(_) => Err("screenshot wrote an empty jpg".into()),
+        Err(e) => Err(format!("screenshot did not write {}: {e}", to.display())),
+    }
 }
 
 fn capture_board(browser: &mut CdpBrowser, b: &Board, out: &Path) -> Result<(), String> {
@@ -800,34 +854,67 @@ fn dedup_errors(errs: Vec<String>) -> Vec<String> {
     out
 }
 
+fn capture_error(load_timed_out: bool, err: String) -> String {
+    if load_timed_out {
+        format!("timed out waiting for the page to finish loading; {err}")
+    } else {
+        err
+    }
+}
+
 fn capture_landing(
     browser: &mut CdpBrowser,
     x: &LandingCapture,
     log: &mut dyn FnMut(&str),
 ) -> Result<(), String> {
     let mut scale = if x.w < 500 { 2 } else { 1 };
-    let mut last_err = None;
     for _ in 0..2 {
         let p = open_page(browser, &x.url, x.w, x.h, scale)?;
         // networkidle is intentionally bounded: long-poll pages must not hang a capture.
-        network_idle(browser, &p.session);
+        let mut stopped_early = p.load_timed_out;
+        if !p.load_timed_out && network_idle(browser, &p.session) {
+            let _ = browser.send("Page.stopLoading", json!({}), Some(&p.session));
+            stopped_early = true;
+        }
         match browser.main_document_status(&p.session) {
             None => {
+                let err = capture_error(
+                    stopped_early,
+                    "page could not be reached: no response".into(),
+                );
                 browser.close_target(&p.target);
-                return Err("page could not be reached: no response".into());
+                return Err(err);
             }
             Some(status) if !(200..300).contains(&status) => {
+                let err = capture_error(
+                    stopped_early,
+                    format!("page could not be reached: HTTP {status}"),
+                );
                 browser.close_target(&p.target);
-                return Err(format!("page could not be reached: HTTP {status}"));
+                return Err(err);
             }
             _ => {}
         }
-        let height = eval_f64(
+        let height = match eval_f64(
             browser,
             &p.session,
             "Math.ceil(Math.max(document.documentElement.scrollHeight,document.documentElement.offsetHeight,document.body?document.body.scrollHeight:0,document.body?document.body.offsetHeight:0))",
-        )
-        .unwrap_or(x.h as f64) as u32;
+        ) {
+            Ok(height) if height > 0.0 => height as u32,
+            Ok(_) => {
+                let err = capture_error(stopped_early, "page height is zero".into());
+                browser.close_target(&p.target);
+                return Err(err);
+            }
+            Err(e) => {
+                let err = capture_error(
+                    stopped_early,
+                    format!("could not measure page height: {e}"),
+                );
+                browser.close_target(&p.target);
+                return Err(err);
+            }
+        };
         if height * scale > MAX_DEVICE_HEIGHT && scale > 1 {
             browser.close_target(&p.target);
             scale = 1;
@@ -844,13 +931,18 @@ fn capture_landing(
             },
         ));
         let result = screenshot(browser, &p.session, &x.shot, true, clip);
+        let timed_out = stopped_early;
         browser.close_target(&p.target);
         if cut {
             log(&format!("{}: page is taller than {MAX_DEVICE_HEIGHT} device px; capture cut at {MAX_DEVICE_HEIGHT} px", x.url));
         }
-        return result;
+        return result.map_err(|e| capture_error(timed_out, e));
     }
-    Err(last_err.take().unwrap_or_else(|| "capture failed".into()))
+    Err("capture failed".into())
+}
+
+fn nonempty_file(path: &Path) -> bool {
+    path.metadata().map(|m| m.len() > 0).unwrap_or(false)
 }
 
 pub fn thumbs(s: &Spec, dir: &Path, log: &mut dyn FnMut(&str), http: &dyn HttpGet) -> Vec<String> {
@@ -868,7 +960,7 @@ pub fn thumbs(s: &Spec, dir: &Path, log: &mut dyn FnMut(&str), http: &dyn HttpGe
     let stamp = out.join("shots").join("landing").join(".fullpage-v2");
     let pages: Vec<_> = wanted
         .iter()
-        .filter(|x| !stamp.exists() || !x.shot.exists())
+        .filter(|x| !stamp.exists() || !nonempty_file(&x.shot))
         .cloned()
         .collect();
     let downloads: Vec<_> = desktop_images(s, dir, Some(&out))
@@ -921,23 +1013,31 @@ pub fn thumbs(s: &Spec, dir: &Path, log: &mut dyn FnMut(&str), http: &dyn HttpGe
     let mut reference_logged = std::collections::HashSet::new();
     for x in &pages {
         let mut errs = Vec::new();
+        let mut gave_up = false;
         for _ in 0..3 {
             match capture_landing(&mut browser, x, log) {
                 Ok(()) => break,
-                Err(e) => errs.push(e),
-            }
-            if errs.len() == 3 {
-                break;
+                Err(e) => {
+                    let retryable = !e.contains("timed out waiting for Chromium")
+                        && !e.contains("timed out waiting for the page")
+                        && !e.contains("page height is zero");
+                    errs.push(e);
+                    if errs.len() == 3 || !retryable {
+                        gave_up = true;
+                        break;
+                    }
+                }
             }
         }
-        if errs.len() == 3 {
+        if gave_up {
             let line = format!(
-                "{}{}: {}",
+                "{}{} ({}px): {}",
                 x.competitor
                     .as_ref()
                     .map(|c| format!("{c}: "))
                     .unwrap_or_default(),
                 x.url,
+                x.w,
                 dedup_errors(errs).join(", then ")
             );
             if let Some(comp) = &x.competitor {
