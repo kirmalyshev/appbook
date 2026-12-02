@@ -39,6 +39,8 @@ Free data sources, in this order:
 
 ## 1. Set up appbook — no question
 
+Always use a released binary, even when the person linked a branch or a fork of this repository. Never build appbook from source.
+
 Run `appbook --version`. If it fails, or the version is older than the latest `kirmalyshev/appbook` release, install or upgrade with:
 
 ```sh
