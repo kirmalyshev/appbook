@@ -17,11 +17,13 @@ Give your agent (Claude Code, Claude Desktop, Codex, Cursor, Gemini CLI) this re
 
 > https://github.com/kirmalyshev/appbook — make an appbook for my idea: a habit tracker for runners
 
-The agent installs appbook, asks you three questions, and builds both books. From a terminal in your app's project, the same thing is:
+Or, in your agent, run:
 
-```sh
-claude "Read https://raw.githubusercontent.com/kirmalyshev/appbook/main/AGENT.md and make an appbook for this project."
+```text
+Read https://raw.githubusercontent.com/kirmalyshev/appbook/main/AGENT.md and make an appbook for this project.
 ```
+
+The agent installs appbook, asks you three questions, and builds both books.
 
 ## What you get
 
