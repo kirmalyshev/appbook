@@ -6,12 +6,14 @@ use appbook::quick::{open_design, quick_input, seed};
 use appbook::run::{run, run_quick};
 use appbook::skill::{link_skill, materialize_skill};
 use appbook::spec::{load, missing, save};
-use appbook::store::fetch_store;
+use appbook::store::{fetch_store, import_store};
 use appbook::thumbs::thumbs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const USAGE: &str = "usage: appbook [--version] [--help] [appbook.yaml | <https-url> | <idea>] [--project <dir>] [--dir <path>] | interview | missing | fetch [--refresh] | build | thumbs [appbook.yaml] | skill";
+const USAGE: &str = "usage: appbook [--version] [--help] [appbook.yaml | <https-url> | <idea>] [--project <dir>] [--dir <path>] | interview | missing | fetch [--refresh] [--import <dir>] | build | thumbs [appbook.yaml] | skill";
+
+const HELP_IMPORT: &str = "fetch --import <dir> reads agent-fetched files with no network:\n  <dir>/lookup-<id>-<cc>.json      raw Apple lookup?id=<id>&country=<cc> JSON\n  <dir>/search-<cc>-*.json         raw Apple search?term=...&country=<cc> JSON\n  <dir>/reviews-<id>-<cc>.json     raw Apple customerreviews RSS JSON (optional)\n  <dir>/landing-<host>/*.png|jpg   landing screenshots per host (optional)";
 
 enum Meta {
     Help,
@@ -23,6 +25,7 @@ struct CliArgs {
     project: Option<String>,
     dir: Option<String>,
     refresh: bool,
+    import_dir: Option<String>,
     pos: Vec<String>,
     meta: Option<Meta>,
 }
@@ -42,6 +45,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut project = None;
     let mut dir = None;
     let mut refresh = false;
+    let mut import_dir = None;
     let mut pos = Vec::new();
     let mut meta = None;
     let mut i = 0;
@@ -73,6 +77,13 @@ fn parse_args() -> Result<CliArgs, String> {
                 refresh = true;
                 i += 1;
             }
+            "--import" => {
+                let Some(value) = args.get(i + 1) else {
+                    return Err(format!("--import needs a directory\n{USAGE}"));
+                };
+                import_dir = Some(value.clone());
+                i += 2;
+            }
             x if x.starts_with('-') => {
                 return Err(format!("unknown flag {x}\n{USAGE}"));
             }
@@ -87,6 +98,7 @@ fn parse_args() -> Result<CliArgs, String> {
         project,
         dir,
         refresh,
+        import_dir,
         pos,
         meta,
     })
@@ -120,7 +132,7 @@ fn main() {
     };
     match args.meta {
         Some(Meta::Help) => {
-            println!("{USAGE}");
+            println!("{USAGE}\n\n{HELP_IMPORT}");
             return;
         }
         Some(Meta::Version) => {
@@ -129,8 +141,14 @@ fn main() {
         }
         None => {}
     }
-    let (cmd, project, dirflag, refresh, pos) =
-        (args.cmd, args.project, args.dir, args.refresh, args.pos);
+    let (cmd, project, dirflag, refresh, import_dir, pos) = (
+        args.cmd,
+        args.project,
+        args.dir,
+        args.refresh,
+        args.import_dir,
+        args.pos,
+    );
     let file = pos.first();
     let quick = if cmd == "run" {
         file.and_then(|x| quick_input(x))
@@ -240,7 +258,11 @@ fn main() {
         "fetch" => {
             let t = Instant::now();
             let mut log = |line: &str| println!("{line}");
-            let failed = fetch_store(&spec, &dir, &http, refresh, &mut log);
+            let failed = if let Some(import_path) = import_dir.as_deref() {
+                import_store(&spec, &dir, Path::new(import_path), refresh, &mut log)
+            } else {
+                fetch_store(&spec, &dir, &http, refresh, &mut log)
+            };
             println!("({} ms)", t.elapsed().as_millis());
             if !failed.is_empty() {
                 eprintln!("failed:\n{}", failed.join("\n"));

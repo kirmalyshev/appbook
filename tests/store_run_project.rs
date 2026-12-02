@@ -4,7 +4,7 @@ use appbook::interview::interview;
 use appbook::project::{locate, resolve_project, LocateOptions};
 use appbook::run::run_with;
 use appbook::spec::{get, load, missing, save, set};
-use appbook::store::fetch_store;
+use appbook::store::{fetch_store, import_store};
 use serde_norway::Value;
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -1067,4 +1067,228 @@ fn fetch_desktop_app_searches_mac_software_first_and_falls_back_to_ios() {
     ) && !l.contains("(Mac App Store)")));
     assert_eq!(store_meta(dir, "DualApp", "us").unwrap().id, "200001");
     assert_eq!(store_meta(dir, "MobileOnly", "us").unwrap().id, "300002");
+}
+
+// ---- fetch --import: offline import matches live meta.json fields, reviews, and landings ----
+
+#[test]
+fn import_store_matches_live_fetch_meta_fields_and_imports_reviews_and_landings() {
+    let live_tmp = tmp();
+    let live_dir = live_tmp.path();
+    let imp_tmp = tmp();
+    let imp_dir = imp_tmp.path();
+    let src_tmp = tmp();
+    let import_src = src_tmp.path();
+
+    let lightroom_lookup = serde_json::json!({
+        "resultCount": 1,
+        "results": [{
+            "trackId": 1451544217,
+            "trackName": "Adobe Lightroom: Photo Editor",
+            "sellerName": "Adobe Inc.",
+            "trackViewUrl": "https://apps.apple.com/us/app/adobe-lightroom-photo-editor/id1451544217",
+            "formattedPrice": "Free",
+            "averageUserRating": 4.8,
+            "userRatingCount": 12000,
+            "primaryGenreName": "Photo & Video",
+            "description": "Edit photos anywhere.\nMore details.",
+            "kind": "mac-software",
+            "artworkUrl512": "https://is1-ssl.mzstatic.com/icon.jpg",
+            "screenshotUrls": ["https://is1-ssl.mzstatic.com/01.jpg", "https://is1-ssl.mzstatic.com/02.jpg"]
+        }]
+    });
+    let pixelmator_search = serde_json::json!({
+        "resultCount": 2,
+        "results": [
+            {"trackId": 999, "trackName": "Other App", "sellerName": "Other"},
+            {
+                "trackId": 1289583905,
+                "trackName": "Pixelmator Pro",
+                "sellerName": "Pixelmator Team",
+                "trackViewUrl": "https://apps.apple.com/us/app/pixelmator-pro/id1289583905",
+                "formattedPrice": "$49.99",
+                "averageUserRating": 4.9,
+                "userRatingCount": 8500,
+                "primaryGenreName": "Graphics & Design",
+                "description": "Pro image editor for Mac.",
+                "kind": "mac-software",
+                "artworkUrl512": "https://is1-ssl.mzstatic.com/pm-icon.jpg",
+                "screenshotUrls": ["https://is1-ssl.mzstatic.com/pm-01.png"]
+            }
+        ]
+    });
+    let pixelmator_lookup = serde_json::json!({
+        "resultCount": 1,
+        "results": [pixelmator_search["results"][1].clone()]
+    });
+    let lightroom_reviews = serde_json::json!({
+        "feed": {
+            "entry": [
+                {"im:name": {"label": "Adobe Lightroom"}},
+                review_entry(5, "Fast", "Love the workflow", "8.0"),
+                review_entry(2, "Pricey", "Subscription only", "8.0")
+            ]
+        }
+    });
+
+    fs::write(
+        import_src.join("lookup-1451544217-us.json"),
+        serde_json::to_string(&lightroom_lookup).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        import_src.join("search-us-pixelmator.json"),
+        serde_json::to_string(&pixelmator_search).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        import_src.join("lookup-1289583905-us.json"),
+        serde_json::to_string(&pixelmator_lookup).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        import_src.join("reviews-1451544217-us.json"),
+        serde_json::to_string(&lightroom_reviews).unwrap(),
+    )
+    .unwrap();
+    fs::create_dir_all(import_src.join("landing-forthtap.com")).unwrap();
+    fs::write(
+        import_src.join("landing-forthtap.com/home-1280.jpg"),
+        "app-shot",
+    )
+    .unwrap();
+    fs::create_dir_all(import_src.join("landing-aftershoot.com")).unwrap();
+    fs::write(
+        import_src.join("landing-aftershoot.com/home-1280.png"),
+        "comp-shot",
+    )
+    .unwrap();
+
+    let s = yaml(
+        "app:\n  name: ForthTap\n  app_store_id: ''\nmarket:\n  countries: [US]\nparts:\n  landing:\n    url: https://forthtap.com\n  reference: {}\ncompetitors:\n  - name: Adobe Lightroom\n    app_store_id: '1451544217'\n  - name: Pixelmator Pro\n  - name: Aftershoot\n    app_store_id: ''\n    url: https://aftershoot.com\n",
+    );
+
+    let http = Mock(|u| {
+        if u.contains("/rss/customerreviews/") && u.contains("id=1451544217") {
+            return json(lightroom_reviews.clone());
+        }
+        if u.contains("/rss/customerreviews/") {
+            return feed(vec![]);
+        }
+        if u.contains("entity=software") && u.contains("term=Pixelmator%20Pro") {
+            return json(serde_json::json!({"results":[]}));
+        }
+        if u.contains("entity=macSoftware") && u.contains("term=Pixelmator%20Pro") {
+            return json(pixelmator_search.clone());
+        }
+        if u.contains("id=1451544217") {
+            return json(lightroom_lookup.clone());
+        }
+        if u.contains("id=1289583905") {
+            return json(pixelmator_lookup.clone());
+        }
+        resp("img")
+    });
+
+    let live_failed = fetch_store(&s, live_dir, &http, false, &mut |_| {});
+    assert_eq!(live_failed, Vec::<String>::new());
+
+    let mut imp_logs = Vec::<String>::new();
+    let imp_failed = import_store(&s, imp_dir, import_src, false, &mut |l| {
+        imp_logs.push(l.to_string())
+    });
+    assert_eq!(imp_failed, Vec::<String>::new());
+
+    for app_name in ["Adobe Lightroom", "Pixelmator Pro"] {
+        let live = store_meta(live_dir, app_name, "us").unwrap();
+        let imp = store_meta(imp_dir, app_name, "us").unwrap();
+        assert_eq!(imp.id, live.id, "{app_name} id");
+        assert_eq!(imp.name, live.name, "{app_name} name");
+        assert_eq!(imp.seller, live.seller, "{app_name} seller");
+        assert_eq!(imp.url, live.url, "{app_name} url");
+        assert_eq!(imp.price, live.price, "{app_name} price");
+        assert_eq!(imp.rating, live.rating, "{app_name} rating");
+        assert_eq!(imp.ratings, live.ratings, "{app_name} ratings");
+        assert_eq!(imp.genre, live.genre, "{app_name} genre");
+        assert_eq!(imp.description, live.description, "{app_name} description");
+        assert_eq!(imp.kind, live.kind, "{app_name} kind");
+        assert!(imp.icon.is_none());
+        assert!(imp.screenshots.is_empty());
+    }
+
+    assert!(imp_logs.iter().any(|l| l.contains(
+        "Pixelmator Pro: proposed App Store match \"Pixelmator Pro\" by Pixelmator Team (Mac App Store), id 1289583905"
+    )));
+    assert!(imp_logs
+        .iter()
+        .any(|l| l.contains("is1-ssl.mzstatic.com/icon.jpg") && l.contains("missing")));
+    let imp_rev = reviews(imp_dir, "Adobe Lightroom", "us").unwrap();
+    assert_eq!(imp_rev.len(), 2);
+    assert_eq!(imp_rev[0].title, "Fast");
+    assert_eq!(imp_rev[1].rating, 2);
+    assert!(imp_dir.join("book/shots/landing/home-1280.jpg").is_file());
+    assert!(imp_dir
+        .join("book/shots/reference/aftershoot/home-1280.png")
+        .is_file());
+
+    let compare = appbook::books::compare_book(&s, imp_dir);
+    assert!(compare.contains("4.8"));
+    assert!(compare.contains("Edit photos anywhere."));
+    assert!(compare.contains("$49.99"));
+    assert!(compare.contains("Love the workflow"));
+}
+
+#[test]
+fn cli_fetch_import_and_help_document_import_files() {
+    let t = tmp();
+    let dir = t.path();
+    let import_src = dir.join("imported");
+    fs::create_dir_all(&import_src).unwrap();
+    fs::write(
+        import_src.join("lookup-1451544217-us.json"),
+        r#"{"results":[{"trackId":1451544217,"trackName":"Adobe Lightroom: Photo Editor","sellerName":"Adobe Inc.","formattedPrice":"Free","averageUserRating":4.8,"userRatingCount":12000,"description":"Edit photos."}]}"#,
+    )
+    .unwrap();
+    let yaml_path = dir.join("appbook.yaml");
+    fs::write(
+        &yaml_path,
+        "app:\n  name: ForthTap\n  app_store_id: ''\nmarket:\n  countries: [US]\ncompetitors:\n  - name: Adobe Lightroom\n    app_store_id: '1451544217'\n",
+    )
+    .unwrap();
+
+    let help = cli(dir, &["--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    for needle in [
+        "--import",
+        "lookup-<id>-<cc>.json",
+        "search-<cc>-*.json",
+        "reviews-<id>-<cc>.json",
+        "landing-<host>/*.png|jpg",
+    ] {
+        assert!(
+            help_text.contains(needle),
+            "missing {needle} in:\n{help_text}"
+        );
+    }
+
+    let out = cli(
+        dir,
+        &[
+            "fetch",
+            "--import",
+            import_src.to_str().unwrap(),
+            yaml_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let meta = store_meta(dir, "Adobe Lightroom", "us").unwrap();
+    assert_eq!(meta.id, "1451544217");
+    assert_eq!(meta.price.as_deref(), Some("Free"));
+    assert_eq!(meta.rating, Some(4.8));
 }
