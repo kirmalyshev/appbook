@@ -279,6 +279,82 @@ struct HtmlSignals {
     web: Vec<String>,
 }
 
+fn mac_app_store_url(raw: &str) -> bool {
+    let normalized = raw.replace("&amp;", "&");
+    if let Ok(u) = Url::parse(&normalized) {
+        if u.query_pairs()
+            .any(|(k, v)| k.eq_ignore_ascii_case("mt") && v == "12")
+        {
+            return true;
+        }
+    }
+    regex::Regex::new(r"(?i)(?:[?&])mt=12(?:[&#]|$)")
+        .unwrap()
+        .is_match(&normalized)
+}
+
+fn without_tags(html: &str) -> String {
+    regex::Regex::new(r"(?s)<[^>]+>")
+        .unwrap()
+        .replace_all(html, "")
+        .replace("&amp;", "&")
+}
+
+fn apple_store_link_platforms(html: &str) -> (bool, bool) {
+    let anchor_re =
+        regex::RegexBuilder::new(r#"(?s)<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>(.*?)</a>"#)
+            .case_insensitive(true)
+            .build()
+            .unwrap();
+    let mac_text_re = regex::RegexBuilder::new(r"\bmac\s+app\s+store\b")
+        .case_insensitive(true)
+        .build()
+        .unwrap();
+    let mut ios = false;
+    let mut mac = false;
+    for cap in anchor_re.captures_iter(html) {
+        let href = cap.get(1).map(|x| x.as_str()).unwrap_or_default();
+        let lower = href.to_ascii_lowercase();
+        let apple = lower.contains("apps.apple.com");
+        let mac_scheme = lower.starts_with("macappstore:");
+        if !apple && !mac_scheme {
+            continue;
+        }
+        let inner = cap.get(2).map(|x| x.as_str()).unwrap_or_default();
+        let text = without_tags(inner);
+        if mac_scheme
+            || mac_app_store_url(href)
+            || mac_text_re.is_match(&text)
+            || mac_text_re.is_match(inner)
+        {
+            mac = true;
+        } else {
+            ios = true;
+        }
+    }
+    if regex::RegexBuilder::new(r"macappstore:")
+        .case_insensitive(true)
+        .build()
+        .unwrap()
+        .is_match(html)
+    {
+        mac = true;
+    }
+    let outside_anchors = anchor_re.replace_all(html, "");
+    let url_re = regex::RegexBuilder::new(r"(?:https?:)?//apps\.apple\.com[^\s\x22'<>]+")
+        .case_insensitive(true)
+        .build()
+        .unwrap();
+    for cap in url_re.captures_iter(outside_anchors.as_ref()) {
+        if mac_app_store_url(cap.get(0).map(|x| x.as_str()).unwrap_or_default()) {
+            mac = true;
+        } else {
+            ios = true;
+        }
+    }
+    (ios, mac)
+}
+
 fn html_signals(html: &str, host: &str) -> HtmlSignals {
     let mut out = HtmlSignals::default();
     let has = |pat: &str| {
@@ -288,8 +364,14 @@ fn html_signals(html: &str, host: &str) -> HtmlSignals {
             .unwrap()
             .is_match(html)
     };
-    if has(r"apps\.apple\.com") {
+    let (apple_ios, apple_mac) = apple_store_link_platforms(html);
+    if apple_ios {
         out.ios = Some(format!("App Store link on {host}"));
+    }
+    if apple_mac {
+        out.mac.push(format!("Mac App Store link on {host}"));
+    } else if has(r"\bmac\s+app\s+store\b") {
+        out.mac.push(format!("Mac App Store button on {host}"));
     }
     if has(r"play\.google\.com") {
         out.android = Some(format!("Play Store link on {host}"));
@@ -336,6 +418,8 @@ fn select_parts(
     kind: &DetectionKind,
     has_landing: bool,
     has_store_id: bool,
+    mobile_signaled: bool,
+    desktop_signaled: bool,
 ) -> Vec<String> {
     let mut base: Vec<&str> = match kind {
         DetectionKind::Ios | DetectionKind::Android => vec!["mobile", "store"],
@@ -350,6 +434,23 @@ fn select_parts(
         DetectionKind::Web => vec!["web"],
         DetectionKind::Idea => vec![],
     };
+    if mobile_signaled && !base.contains(&"mobile") {
+        let at = base
+            .iter()
+            .position(|x| matches!(*x, "web" | "desktop" | "store" | "landing" | "reference"))
+            .unwrap_or(base.len());
+        base.insert(at, "mobile");
+    }
+    if desktop_signaled && !base.contains(&"desktop") {
+        let at = if let Some(i) = base.iter().position(|x| *x == "mobile") {
+            i + 1
+        } else {
+            base.iter()
+                .position(|x| matches!(*x, "store" | "landing" | "reference"))
+                .unwrap_or(base.len())
+        };
+        base.insert(at, "desktop");
+    }
     if has_landing || explicit_part(s, "landing") {
         base.push("landing");
     }
@@ -414,12 +515,14 @@ pub fn detect(s: &Spec, dir: &Path) -> Detection {
         kind = Some(DetectionKind::Ios);
         signals.push("App Store lookup kind \"software\"".into());
     }
+    let ios = found.iter().find_map(|x| x.ios.clone());
+    let android = found.iter().find_map(|x| x.android.clone());
+    let mac: Vec<String> = found.iter().flat_map(|x| x.mac.clone()).collect();
+    let windows: Vec<String> = found.iter().flat_map(|x| x.windows.clone()).collect();
+    let web: Vec<String> = found.iter().flat_map(|x| x.web.clone()).collect();
+    let mobile_signaled = ios.is_some() || android.is_some();
+    let desktop_signaled = !mac.is_empty() || !windows.is_empty();
     if kind.is_none() {
-        let ios = found.iter().find_map(|x| x.ios.clone());
-        let android = found.iter().find_map(|x| x.android.clone());
-        let mac: Vec<String> = found.iter().flat_map(|x| x.mac.clone()).collect();
-        let windows: Vec<String> = found.iter().flat_map(|x| x.windows.clone()).collect();
-        let web: Vec<String> = found.iter().flat_map(|x| x.web.clone()).collect();
         if let Some(ios) = ios {
             kind = Some(DetectionKind::Ios);
             signals.push(ios);
@@ -489,7 +592,14 @@ pub fn detect(s: &Spec, dir: &Path) -> Detection {
         }
     }
     let kind = kind.unwrap();
-    let parts = select_parts(s, &kind, !urls.is_empty(), id.is_some());
+    let parts = select_parts(
+        s,
+        &kind,
+        !urls.is_empty(),
+        id.is_some(),
+        mobile_signaled,
+        desktop_signaled,
+    );
     Detection {
         kind,
         signals,

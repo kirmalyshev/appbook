@@ -187,6 +187,132 @@ fn detect_mac_lookup_includes_store_and_explicit_object_overrides_detected_parts
 }
 
 #[test]
+fn detect_mac_app_store_mt12_link_is_mac_not_ios() {
+    let t = tmp();
+    let dir = t.path();
+    let s = yaml("parts:\n  landing:\n    url: https://bear.example\n");
+    let http = Mock(lookup_or_404(
+        vec![(
+            "https://bear.example",
+            r#"<a href="https://apps.apple.com/app/bear/id1091189122?uo=4&amp;mt=12">Download</a>"#,
+        )],
+        None,
+    ));
+    prime_detection(&s, dir, &http, &mut |_| {});
+    let d = detect(&s, dir);
+    assert_eq!(d.kind, DetectionKind::Mac);
+    assert!(d.signals.iter().any(|x| x.contains("Mac App Store")));
+    assert!(d.parts.contains(&"desktop".to_string()));
+    assert!(!d.parts.contains(&"mobile".to_string()));
+}
+
+#[test]
+fn detect_ios_app_store_link_stays_mobile_only() {
+    let t = tmp();
+    let dir = t.path();
+    let s = yaml("parts:\n  landing:\n    url: https://bear.example\n");
+    let http = Mock(lookup_or_404(
+        vec![(
+            "https://bear.example",
+            r#"<a href="https://apps.apple.com/us/app/bear/id1016366447">Download on the App Store</a>"#,
+        )],
+        None,
+    ));
+    prime_detection(&s, dir, &http, &mut |_| {});
+    let d = detect(&s, dir);
+    assert_eq!(d.kind, DetectionKind::Ios);
+    assert!(d.parts.contains(&"mobile".to_string()));
+    assert!(!d.parts.contains(&"desktop".to_string()));
+}
+
+#[test]
+fn detect_ios_and_mac_app_store_links_select_mobile_and_desktop() {
+    let t = tmp();
+    let dir = t.path();
+    let s = yaml("parts:\n  landing:\n    url: https://bear.example\n");
+    let http = Mock(lookup_or_404(
+        vec![(
+            "https://bear.example",
+            r#"<a href="https://apps.apple.com/app/bear/id1091189122?mt=12">Mac</a><a href="https://apps.apple.com/app/bear/id1016366447">iOS</a>"#,
+        )],
+        None,
+    ));
+    prime_detection(&s, dir, &http, &mut |_| {});
+    let d = detect(&s, dir);
+    assert_eq!(d.kind, DetectionKind::Ios);
+    assert!(d.signals.iter().any(|x| x.contains("Mac App Store")));
+    assert_eq!(
+        d.parts,
+        vec!["mobile", "desktop", "store", "landing", "reference"]
+    );
+}
+
+#[test]
+fn detect_jsonld_app_store_urls_select_mobile_and_desktop() {
+    let t = tmp();
+    let dir = t.path();
+    let s = yaml("parts:\n  landing:\n    url: https://bear.example\n");
+    let http = Mock(lookup_or_404(
+        vec![(
+            "https://bear.example",
+            r#"<script type="application/ld+json">{"downloadUrl":["https://apps.apple.com/app/bear/id1091189122?mt=12","https://apps.apple.com/app/bear/id1016366447"]}</script>"#,
+        )],
+        None,
+    ));
+    prime_detection(&s, dir, &http, &mut |_| {});
+    let d = detect(&s, dir);
+    assert_eq!(d.kind, DetectionKind::Ios);
+    assert_eq!(
+        d.parts,
+        vec!["mobile", "desktop", "store", "landing", "reference"]
+    );
+}
+
+#[test]
+fn detect_macappstore_url_and_button_text_are_mac_signals() {
+    let t = tmp();
+    let dir = t.path();
+    let s = yaml("parts:\n  landing:\n    url: https://bear.example\n");
+    let http = Mock(lookup_or_404(
+        vec![(
+            "https://bear.example",
+            r#"<a href="macappstore://apps.apple.com/app/id1091189122">Open</a>"#,
+        )],
+        None,
+    ));
+    prime_detection(&s, dir, &http, &mut |_| {});
+    let d = detect(&s, dir);
+    assert_eq!(d.kind, DetectionKind::Mac);
+
+    let text_only = tmp();
+    let text_dir = text_only.path();
+    let http = Mock(lookup_or_404(
+        vec![(
+            "https://bear.example",
+            r#"<button>Download on the Mac App Store</button>"#,
+        )],
+        None,
+    ));
+    prime_detection(&s, text_dir, &http, &mut |_| {});
+    let d = detect(&s, text_dir);
+    assert_eq!(d.kind, DetectionKind::Mac);
+
+    let image_alt = tmp();
+    let image_dir = image_alt.path();
+    let http = Mock(lookup_or_404(
+        vec![(
+            "https://bear.example",
+            r#"<a href="https://apps.apple.com/app/bear/id1091189122"><img alt="Download on the Mac App Store"></a>"#,
+        )],
+        None,
+    ));
+    prime_detection(&s, image_dir, &http, &mut |_| {});
+    let d = detect(&s, image_dir);
+    assert_eq!(d.kind, DetectionKind::Mac);
+    assert!(!d.parts.contains(&"mobile".to_string()));
+}
+
+#[test]
 fn interview_detected_exclusions_are_not_asked() {
     let asked = RefCell::new(Vec::<String>::new());
     let mut s: Spec = Value::Mapping(Default::default());
