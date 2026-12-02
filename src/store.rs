@@ -8,7 +8,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-fn encode_query(x: &str) -> String {
+pub(crate) const SEARCH_ENTITIES: [&str; 2] = ["software", "macSoftware"];
+
+pub(crate) fn encode_query(x: &str) -> String {
     x.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~') {
@@ -139,9 +141,9 @@ fn search_entities(s: &Spec, dir: &Path) -> [&'static str; 2] {
         detect(s, dir).kind,
         DetectionKind::Mac | DetectionKind::Desktop
     ) {
-        ["macSoftware", "software"]
+        [SEARCH_ENTITIES[1], SEARCH_ENTITIES[0]]
     } else {
-        ["software", "macSoftware"]
+        SEARCH_ENTITIES
     }
 }
 

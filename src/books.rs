@@ -289,6 +289,39 @@ pub fn reviews(dir: &Path, name: &str, cc: &str) -> Option<Vec<Review>> {
     .ok()
 }
 
+fn reference_capture_data(dir: &Path, name: &str) -> bool {
+    let folder = if slug(name).is_empty() {
+        "competitor".into()
+    } else {
+        slug(name)
+    };
+    let base = book_dir(dir).join("shots").join("reference").join(folder);
+    tree(&base, true)
+        .iter()
+        .any(|path| image_file(path) && path.metadata().map(|m| m.len() > 0).unwrap_or(false))
+}
+
+pub fn competitors_with_data(s: &Spec, dir: &Path) -> usize {
+    let ccs = countries(s);
+    get(s, "competitors")
+        .and_then(Value::as_sequence)
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter(|c| {
+            let name = opt_string(get(c, "name")).unwrap_or_default();
+            ccs.iter().any(|cc| store_meta(dir, &name, cc).is_some())
+                || reference_capture_data(dir, &name)
+                || !captures(c, "landing", dir).is_empty()
+        })
+        .count()
+}
+
+pub fn thin_competitor_warning(s: &Spec, dir: &Path) -> Option<String> {
+    let count = competitors_with_data(s, dir);
+    (count < 3).then(|| format!("thin set: {count} competitors with data; run appbook discover"))
+}
+
 fn norm_stem(f: &Path) -> String {
     f.file_stem()
         .and_then(|x| x.to_str())
@@ -990,6 +1023,9 @@ pub fn compare_book(s: &Spec, dir: &Path) -> String {
             format!(" · {}", e(audience))
         }
     );
+    if let Some(warning) = thin_competitor_warning(s, dir) {
+        body.push_str(&format!("<p class=\"note thin\">{}</p>", e(warning)));
+    }
     body.push_str(&filter(
         "country",
         "Country",

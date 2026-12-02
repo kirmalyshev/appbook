@@ -54,6 +54,12 @@ impl HttpResponse {
 
 pub trait HttpGet {
     fn get(&self, url: &str) -> Result<HttpResponse, String>;
+
+    fn get_many(&self, urls: &[String]) -> Vec<(String, Result<HttpResponse, String>)> {
+        urls.iter()
+            .map(|url| (url.clone(), self.get(url)))
+            .collect()
+    }
 }
 
 pub struct ReqwestGet {
@@ -72,19 +78,47 @@ impl Default for ReqwestGet {
     }
 }
 
+fn reqwest_get(client: &reqwest::blocking::Client, url: &str) -> Result<HttpResponse, String> {
+    let r = client
+        .get(url)
+        .send()
+        .map_err(|e| format!("{url} could not be reached: {e}"))?;
+    let status = r.status().as_u16();
+    let body = r
+        .bytes()
+        .map_err(|e| format!("{url} could not be reached: {e}"))?
+        .to_vec();
+    Ok(HttpResponse { status, body })
+}
+
 impl HttpGet for ReqwestGet {
     fn get(&self, url: &str) -> Result<HttpResponse, String> {
-        let r = self
-            .client
-            .get(url)
-            .send()
-            .map_err(|e| format!("{url} could not be reached: {e}"))?;
-        let status = r.status().as_u16();
-        let body = r
-            .bytes()
-            .map_err(|e| format!("{url} could not be reached: {e}"))?
-            .to_vec();
-        Ok(HttpResponse { status, body })
+        reqwest_get(&self.client, url)
+    }
+
+    fn get_many(&self, urls: &[String]) -> Vec<(String, Result<HttpResponse, String>)> {
+        let mut out = Vec::new();
+        for chunk in urls.chunks(8) {
+            let results = std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|url| {
+                        let client = self.client.clone();
+                        let url = url.clone();
+                        scope.spawn(move || {
+                            let result = reqwest_get(&client, &url);
+                            (url, result)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().expect("HTTP worker panicked"))
+                    .collect::<Vec<_>>()
+            });
+            out.extend(results);
+        }
+        out
     }
 }
 
