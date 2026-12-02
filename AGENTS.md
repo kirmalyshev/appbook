@@ -1,5 +1,7 @@
 # AGENTS.md — appbook
 
+**Making an appbook for your own app? Read [`AGENT.md`](AGENT.md) instead.** This file is for working on appbook itself.
+
 A CLI (`src/`) and a Claude Code skill (`skill/`) that interview a person about an App Store app (competitors and
 where to find info on them, the market, the visual direction) into ONE file, `appbook.yaml`, and build two pages
 from it: `book/compare.html` (competitors side by side) and `book/design.html` (the six filterable app parts).
