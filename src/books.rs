@@ -1743,6 +1743,14 @@ fn render_section_rows(
         .join("")
 }
 
+fn section_note(sc: &Mapping) -> String {
+    opt_string(sc.get(yaml_key("note")))
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .map(|n| format!("<p class=\"note\">{}</p>", e(n)))
+        .unwrap_or_default()
+}
+
 fn board_rows(s: &Spec, dir: &Path, out: &Path, book: &Mapping, prefix: &str) -> String {
     let dflt = first_locale(s);
     let beside = beside_index(s, dir);
@@ -1818,7 +1826,8 @@ fn board_rows(s: &Spec, dir: &Path, out: &Path, book: &Mapping, prefix: &str) ->
             let missing = format!(
                 "<div class=\"row surfacemiss\" data-l=\"*\" data-k=\"board\" data-kinds=\"live board store ref\" data-key=\"missing-{id}\"><h3>No boards yet</h3><p>{empty}</p></div>"
             );
-            format!("<h2 class=\"g\" id=\"{id}\">{}</h2>{flow_html}{}", e(section), if !grid.is_empty() { grid } else if flow_html.is_empty() { missing } else { String::new() })
+            let note = section_note(&pack.sc);
+            format!("<h2 class=\"g\" id=\"{id}\">{}</h2>{note}{flow_html}{}", e(section), if !grid.is_empty() { grid } else if flow_html.is_empty() { missing } else { String::new() })
         })
         .join("");
     nav_for(
@@ -2199,7 +2208,8 @@ fn web_map_part(s: &Spec, dir: &Path, out: &Path, web: &Mapping) -> String {
                 .join("");
             let grid = format!("{step_rs}{rs}");
             let missing = format!("<div class=\"row surfacemiss\" data-l=\"*\" data-k=\"board\" data-kinds=\"live board store ref\" data-key=\"missing-{id}\"><h3>Not on the web</h3><p>This section has no tile on the web.</p></div>");
-            format!("<h2 class=\"g\" id=\"{id}\">{}</h2>{}", e(secname), if !grid.is_empty() { format!("<div class=\"grp\">{grid}</div>") } else { missing })
+            let note = section_note(sc);
+            format!("<h2 class=\"g\" id=\"{id}\">{}</h2>{note}{}", e(secname), if !grid.is_empty() { format!("<div class=\"grp\">{grid}</div>") } else { missing })
         })
         .join("");
     format!("<p class=\"note\">Each row: <b>Now</b>, the current build, then <b>Target</b>, the design board. A missing Now falls back to its board.</p>{}{}", nav_for("w", &sections.iter().map(|x| opt_string(x.get(yaml_key("section"))).unwrap_or_default()).collect::<Vec<_>>()), body)
