@@ -28,7 +28,7 @@ fn serve() -> u16 {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                 let mut buf = [0u8; 4096];
                 let _ = stream.read(&mut buf);
-                let body = b"<html><head><title>Demo Landing</title></head><body><h1>Demo</h1></body></html>";
+                let body = b"<html><head><title>Demo Landing | Demo</title></head><body><h1>Demo</h1></body></html>";
                 let head = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                     body.len()
@@ -40,6 +40,78 @@ fn serve() -> u16 {
         }
     });
     port
+}
+
+fn seeded_url_name(html: &'static str, url: &str) -> String {
+    struct Page(&'static str);
+    impl HttpGet for Page {
+        fn get(&self, _url: &str) -> Result<HttpResponse, String> {
+            Ok(HttpResponse {
+                status: 200,
+                body: self.0.as_bytes().to_vec(),
+            })
+        }
+    }
+    let t = tempfile::tempdir().unwrap();
+    let yaml = t.path().join("appbook.yaml");
+    seed(&yaml, &QuickInput::Url(url.into()), &Page(html)).unwrap();
+    let spec = load(&yaml);
+    get(&spec, "app.name")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn url_name_prefers_og_site_name_over_other_page_names() {
+    let name = seeded_url_name(
+        r#"<html><head>
+        <meta name="application-name" content="Application Brand">
+        <meta property="og:site_name" content="OpenGraph Brand">
+        <title>A very long selling point · Title Brand</title>
+        </head></html>"#,
+        "https://example.com",
+    );
+    assert_eq!(name, "OpenGraph Brand");
+}
+
+#[test]
+fn url_name_uses_application_name_before_the_title() {
+    let name = seeded_url_name(
+        r#"<html><head>
+        <meta name="application-name" content="Application Brand">
+        <title>A very long selling point · Title Brand</title>
+        </head></html>"#,
+        "https://example.com",
+    );
+    assert_eq!(name, "Application Brand");
+}
+
+#[test]
+fn url_name_uses_a_short_last_title_segment() {
+    let name = seeded_url_name(
+        "<title>Copy just your new edits to the whole series · ForthTap</title>",
+        "https://forthtap.com",
+    );
+    assert_eq!(name, "ForthTap");
+}
+
+#[test]
+fn url_name_falls_back_to_the_domain_without_www() {
+    let name = seeded_url_name(
+        "<title>A landing title with no brand separator</title>",
+        "https://www.example.com/path",
+    );
+    assert_eq!(name, "example.com");
+}
+
+#[test]
+fn url_name_rejects_a_long_last_title_segment() {
+    let name = seeded_url_name(
+        "<title>A landing title · This closing segment is much too long to be a brand</title>",
+        "https://www.example.com/path",
+    );
+    assert_eq!(name, "example.com");
 }
 
 fn appbook_in(dir: &std::path::Path, arg: &str) -> std::process::Output {
@@ -73,7 +145,7 @@ fn url_mode_against_local_server_asks_nothing_and_builds_books() {
     let spec = load(&data.join("appbook.yaml"));
     assert_eq!(
         get(&spec, "app.name").and_then(|v| v.as_str()),
-        Some("Demo Landing")
+        Some("Demo")
     );
     assert_eq!(
         string_list(get(&spec, "parts.landing.url")),

@@ -55,18 +55,72 @@ pub fn html_title(html: &str) -> Option<String> {
     }
 }
 
+fn meta_content(html: &str, wanted: &str) -> Option<String> {
+    let tag_re = regex::Regex::new(r"(?is)<meta\s+[^>]*>").ok()?;
+    let attr_re =
+        regex::Regex::new(r#"(?is)([a-z0-9_:-]+)\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)"#).ok()?;
+    for tag in tag_re.find_iter(html) {
+        let mut key = None;
+        let mut content = None;
+        for attr in attr_re.captures_iter(tag.as_str()) {
+            let raw_value = attr.get(2)?.as_str();
+            let unquoted = raw_value
+                .strip_prefix('"')
+                .and_then(|x| x.strip_suffix('"'))
+                .or_else(|| {
+                    raw_value
+                        .strip_prefix('\'')
+                        .and_then(|x| x.strip_suffix('\''))
+                })
+                .unwrap_or(raw_value);
+            let value = clean_text(&decode_title_entities(unquoted));
+            match attr.get(1)?.as_str().to_ascii_lowercase().as_str() {
+                "name" | "property" => key = Some(value.to_ascii_lowercase()),
+                "content" => content = Some(value),
+                _ => {}
+            }
+        }
+        if key.as_deref() == Some(wanted) {
+            if let Some(content) = content.filter(|x| !x.is_empty()) {
+                return Some(content);
+            }
+        }
+    }
+    None
+}
+
+fn title_brand(title: &str) -> Option<String> {
+    const MAX_BRAND_CHARS: usize = 32;
+    let delimiters = [" · ", " | ", " - ", " — "];
+    let (at, delimiter) = delimiters
+        .iter()
+        .filter_map(|d| title.rfind(d).map(|at| (at, *d)))
+        .max_by_key(|(at, _)| *at)?;
+    let brand = clean_text(&title[at + delimiter.len()..]);
+    if !brand.is_empty() && brand.chars().count() <= MAX_BRAND_CHARS {
+        Some(brand)
+    } else {
+        None
+    }
+}
+
 fn domain(raw: &str) -> String {
-    Url::parse(raw)
+    let host = Url::parse(raw)
         .ok()
         .and_then(|u| u.host_str().map(str::to_string))
-        .unwrap_or_else(|| raw.to_string())
+        .unwrap_or_else(|| raw.to_string());
+    host.strip_prefix("www.").unwrap_or(&host).to_string()
 }
 
 fn url_page_name(http: &dyn HttpGet, raw: &str) -> String {
     if let Ok(r) = http.get(raw) {
         if r.ok() {
-            if let Some(title) = html_title(&r.text()) {
-                return title;
+            let html = r.text();
+            if let Some(name) = meta_content(&html, "og:site_name")
+                .or_else(|| meta_content(&html, "application-name"))
+                .or_else(|| html_title(&html).and_then(|title| title_brand(&title)))
+            {
+                return name;
             }
         }
     }
