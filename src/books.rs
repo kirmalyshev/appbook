@@ -1641,7 +1641,11 @@ pub fn desktop_images(s: &Spec, dir: &Path, out: Option<&Path>) -> Vec<DesktopIm
                     let name = if first {
                         decoded.clone()
                     } else {
-                        let hash = format!("{:x}", Sha256::digest(raw.as_bytes()))[..8].to_string();
+                        let hash = Sha256::digest(raw.as_bytes())
+                            .iter()
+                            .take(4)
+                            .map(|b| format!("{b:02x}"))
+                            .collect::<String>();
                         if let Some((stem, ext)) = decoded.rsplit_once('.') {
                             format!("{stem}-{hash}.{ext}")
                         } else {
