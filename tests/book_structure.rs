@@ -218,7 +218,7 @@ const GENERIC_JS: &str = r##"(() => {
 const SECTIONS_JS: &str = r#"(() => {
   const out = {};
   let cur = "";
-  for (const el of Array.from(document.querySelector(".wrap").children)) {
+  for (const el of Array.from(((r) => ((r.open = true), r.children))(document.getElementById('research')))) {
     if (el.tagName === "H2") out[(cur = el.id)] = [];
     else if (cur) {
       for (const r of el.matches(".row") ? [el] : []) {
@@ -690,7 +690,7 @@ fn one_country_one_locale_no_compare_filter_design_still_filters() {
 }
 
 #[test]
-fn compare_in_store_set_switcher_swaps_only_app_row_and_keeps_hash() {
+fn compare_board_plus_compare_adds_a_column_per_country_and_keeps_hash() {
     let _guard = test_lock();
     let dir = mk();
     let mut s = load(&dir.path().join("appbook.yaml"));
@@ -743,20 +743,35 @@ fn compare_in_store_set_switcher_swaps_only_app_row_and_keeps_hash() {
 
     let mut br = Browser::launch();
     let page = br.open_book(dir.path(), "compare.html");
-    let read_rows = r#"(() => {
-      const box = document.querySelector('.mk-country[data-country="us"]');
-      const rows = Array.from(box.querySelectorAll('.mk-search .mk-row')).filter((r) => !r.hidden).map((r) => ({
-        you: r.classList.contains('mk-you'),
-        name: r.querySelector('.mk-tx b').textContent,
-        imgs: Array.from(r.querySelectorAll('.mk-shots img')).map((i) => i.getAttribute('src')),
+    let read = r#"(() => {
+      const box = document.querySelector('details[data-cc="us"]');
+      const cols = Array.from(box.querySelectorAll('.col')).filter((c) => !c.hidden).map((c) => ({
+        set: c.dataset.col,
+        rows: Array.from(c.querySelectorAll('.mk-search .mk-row')).map((r) => ({
+          you: r.classList.contains('mk-you'),
+          name: r.querySelector('.mk-tx b').textContent,
+          imgs: Array.from(r.querySelectorAll('.mk-shots img')).map((i) => i.getAttribute('src')),
+        })),
+        prod: Array.from(c.querySelectorAll('.mk-product .mk-strip img')).map((i) => i.getAttribute('src')),
       }));
-      const prod = Array.from(box.querySelectorAll('.mk-product .mk-strip')).filter((s) => !s.hidden)
-        .flatMap((s) => Array.from(s.querySelectorAll('img')).map((i) => i.getAttribute('src')));
-      return { rows, prod, hash: location.hash };
+      const btn = document.querySelector('[data-cmp="draft-b"]').textContent;
+      return { cols, btn, hash: location.hash };
     })()"#;
 
-    let before = br.eval(&page, read_rows);
-    let rows_a = before["rows"].as_array().unwrap();
+    let before = br.eval(&page, read);
+    let shown = br.eval(
+        &page,
+        "Array.from(document.querySelectorAll('details.cc')).filter((d) => d.checkVisibility()).length",
+    );
+    assert_eq!(
+        shown,
+        json!(3),
+        "every market country keeps its section visible"
+    );
+    let cols = before["cols"].as_array().unwrap();
+    assert_eq!(cols.len(), 1, "default: the first draft only: {before}");
+    assert_eq!(cols[0]["set"], json!("draft-a"));
+    let rows_a = cols[0]["rows"].as_array().unwrap();
     assert_eq!(rows_a.len(), 3, "app + 2 competitors: {before}");
     assert_eq!(rows_a[0]["you"], json!(true));
     assert_eq!(rows_a[0]["name"], json!("Mealmark"));
@@ -766,24 +781,36 @@ fn compare_in_store_set_switcher_swaps_only_app_row_and_keeps_hash() {
         .unwrap()
         .contains("creatives/a/"));
     assert_eq!(rows_a[1]["name"], json!("NutriFaux"));
-    assert_eq!(rows_a[1]["imgs"].as_array().unwrap().len(), 3);
     assert_eq!(rows_a[2]["name"], json!("FitFable"));
-    assert_eq!(rows_a[2]["imgs"].as_array().unwrap().len(), 3);
+    assert_eq!(before["btn"], json!("+ Compare"));
 
-    br.pick(&page, "set", "draft-b");
-    let after = br.eval(&page, read_rows);
-    let rows_b = after["rows"].as_array().unwrap();
-    assert_eq!(rows_b.len(), 3);
-    assert!(rows_b[0]["imgs"][0]
+    br.eval(
+        &page,
+        "document.querySelector('[data-cmp=\"draft-b\"]').click()",
+    );
+    let after = br.eval(&page, read);
+    let cols_b = after["cols"].as_array().unwrap();
+    assert_eq!(cols_b.len(), 2, "+ Compare adds a column: {after}");
+    assert_eq!(cols_b[1]["set"], json!("draft-b"));
+    assert!(cols_b[1]["rows"][0]["imgs"][0]
         .as_str()
         .unwrap()
         .contains("creatives/b/"));
-    assert_eq!(rows_b[1], rows_a[1], "competitor 1 row must not change");
-    assert_eq!(rows_b[2], rows_a[2], "competitor 2 row must not change");
-    assert!(after["prod"][0].as_str().unwrap().contains("creatives/b/"));
+    assert_eq!(
+        cols_b[1]["rows"][1], rows_a[1],
+        "competitor rows must not change"
+    );
+    assert!(cols_b[1]["prod"][0]
+        .as_str()
+        .unwrap()
+        .contains("creatives/b/"));
+    assert_eq!(after["btn"], json!("✓ In compare"));
     assert!(
-        after["hash"].as_str().unwrap_or("").contains("set=draft-b"),
-        "hash should persist set: {}",
+        after["hash"]
+            .as_str()
+            .unwrap_or("")
+            .contains("cmp=draft-a,draft-b"),
+        "hash keeps the compare set: {}",
         after["hash"]
     );
 }

@@ -500,11 +500,10 @@ fn filter(name: &str, label: &str, opts: &[(String, String)], on: &str) -> Strin
     format!("<form class=\"flt\" data-flt=\"{name}\">{label}: {inputs}</form><script>(function(){{var f=document.querySelector('[data-flt=\"{name}\"]');function go(){{var v=f.querySelector(\":checked\").value;document.querySelectorAll(\"[data-{name}]\").forEach(function(x){{x.hidden=v!==\"\"&&(x.dataset.over!==undefined?(\" \"+x.dataset.over+\" \").indexOf(\" \"+v+\" \")>=0:x.dataset.{name}!==v)}})}}f.addEventListener(\"change\",go);document.addEventListener(\"DOMContentLoaded\",go)}})()</script>")
 }
 
-const CSS: &str = r#":root{--bg:#FFFFFF;--surface:#fff;--ink:#171717;--muted:#6B7280;--hair:#E5E5E5;--accent:#404040;--s:.46}
-@media (prefers-color-scheme:dark){:root{--bg:#101214;--surface:#191C1F;--ink:#F2F2EF;--muted:#A4A8AD;--hair:#2A2E33;--accent:#D4D4D4;color-scheme:dark}}
+const CSS: &str = r#":root{--bg:#151515;--surface:#202020;--ink:#E9E9E9;--muted:#AAAAAA;--hair:#2A2A2A;--accent:#99FFDD;--s:.46;color-scheme:dark}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:400 15px/1.5 system-ui,sans-serif}
-.wrap{max-width:1240px;margin:0 auto;padding:28px 16px 80px}h1{font-size:30px;letter-spacing:-.02em;margin:0}
-.lede,.note{color:var(--muted);max-width:75ch}.nav{position:sticky;top:0;z-index:5;background:var(--bg);display:flex;flex-wrap:wrap;gap:6px 16px;padding:12px 0;border-bottom:1px solid var(--hair);font-size:13px;font-weight:600}
+.wrap{padding:0 32px 60px}h1{font-size:22px;margin:22px 0 4px}
+.lede,.note{color:var(--muted);max-width:75ch}.nav{position:sticky;top:0;z-index:9;background:#151515ee;display:flex;flex-wrap:wrap;gap:6px 18px;padding:14px 0;border-bottom:1px solid #333;font-weight:600}
 .nav a{color:var(--accent);text-decoration:none}h2{font-size:22px;margin:40px 0 4px;padding-top:8px;border-top:1px solid var(--hair)}h3{font-size:14px;margin:22px 0 0}h4{font-size:13px;margin:12px 0 0;color:var(--muted)}
 .fs{display:flex;gap:16px;flex-wrap:wrap;margin-top:12px;align-items:flex-start}figure{margin:0}figcaption{margin-top:6px;font-size:12px;color:var(--muted);max-width:200px;overflow-wrap:anywhere}
 .strip{display:flex;gap:10px;overflow-x:auto;padding-bottom:6px;margin-top:8px}.strip img{height:360px;border-radius:12px;border:1px solid var(--hair);display:block}.strip a{flex:none}
@@ -564,6 +563,14 @@ td img.icon{width:56px;height:56px;border-radius:13px;border:1px solid var(--hai
 .dev .mk-strip .mk-slice{width:138px;height:300px;flex:none;overflow:hidden;border-radius:13px;border:1px solid #e5e5ea;position:relative;display:block}
 .dev .mk-slice img{position:absolute;top:0;left:calc(var(--i) * -100%);width:calc(var(--n) * 100%);height:100%;max-width:none;object-fit:cover;border:0;border-radius:0;display:block}
 .mk-off{margin-top:10px;font-size:13px}
+details.s{margin:20px 0}details.s>summary{cursor:pointer;list-style:none;display:flex;align-items:center;gap:12px}details.s>summary::-webkit-details-marker{display:none}details.s>summary::before{content:'\25B8';color:var(--accent);width:14px}details.s[open]>summary::before{content:'\25BE'}details.s>summary h2{font-size:19px;margin:8px 0;padding:0;border:0;color:#fff}
+#research h2{font-size:17px}h3{color:var(--accent)}p.n{color:var(--muted);max-width:960px}.n code,.note code{color:var(--ink)}button,code{font:inherit}
+.c{border:1px solid var(--hair);border-radius:12px;padding:10px 12px;min-width:0}.cap{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px}.cap h3{margin:0;font-size:15px}
+.strip1{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;align-items:start}.strip1>.top{grid-column:1/-1}
+.pano{display:flex;overflow-x:auto;border-radius:10px;margin-top:6px}.pano a{flex:none}.pano img{height:260px;width:auto;display:block}.strip1>.top .pano img{height:420px}
+.cmpb{background:#242424;color:var(--accent);border:1px solid #3a3a3a;border-radius:8px;padding:3px 10px;font-weight:600;cursor:pointer;margin-left:auto}
+.tag{padding:2px 12px;border-radius:20px;font-weight:700;text-transform:uppercase;font-size:11px;background:#333;color:#ddd}.tag.cur{background:#3a3a3a;color:#ddd;margin-left:auto}.cap>.tag:first-child{margin-left:0}.tag.draft{background:#1f6b3a;color:#fff}
+.row2{display:flex;gap:26px;margin-top:14px;align-items:flex-start;flex-wrap:wrap}.row2 .mk{margin-top:0}
 [hidden]{display:none!important}.flt{display:flex;gap:14px;flex-wrap:wrap;margin-top:12px;font-size:13px;font-weight:600}.flt label{cursor:pointer}"#;
 
 fn page(title: &str, nav: &[(&str, &str)], body: String) -> String {
@@ -988,6 +995,9 @@ struct CreativeSet {
     id: String,
     name: String,
     ad: bool,
+    live: bool,
+    final_set: bool,
+    note: String,
     frames_by_cc: HashMap<String, Vec<MockFrame>>,
 }
 
@@ -1212,7 +1222,7 @@ fn resolve_store_sets(
         .cloned()
         .unwrap_or_default();
     let mut raw_sets: Vec<(String, bool, HashMap<String, Vec<MockFrame>>)> = Vec::new();
-    let has_declared_live = declared.iter().any(|st| {
+    let is_live = |st: &Value| {
         let name = opt_string(prop(Some(st), "name")).unwrap_or_default();
         let frames = prop(Some(st), "frames");
         name.eq_ignore_ascii_case("live")
@@ -1221,8 +1231,10 @@ fn resolve_store_sets(
                 .and_then(Value::as_str)
                 .map(|x| x.trim().eq_ignore_ascii_case("live"))
                 .unwrap_or(false)
-    });
-    if has_live && !has_declared_live {
+    };
+    let has_declared_live = declared.iter().any(is_live);
+    let auto_live = has_live && !has_declared_live;
+    if auto_live {
         let mut by_cc = HashMap::new();
         for cc in ccs {
             by_cc.insert(
@@ -1278,6 +1290,15 @@ fn resolve_store_sets(
         .into_iter()
         .enumerate()
         .map(|(i, (name, ad, frames_by_cc))| {
+            let decl = i
+                .checked_sub(usize::from(auto_live))
+                .and_then(|j| declared.get(j));
+            let live = decl.map_or(auto_live && i == 0, is_live);
+            let final_set = decl
+                .and_then(|d| prop(Some(d), "final"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let note = opt_string(decl.and_then(|d| prop(Some(d), "note"))).unwrap_or_default();
             let base = slug(&name);
             let base = if base.is_empty() {
                 format!("set-{}", i + 1)
@@ -1294,6 +1315,9 @@ fn resolve_store_sets(
                 id,
                 name,
                 ad,
+                live,
+                final_set,
+                note,
                 frames_by_cc,
             }
         })
@@ -1391,200 +1415,231 @@ fn mock_frames_html(
         .join("")
 }
 
-fn set_switcher_html(sets: &[CreativeSet]) -> String {
-    if sets.len() < 2 {
-        return String::new();
+fn country_name(cc: &str) -> &'static str {
+    match cc.to_ascii_uppercase().as_str() {
+        "US" => "United States",
+        "GB" => "United Kingdom",
+        "DE" => "Germany",
+        "AT" => "Austria",
+        "CH" => "Switzerland",
+        "FR" => "France",
+        "ES" => "Spain",
+        "IT" => "Italy",
+        "NL" => "Netherlands",
+        "CA" => "Canada",
+        "AU" => "Australia",
+        "NZ" => "New Zealand",
+        "MY" => "Malaysia",
+        "BR" => "Brazil",
+        "MX" => "Mexico",
+        "JP" => "Japan",
+        "KR" => "South Korea",
+        "IN" => "India",
+        "ID" => "Indonesia",
+        "RU" => "Russia",
+        _ => "",
     }
-    let inputs = sets
-        .iter()
-        .enumerate()
-        .map(|(i, st)| {
-            format!(
-                "<label><input type=\"radio\" name=\"set\" value=\"{}\"{}> {}</label>",
-                e(&st.id),
-                if i == 0 { " checked" } else { "" },
-                e(&st.name)
-            )
-        })
-        .join("");
-    format!(
-        "<form class=\"flt\" data-flt=\"set\">Creative set: {inputs}</form><script>(function(){{var f=document.querySelector('[data-flt=\"set\"]');if(!f)return;function val(n){{var c=document.querySelector('input[name=\"'+n+'\"]:checked');return c?c.value:null}}function apply(){{var v=val('set');document.querySelectorAll('[data-set]').forEach(function(x){{x.hidden=x.dataset.set!==v}})}}function writeHash(){{var p=new URLSearchParams();var c=val('country');if(c!==null)p.set('country',c);var s=val('set');if(s!==null)p.set('set',s);history.replaceState(null,'','#'+p.toString())}}function fromHash(){{var h=location.hash.slice(1);if(h&&h.indexOf('=')>=0){{var p=new URLSearchParams(h);var s=p.get('set');if(s){{var el=f.querySelector('input[value=\"'+CSS.escape(s)+'\"]');if(el)el.checked=true}}var c=p.get('country');if(c!==null){{var cf=document.querySelector('[data-flt=\"country\"]');if(cf){{var ce=cf.querySelector('input[value=\"'+CSS.escape(c)+'\"]');if(ce){{ce.checked=true;cf.dispatchEvent(new Event('change'))}}}}}}}}apply()}}f.addEventListener('change',function(){{apply();writeHash()}});var cf=document.querySelector('[data-flt=\"country\"]');if(cf)cf.addEventListener('change',writeHash);addEventListener('hashchange',fromHash);document.addEventListener('DOMContentLoaded',fromHash);fromHash()}})()</script>"
-    )
 }
 
-fn in_store_section(
+fn query_for(s: &Spec, cc: &str, fallback: &str) -> String {
+    let kw = get(s, "app.keywords");
+    let picked = match kw.and_then(Value::as_mapping) {
+        Some(m) => m
+            .iter()
+            .find(|(k, _)| value_string(k).eq_ignore_ascii_case(cc))
+            .map(|(_, v)| string_list(Some(v)))
+            .unwrap_or_default(),
+        None => string_list(kw),
+    };
+    picked
+        .into_iter()
+        .find(|x| !x.trim().is_empty())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+struct Mock<'a> {
+    app_name: String,
+    subtitle: String,
+    category: String,
+    you: bool,
+    comps: Vec<&'a Value>,
+    primary: String,
+}
+
+fn search_competitors<'a>(s: &Spec, dir: &Path, m: &Mock<'a>, cc: &str) -> Vec<&'a Value> {
+    let name = |c: &Value| opt_string(prop(Some(c), "name")).unwrap_or_default();
+    let listed = string_list(get(s, "app.store.search"));
+    let mut picked: Vec<&Value> = if listed.is_empty() {
+        let mut v = m.comps.clone();
+        v.sort_by_key(|c| {
+            std::cmp::Reverse(
+                store_meta_with_fallback(dir, &name(c), cc, &m.primary)
+                    .and_then(|(_, x)| x.ratings)
+                    .unwrap_or(0),
+            )
+        });
+        v
+    } else {
+        listed
+            .iter()
+            .filter_map(|n| {
+                m.comps
+                    .iter()
+                    .copied()
+                    .find(|c| name(c).eq_ignore_ascii_case(n))
+            })
+            .collect()
+    };
+    picked.truncate(MAX_MOCK_COMPETITORS);
+    picked
+}
+
+fn store_phones(
     s: &Spec,
     dir: &Path,
     out: &Path,
-    you: Option<&Value>,
-    cs: &[Value],
-    ccs: &[String],
+    m: &Mock,
+    cc: &str,
+    st: &CreativeSet,
+    query: &str,
+) -> String {
+    let primary = m.primary.as_str();
+    let app_meta = store_meta_with_fallback(dir, &m.app_name, cc, primary);
+    let display_name = app_meta
+        .as_ref()
+        .map(|(_, x)| x.name.as_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or(m.app_name.as_str());
+    let genre = app_meta
+        .as_ref()
+        .and_then(|(_, x)| x.genre.as_deref())
+        .filter(|g| !g.is_empty())
+        .unwrap_or(m.category.as_str());
+    let app_icon = resolve_app_icon(s, dir, &m.app_name, cc, primary);
+    let frames = st.frames_by_cc.get(cc).map(Vec::as_slice).unwrap_or(&[]);
+    let own_row = if m.you {
+        format!(
+            "<div class=\"mk-row mk-you{}\"><div class=\"mk-app\">{}<div class=\"mk-tx\"><b>{}</b><span>{}</span></div><div><div class=\"mk-get\">GET</div>{}</div></div><div class=\"mk-shots\">{}</div></div>",
+            if st.ad { " ad" } else { "" },
+            mock_icon_html(out, app_icon.as_deref(), display_name, false),
+            e(display_name),
+            e(&m.subtitle),
+            if st.ad { "<div class=\"mk-adt\">Ad</div>" } else { "" },
+            mock_frames_html(out, frames, display_name, Some(3)),
+        )
+    } else {
+        String::new()
+    };
+    let comp_rows = search_competitors(s, dir, m, cc)
+        .into_iter()
+        .map(|c| {
+            let cname = opt_string(prop(Some(c), "name")).unwrap_or_default();
+            let meta_pair = store_meta_with_fallback(dir, &cname, cc, primary);
+            let title = meta_pair
+                .as_ref()
+                .map(|(_, x)| x.name.as_str())
+                .filter(|n| !n.is_empty())
+                .unwrap_or(cname.as_str());
+            let sub = meta_pair
+                .as_ref()
+                .and_then(|(_, x)| x.genre.as_deref().or(x.seller.as_deref()))
+                .unwrap_or("");
+            let icon_path = meta_pair.as_ref().and_then(|(mcc, x)| {
+                x.icon
+                    .as_ref()
+                    .map(|ic| store_dir(dir).join(slug(&cname)).join(mcc).join(ic))
+                    .filter(|p| p.is_file())
+            });
+            let shots = expand_slices(live_store_screenshots(dir, &cname, cc, primary), 1);
+            format!(
+                "<div class=\"mk-row mk-comp\"><div class=\"mk-app\">{}<div class=\"mk-tx\"><b>{}</b><span>{}</span></div><div><div class=\"mk-get\">GET</div></div></div><div class=\"mk-shots\">{}</div></div>",
+                mock_icon_html(out, icon_path.as_deref(), title, false),
+                e(title),
+                e(sub),
+                mock_frames_html(out, &shots, title, Some(3)),
+            )
+        })
+        .join("");
+    let product = if m.you {
+        format!(
+            "<div class=\"dev mk-product\"><div class=\"mk-notch\"></div><div class=\"mk-top\">Product page</div><div class=\"mk-body\"><div class=\"mk-pp\"><div class=\"mk-hd\">{}<div><b>{}</b><span>{}</span><div class=\"mk-get\">GET</div></div></div><div class=\"mk-pv\">Preview</div><div class=\"mk-strip\">{}</div><div class=\"mk-more\">{}</div></div></div></div>",
+            mock_icon_html(out, app_icon.as_deref(), display_name, true),
+            e(display_name),
+            e(&m.subtitle),
+            mock_frames_html(out, frames, display_name, None),
+            e(genre),
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "<div class=\"mk\"><div class=\"dev mk-search\"><div class=\"mk-notch\"></div><div class=\"mk-top\">Search · {}</div><div class=\"mk-body\">{own_row}{comp_rows}</div></div>{product}</div>",
+        e(query)
+    )
+}
+
+fn pano_html(out: &Path, frames: &[MockFrame], alt: &str) -> String {
+    let mut seen: Vec<&Path> = Vec::new();
+    let imgs = frames
+        .iter()
+        .filter(|f| {
+            let new = !seen.contains(&f.file.as_path());
+            if new {
+                seen.push(&f.file);
+            }
+            new
+        })
+        .map(|f| {
+            let r = e(rel_media(out, &f.file));
+            format!("<a href=\"{r}\" target=\"_blank\"><img src=\"{r}\" loading=\"lazy\" alt=\"{}\"></a>", e(alt))
+        })
+        .join("");
+    if imgs.is_empty() {
+        "<p class=\"none\">No frames yet.</p>".into()
+    } else {
+        format!("<div class=\"pano\">{imgs}</div>")
+    }
+}
+
+fn sets_board(
+    out: &Path,
+    sets: &[CreativeSet],
+    top: usize,
+    current: Option<usize>,
     primary: &str,
 ) -> String {
-    let app_name = opt_string(get(s, "app.name")).unwrap_or_else(|| "Your app".into());
-    let query = string_list(get(s, "app.keywords"))
-        .into_iter()
-        .find(|x| !x.trim().is_empty())
-        .unwrap_or_else(|| app_name.clone());
-    let app_subtitle = opt_string(get(s, "app.subtitle"))
-        .or_else(|| opt_string(get(s, "app.pitch")))
-        .or_else(|| opt_string(get(s, "market.category")))
-        .unwrap_or_default();
-    let category = opt_string(get(s, "market.category")).unwrap_or_default();
-    let on_store_comps: Vec<&Value> = cs
-        .iter()
-        .filter(|c| !not_on_store(c))
-        .take(MAX_MOCK_COMPETITORS)
-        .collect();
-    let off_store_names: Vec<String> = cs
-        .iter()
-        .filter(|c| not_on_store(c))
-        .filter_map(|c| opt_string(prop(Some(c), "name")))
-        .filter(|n| !n.is_empty())
-        .collect();
-    if you.is_none() && on_store_comps.is_empty() {
-        let off = if off_store_names.is_empty() {
-            String::new()
+    let card = |i: usize, st: &CreativeSet| {
+        let frames = st
+            .frames_by_cc
+            .get(primary)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let action = if Some(i) == current {
+            "<span class=\"tag cur\">current</span>".to_string()
         } else {
             format!(
-                "<p class=\"note mk-off\">Not on the App Store: {}.</p>",
-                e(off_store_names.join(", "))
+                "<button class=\"cmpb\" data-cmp=\"{}\">+ Compare</button>",
+                e(&st.id)
             )
         };
-        return format!("<p class=\"none\">No App Store creatives yet.</p>{off}");
+        format!(
+            "<div class=\"c{}\" data-set=\"{}\"><div class=\"cap\"><h3>{}</h3>{}{action}</div>{}{}</div>",
+            if i == top { " top" } else { "" },
+            e(&st.id),
+            e(&st.name),
+            if st.ad { "<span class=\"tag\">ad</span>" } else { "" },
+            if st.note.is_empty() { String::new() } else { format!("<p class=\"n\">{}</p>", e(&st.note)) },
+            pano_html(out, frames, &st.name),
+        )
+    };
+    let mut html = card(top, &sets[top]);
+    for (i, st) in sets.iter().enumerate().filter(|(i, _)| *i != top) {
+        html.push_str(&card(i, st));
     }
-    let sets = resolve_store_sets(s, dir, &app_name, ccs, primary);
-    let mut html = set_switcher_html(&sets);
-    for cc in ccs {
-        let app_meta = store_meta_with_fallback(dir, &app_name, cc, primary);
-        let display_name = app_meta
-            .as_ref()
-            .map(|(_, m)| m.name.as_str())
-            .filter(|n| !n.is_empty())
-            .unwrap_or(app_name.as_str());
-        let genre = app_meta
-            .as_ref()
-            .and_then(|(_, m)| m.genre.as_deref())
-            .filter(|g| !g.is_empty())
-            .unwrap_or(category.as_str());
-        let app_icon = resolve_app_icon(s, dir, &app_name, cc, primary);
-        let own_rows = if you.is_some() {
-            sets.iter()
-                .enumerate()
-                .map(|(si, st)| {
-                    let frames = st.frames_by_cc.get(cc).map(Vec::as_slice).unwrap_or(&[]);
-                    let ad_cls = if st.ad { " ad" } else { "" };
-                    let ad_tag = if st.ad {
-                        "<div class=\"mk-adt\">Ad</div>"
-                    } else {
-                        ""
-                    };
-                    let hidden_attr = if sets.len() > 1 && si > 0 {
-                        " hidden"
-                    } else {
-                        ""
-                    };
-                    let set_attr = if sets.len() > 1 {
-                        format!(" data-set=\"{}\"", e(&st.id))
-                    } else {
-                        String::new()
-                    };
-                    format!(
-                        "<div class=\"mk-row mk-you{ad_cls}\"{set_attr}{hidden_attr}><div class=\"mk-app\">{}<div class=\"mk-tx\"><b>{}</b><span>{}</span></div><div><div class=\"mk-get\">GET</div>{ad_tag}</div></div><div class=\"mk-shots\">{}</div></div>",
-                        mock_icon_html(out, app_icon.as_deref(), display_name, false),
-                        e(display_name),
-                        e(&app_subtitle),
-                        mock_frames_html(out, frames, display_name, Some(3)),
-                    )
-                })
-                .join("")
-        } else {
-            String::new()
-        };
-        let comp_rows = on_store_comps
-            .iter()
-            .map(|c| {
-                let cname = opt_string(prop(Some(c), "name")).unwrap_or_default();
-                let meta_pair = store_meta_with_fallback(dir, &cname, cc, primary);
-                let title = meta_pair
-                    .as_ref()
-                    .map(|(_, m)| m.name.as_str())
-                    .filter(|n| !n.is_empty())
-                    .unwrap_or(cname.as_str());
-                let sub = meta_pair
-                    .as_ref()
-                    .and_then(|(_, m)| m.genre.as_deref().or(m.seller.as_deref()))
-                    .unwrap_or("");
-                let icon_path = meta_pair.as_ref().and_then(|(mcc, m)| {
-                    m.icon
-                        .as_ref()
-                        .map(|ic| store_dir(dir).join(slug(&cname)).join(mcc).join(ic))
-                        .filter(|p| p.is_file())
-                });
-                let shot_files = live_store_screenshots(dir, &cname, cc, primary);
-                let frames = expand_slices(shot_files, 1);
-                format!(
-                    "<div class=\"mk-row mk-comp\"><div class=\"mk-app\">{}<div class=\"mk-tx\"><b>{}</b><span>{}</span></div><div><div class=\"mk-get\">GET</div></div></div><div class=\"mk-shots\">{}</div></div>",
-                    mock_icon_html(out, icon_path.as_deref(), title, false),
-                    e(title),
-                    e(sub),
-                    mock_frames_html(out, &frames, title, Some(3)),
-                )
-            })
-            .join("");
-        let pp_strips = sets
-            .iter()
-            .enumerate()
-            .map(|(si, st)| {
-                let frames = st.frames_by_cc.get(cc).map(Vec::as_slice).unwrap_or(&[]);
-                let hidden_attr = if sets.len() > 1 && si > 0 {
-                    " hidden"
-                } else {
-                    ""
-                };
-                let set_attr = if sets.len() > 1 {
-                    format!(" data-set=\"{}\"", e(&st.id))
-                } else {
-                    String::new()
-                };
-                format!(
-                    "<div class=\"mk-strip\"{set_attr}{hidden_attr}>{}</div>",
-                    mock_frames_html(out, frames, display_name, None)
-                )
-            })
-            .join("");
-        let cc_suffix = if ccs.len() > 1 {
-            format!(" · {}", e(cc.to_uppercase()))
-        } else {
-            String::new()
-        };
-        let product_phone = if you.is_some() {
-            format!(
-                "<div class=\"dev mk-product\"><div class=\"mk-notch\"></div><div class=\"mk-top\">Product page{cc_suffix}</div><div class=\"mk-body\"><div class=\"mk-pp\"><div class=\"mk-hd\">{}<div><b>{}</b><span>{}</span><div class=\"mk-get\">GET</div></div></div><div class=\"mk-pv\">Preview</div>{pp_strips}<div class=\"mk-more\">{}</div></div></div></div>",
-                mock_icon_html(out, app_icon.as_deref(), display_name, true),
-                e(display_name),
-                e(&app_subtitle),
-                e(genre),
-            )
-        } else {
-            String::new()
-        };
-        let off = if off_store_names.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "<p class=\"note mk-off\">Not on the App Store: {}.</p>",
-                e(off_store_names.join(", "))
-            )
-        };
-        html.push_str(&format!(
-            "<div class=\"mk-country\" data-country=\"{}\"><div class=\"mk\"><div class=\"dev mk-search\"><div class=\"mk-notch\"></div><div class=\"mk-top\">Search · {}{cc_suffix}</div><div class=\"mk-body\">{own_rows}{comp_rows}</div></div>{product_phone}</div>{off}</div>",
-            e(cc),
-            e(&query),
-        ));
-    }
-    html
+    format!("<div class=\"strip1\">{html}</div>")
 }
+
+const BOARD_SCRIPT: &str = r#"<script>(function(){var on;function rd(){var h=location.hash.slice(1),v=h.indexOf('cmp=')>=0?new URLSearchParams(h).get('cmp'):null;on=new Set(v!==null?v.split(',').filter(Boolean):(DEF?[DEF]:[]))}function ap(){document.querySelectorAll('[data-col]').forEach(function(c){c.hidden=!on.has(c.dataset.col)});document.querySelectorAll('[data-cmp]').forEach(function(b){b.textContent=on.has(b.dataset.cmp)?'✓ In compare':'+ Compare'})}document.addEventListener('click',function(ev){var b=ev.target.closest('[data-cmp]');if(!b)return;var id=b.dataset.cmp;if(on.has(id))on.delete(id);else on.add(id);history.replaceState(null,'','#cmp='+Array.from(on).join(','));ap()});addEventListener('hashchange',function(){if(location.hash.indexOf('cmp=')>=0){rd();ap()}});rd();ap()})()</script>"#;
 
 pub fn compare_book(s: &Spec, dir: &Path) -> String {
     let out = book_dir(dir);
@@ -1669,6 +1724,87 @@ pub fn compare_book(s: &Spec, dir: &Path) -> String {
     if let Some(warning) = thin_competitor_warning(s, dir) {
         body.push_str(&format!("<p class=\"note thin\">{}</p>", e(warning)));
     }
+    let app_name = opt_string(get(s, "app.name")).unwrap_or_else(|| "Your app".into());
+    let mk = Mock {
+        subtitle: opt_string(get(s, "app.subtitle"))
+            .or_else(|| opt_string(get(s, "app.pitch")))
+            .or_else(|| opt_string(get(s, "market.category")))
+            .unwrap_or_default(),
+        category: opt_string(get(s, "market.category")).unwrap_or_default(),
+        you: you.is_some(),
+        comps: cs.iter().filter(|c| !not_on_store(c)).collect(),
+        primary: primary.clone(),
+        app_name: app_name.clone(),
+    };
+    let off_store: Vec<String> = cs
+        .iter()
+        .filter(|c| not_on_store(c))
+        .filter_map(|c| opt_string(prop(Some(c), "name")))
+        .filter(|n| !n.is_empty())
+        .collect();
+    let off_note = if off_store.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<p class=\"n mk-off\">Not on the App Store: {}.</p>",
+            e(off_store.join(", "))
+        )
+    };
+    let sets = resolve_store_sets(s, dir, &app_name, &ccs, &primary);
+    let current = sets.iter().position(|x| x.live);
+    let top = sets.iter().position(|x| x.final_set).unwrap_or(0);
+    let default_draft = sets
+        .iter()
+        .enumerate()
+        .find(|(i, _)| Some(*i) != current)
+        .map(|(_, x)| x.id.clone())
+        .unwrap_or_default();
+    body.push_str(&format!(
+        "<details class=\"s\" id=\"sets\" open><summary><h2>Creative sets</h2></summary><p class=\"n\">Every set in <code>app.store.sets</code>, frames as one strip; <b>+ Compare</b> adds a set as a column in each country below.</p>{}</details>",
+        sets_board(&out, &sets, top, current, &primary)
+    ));
+    let mut country_nav = Vec::new();
+    for cc in &ccs {
+        let query = query_for(s, cc, &app_name);
+        let name = country_name(cc);
+        let head = if name.is_empty() {
+            format!("{} — {query}", cc.to_uppercase())
+        } else {
+            format!("{} · {name} — {query}", cc.to_uppercase())
+        };
+        let mut cols = String::new();
+        for (i, st) in sets.iter().enumerate() {
+            let is_cur = Some(i) == current;
+            let col_attr = if is_cur {
+                String::new()
+            } else {
+                format!(
+                    " data-col=\"{}\"{}",
+                    e(&st.id),
+                    if st.id == default_draft {
+                        ""
+                    } else {
+                        " hidden"
+                    }
+                )
+            };
+            cols.push_str(&format!(
+                "<div class=\"c col{}\"{col_attr}><div class=\"cap\"><span class=\"tag {}\">{}</span><h3>{}</h3></div>{}</div>",
+                if is_cur { " cur" } else { "" },
+                if is_cur { "cur" } else { "draft" },
+                if is_cur { "current" } else { "draft" },
+                e(&st.name),
+                store_phones(s, dir, &out, &mk, cc, st, &query),
+            ));
+        }
+        body.push_str(&format!(
+            "<details class=\"s cc\" id=\"cc-{0}\" data-cc=\"{0}\" open><summary><h2>{1}</h2></summary><div class=\"row2\">{cols}</div>{off_note}</details>",
+            e(cc),
+            e(&head)
+        ));
+        country_nav.push((format!("cc-{cc}"), cc.to_uppercase()));
+    }
+    body.push_str("<details class=\"s\" id=\"research\"><summary><h2>Research</h2></summary>");
     body.push_str(&filter(
         "country",
         "Country",
@@ -1680,16 +1816,6 @@ pub fn compare_book(s: &Spec, dir: &Path) -> String {
     body.push_str("<h2 id=\"glance\">At a glance</h2><table><tr><th></th><th>App</th><th>Rating</th><th>Store price</th><th>Prices seen</th><th>Claims</th></tr>");
     body.push_str(&rows);
     body.push_str("</table>");
-    body.push_str("<h2 id=\"in-store\">In the store</h2><p class=\"note\">Our store creatives inside an App Store search-results and product-page mock beside competitors; set <code>app.store.sets</code> in appbook.yaml to compare drafts against Live.</p>");
-    body.push_str(&in_store_section(
-        s,
-        dir,
-        &out,
-        you.as_ref(),
-        &cs,
-        &ccs,
-        &primary,
-    ));
     body.push_str(&format!("<h2 id=\"store\">Store screenshots</h2><p class=\"note\">The App Store listing in {}, from <code>appbook fetch</code> (first {MAX_STORE_SCREENSHOTS} per product); the table above reads {}.</p>", e(ccs.iter().map(|c| c.to_uppercase()).collect::<Vec<_>>().join(", ")), e(primary.to_uppercase())));
     for (i, c) in glance.iter().enumerate() {
         let is_you = i == 0 && you.is_some();
@@ -1800,19 +1926,14 @@ pub fn compare_book(s: &Spec, dir: &Path) -> String {
             }
         ));
     }
-    let mut nav: Vec<(String, String)> = vec![
-        ("glance".into(), "At a glance".into()),
-        ("in-store".into(), "In the store".into()),
-        ("store".into(), "Store".into()),
-        ("reviews".into(), "Reviews".into()),
-        ("creatives".into(), "Creatives".into()),
-        ("landing-desktop".into(), "Landing (1280)".into()),
-        ("landing-mobile".into(), "Landing (390)".into()),
-    ];
-    for t in &ts {
-        nav.push((format!("t-{}", slug(t)), t.clone()));
-    }
-    nav.push(("sources".into(), "Sources".into()));
+    body.push_str("</details>");
+    body.push_str(&format!(
+        "<script>var DEF=\"{}\";</script>{BOARD_SCRIPT}",
+        e(&default_draft)
+    ));
+    let mut nav: Vec<(String, String)> = vec![("sets".into(), "Creative sets".into())];
+    nav.extend(country_nav);
+    nav.push(("research".into(), "Research".into()));
     nav.push(("design.html".into(), "Design book →".into()));
     let nav_refs: Vec<(&str, &str)> = nav.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
     page(
