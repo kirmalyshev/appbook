@@ -590,7 +590,10 @@ fn compare_mealmark_landing_rows_show_app_first_then_every_competitor() {
     let c = compare_book(&s, &dir);
 
     let glance_at = c.find("id=\"glance\"").expect("no glance");
-    let in_store_at = c.find("id=\"in-store\"").expect("no in-store");
+    let sets_at = c.find("id=\"sets\"").expect("no sets");
+    let cc_at = c.find("id=\"cc-us\"").expect("no country section");
+    let research_at = c.find("id=\"research\"").expect("no research");
+    let in_store_at = glance_at;
     let store_at = c.find("id=\"store\"").expect("no store");
     let rev_at = c.find("id=\"reviews\"").expect("no reviews");
     let cre_at = c.find("id=\"creatives\"").expect("no creatives");
@@ -598,8 +601,9 @@ fn compare_mealmark_landing_rows_show_app_first_then_every_competitor() {
         .find("id=\"landing-desktop\"")
         .expect("no landing-desktop");
     let mob_at = c.find("id=\"landing-mobile\"").expect("no landing-mobile");
-    assert!(glance_at < in_store_at);
+    assert!(sets_at < cc_at && cc_at < research_at && research_at < glance_at);
     assert!(in_store_at < store_at);
+    assert!(!c.contains("id=\"in-store\""));
     assert!(store_at < rev_at);
     assert!(rev_at < cre_at);
     assert!(cre_at < desk_at);
@@ -777,7 +781,7 @@ fn design_section_note_renders_escaped_under_h2_for_mobile_web_and_desktop() {
 }
 
 #[test]
-fn compare_in_store_mock_shows_app_first_competitors_3_frames_and_sets() {
+fn compare_board_sets_then_country_columns_current_and_drafts() {
     let t = tmp();
     let dir = t.path();
     fs::create_dir_all(dir.join("assets")).unwrap();
@@ -844,53 +848,96 @@ fn compare_in_store_mock_shows_app_first_competitors_3_frames_and_sets() {
         "app:\n  name: Mealmark\n  subtitle: Snap a plate, get macros\n  icon: assets/icon.png\n  app_store_id: '640000000'\n  keywords: [calorie counter, photo calorie]\n  store:\n    sets:\n      - name: Live\n      - name: Draft A\n        frames: creatives/store/a/*.png\n      - name: Panorama\n        frames: creatives/pano/banner.png\n        slices: 3\n        ad: true\nmarket:\n  category: Health & Fitness\n  countries: [US, DE]\ncompetitors:\n  - name: NutriFaux\n    app_store_id: '640000001'\n  - name: FitFable\n    app_store_id: '640000002'\n  - name: PlatePal\n    app_store_id: ''\n",
     );
     let c = compare_book(&s, dir);
-    let sec = section(&c, "id=\"in-store\"", "id=\"store\"");
 
-    // Set switcher radios present
-    assert!(sec.contains("data-flt=\"set\""));
-    assert!(sec.contains("<input type=\"radio\" name=\"set\" value=\"live\" checked> Live"));
-    assert!(sec.contains("<input type=\"radio\" name=\"set\" value=\"draft-a\"> Draft A"));
-    assert!(sec.contains("<input type=\"radio\" name=\"set\" value=\"panorama\"> Panorama"));
+    // Board order: creative sets, one compare section per country, then collapsed research
+    let sets = section(&c, "id=\"sets\"", "id=\"cc-us\"");
+    assert!(c.find("id=\"cc-us\"").unwrap() < c.find("id=\"cc-de\"").unwrap());
+    assert!(c.contains("<details class=\"s\" id=\"research\"><summary>"));
+    assert!(c.find("id=\"cc-de\"").unwrap() < c.find("id=\"research\"").unwrap());
+    assert!(!c.contains("data-flt=\"set\""));
 
-    // Query from app.keywords[0]
-    assert!(sec.contains("Search · calorie counter · US"));
-    assert!(sec.contains("Search · calorie counter · DE"));
+    // One card per set; Live is current, the others carry + Compare
+    assert!(sets.contains("<div class=\"c top\" data-set=\"live\">"));
+    assert!(sets.contains("<span class=\"tag cur\">current</span>"));
+    assert!(sets.contains("data-cmp=\"draft-a\""));
+    assert!(sets.contains("data-cmp=\"panorama\""));
+    assert!(!sets.contains("data-cmp=\"live\""));
+    assert_eq!(
+        sets.matches("creatives/pano/banner.png\" loading").count(),
+        1
+    );
 
-    // Split US vs DE phone blocks
-    let us_at = sec.find("data-country=\"us\"").expect("no us block");
-    let de_at = sec.find("data-country=\"de\"").expect("no de block");
-    let us = &sec[us_at..de_at];
-    let de = &sec[de_at..];
+    // Query from app.keywords[0], country name in the head
+    assert!(c.contains("<h2>US · United States — calorie counter</h2>"));
+    assert!(c.contains("<h2>DE · Germany — calorie counter</h2>"));
 
-    // Inside US search phone: app row first, then NutriFaux, then FitFable, each capped to 3 shots
-    let us_search = section(us, "dev mk-search", "dev mk-product");
+    let us = section(&c, "id=\"cc-us\"", "id=\"cc-de\"");
+    let de = section(&c, "id=\"cc-de\"", "id=\"research\"");
+
+    // CURRENT column + Draft A shown by default, Panorama hidden until + Compare
+    assert!(us.contains("<div class=\"c col cur\">"));
+    assert!(us.contains("<div class=\"c col\" data-col=\"draft-a\">"));
+    assert!(us.contains("<div class=\"c col\" data-col=\"panorama\" hidden>"));
+    assert!(c.contains("var DEF=\"draft-a\""));
+
+    // Inside the current search phone: app row first, then NutriFaux, then FitFable, 3 shots each
+    let cur = section(us, "c col cur", "data-col=\"draft-a\"");
+    let us_search = section(cur, "dev mk-search", "dev mk-product");
     let app_pos = us_search.find("mk-row mk-you").expect("no app row");
     let nf_pos = us_search.find("NutriFaux Tracker").expect("no NutriFaux");
     let ff_pos = us_search.find("FitFable Coach").expect("no FitFable");
     assert!(app_pos < nf_pos && nf_pos < ff_pos);
     assert!(!us_search.contains("PlatePal"));
     assert!(us.contains("Not on the App Store: PlatePal."));
-
-    // Live set visible by default; Draft A and Panorama hidden initially; Panorama has 3 slices + Ad
-    assert!(us_search.contains("mk-row mk-you\" data-set=\"live\""));
-    assert!(us_search.contains("mk-row mk-you\" data-set=\"draft-a\" hidden"));
-    assert!(us_search.contains("mk-row mk-you ad\" data-set=\"panorama\" hidden"));
-    assert!(us_search.contains("<div class=\"mk-adt\">Ad</div>"));
-    assert_eq!(us_search.matches("class=\"mk-slice\"").count(), 3);
     assert!(us_search.contains("../store/nutrifaux/us/03.jpg"));
     assert!(!us_search.contains("../store/nutrifaux/us/04.jpg"));
     assert!(us_search.contains("../store/fitfable/us/03.jpg"));
     assert!(!us_search.contains("../store/fitfable/us/04.jpg"));
 
-    // Product page phone has full 4-frame strip for Draft A
-    let us_prod = &us[us.find("dev mk-product").expect("no product phone")..];
-    assert!(us_prod.contains("../creatives/store/a/04.png"));
-    assert!(us_prod.contains("src=\"../assets/icon.png\""));
+    // Panorama column: 3 slices and an Ad-tinted row
+    let pano = &us[us.find("data-col=\"panorama\"").unwrap()..];
+    let pano_search = section(pano, "dev mk-search", "dev mk-product");
+    assert!(pano_search.contains("mk-row mk-you ad"));
+    assert!(pano_search.contains("<div class=\"mk-adt\">Ad</div>"));
+    assert_eq!(pano_search.matches("class=\"mk-slice\"").count(), 3);
 
-    // DE search phone uses localized NutriFaux DE name + falls back to US for FitFable
+    // Draft A product phone has the full 4-frame strip
+    let draft = section(us, "data-col=\"draft-a\"", "data-col=\"panorama\"");
+    let prod = &draft[draft.find("dev mk-product").expect("no product phone")..];
+    assert!(prod.contains("../creatives/store/a/04.png"));
+    assert!(prod.contains("src=\"../assets/icon.png\""));
+
+    // DE uses the localized NutriFaux name and falls back to US for FitFable
     let de_search = section(de, "dev mk-search", "dev mk-product");
     assert!(de_search.contains("NutriFaux Kalorien"));
     assert!(de_search.contains("../store/nutrifaux/de/01.jpg"));
     assert!(de_search.contains("FitFable Coach"));
     assert!(de_search.contains("../store/fitfable/us/01.jpg"));
+}
+
+#[test]
+fn compare_board_final_set_on_top_and_per_country_query_map() {
+    let t = tmp();
+    let dir = t.path();
+    for d in ["a", "b"] {
+        fs::create_dir_all(dir.join("creatives").join(d)).unwrap();
+        fs::write(dir.join("creatives").join(d).join("01.png"), "").unwrap();
+    }
+    let s = yaml(
+        "app:\n  name: Mealmark\n  keywords: {US: calorie counter, DE: kalorienzähler}\n  store:\n    sets:\n      - name: First\n        frames: creatives/a/*.png\n      - name: Chosen\n        note: The <final> pick\n        final: true\n        frames: creatives/b/*.png\nmarket:\n  countries: [US, DE]\n",
+    );
+    let c = compare_book(&s, dir);
+    let sets = section(&c, "id=\"sets\"", "id=\"cc-us\"");
+    assert!(sets.find("data-set=\"chosen\"").unwrap() < sets.find("data-set=\"first\"").unwrap());
+    assert!(sets.contains("<div class=\"c top\" data-set=\"chosen\">"));
+    assert!(
+        sets.contains("<p class=\"n\">The &#60;final&#62; pick</p>"),
+        "{sets}"
+    );
+    assert!(c.contains("<h2>US · United States — calorie counter</h2>"));
+    assert!(c.contains("<h2>DE · Germany — kalorienzähler</h2>"));
+    // no Live fetched: no CURRENT column, the first set is the default compare column
+    assert!(!c.contains("c col cur"));
+    assert!(c.contains("<div class=\"c col\" data-col=\"first\">"));
+    assert!(c.contains("<div class=\"c col\" data-col=\"chosen\" hidden>"));
 }
