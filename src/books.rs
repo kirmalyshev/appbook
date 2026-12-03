@@ -1775,7 +1775,7 @@ pub fn compare_book(s: &Spec, dir: &Path) -> String {
             ));
         }
         body.push_str(&format!(
-            "<details class=\"s cc\" id=\"cc-{0}\" data-country=\"{0}\" open><summary><h2>{1}</h2></summary><div class=\"row2\">{cols}</div>{off_note}</details>",
+            "<details class=\"s cc\" id=\"cc-{0}\" data-cc=\"{0}\" open><summary><h2>{1}</h2></summary><div class=\"row2\">{cols}</div>{off_note}</details>",
             e(cc),
             e(&head)
         ));

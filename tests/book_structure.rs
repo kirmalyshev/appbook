@@ -744,7 +744,7 @@ fn compare_board_plus_compare_adds_a_column_per_country_and_keeps_hash() {
     let mut br = Browser::launch();
     let page = br.open_book(dir.path(), "compare.html");
     let read = r#"(() => {
-      const box = document.querySelector('details[data-country="us"]');
+      const box = document.querySelector('details[data-cc="us"]');
       const cols = Array.from(box.querySelectorAll('.col')).filter((c) => !c.hidden).map((c) => ({
         set: c.dataset.col,
         rows: Array.from(c.querySelectorAll('.mk-search .mk-row')).map((r) => ({
@@ -759,6 +759,15 @@ fn compare_board_plus_compare_adds_a_column_per_country_and_keeps_hash() {
     })()"#;
 
     let before = br.eval(&page, read);
+    let shown = br.eval(
+        &page,
+        "Array.from(document.querySelectorAll('details.cc')).filter((d) => d.checkVisibility()).length",
+    );
+    assert_eq!(
+        shown,
+        json!(3),
+        "every market country keeps its section visible"
+    );
     let cols = before["cols"].as_array().unwrap();
     assert_eq!(cols.len(), 1, "default: the first draft only: {before}");
     assert_eq!(cols[0]["set"], json!("draft-a"));
