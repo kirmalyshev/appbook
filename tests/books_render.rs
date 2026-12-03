@@ -941,3 +941,41 @@ fn compare_board_final_set_on_top_and_per_country_query_map() {
     assert!(c.contains("<div class=\"c col\" data-col=\"first\">"));
     assert!(c.contains("<div class=\"c col\" data-col=\"chosen\" hidden>"));
 }
+
+#[test]
+fn compare_search_phone_ranks_competitors_by_country_rating_count_unless_listed() {
+    let t = tmp();
+    let dir = t.path();
+    for (slug, id, ratings) in [
+        ("alpha", "1", 10),
+        ("beta", "2", 9000),
+        ("gamma", "3", 500),
+        ("delta", "4", 0),
+        ("omega", "5", 70000),
+    ] {
+        let base = dir.join("store").join(slug).join("us");
+        fs::create_dir_all(&base).unwrap();
+        fs::write(
+            base.join("meta.json"),
+            serde_json::json!({ "id": id, "name": slug, "ratings": ratings, "screenshots": [] })
+                .to_string(),
+        )
+        .unwrap();
+    }
+    let comps = "competitors:\n  - {name: alpha, app_store_id: '1'}\n  - {name: beta, app_store_id: '2'}\n  - {name: gamma, app_store_id: '3'}\n  - {name: delta, app_store_id: '4'}\n  - {name: omega, app_store_id: '5'}\nmarket:\n  countries: [US]\n";
+    let order = |extra: &str| {
+        let c = compare_book(&yaml(&format!("app:\n  name: Me\n{extra}{comps}")), dir);
+        let phone = section(&c, "dev mk-search", "dev mk-product").to_string();
+        let mut hits: Vec<(usize, &str)> = ["omega", "beta", "gamma", "alpha", "delta"]
+            .iter()
+            .filter_map(|n| phone.find(&format!("<b>{n}</b>")).map(|p| (p, *n)))
+            .collect();
+        hits.sort();
+        hits.into_iter().map(|(_, n)| n).collect::<Vec<_>>()
+    };
+    assert_eq!(order(""), ["omega", "beta", "gamma", "alpha"]);
+    assert_eq!(
+        order("  store:\n    search: [delta, alpha]\n"),
+        ["delta", "alpha"]
+    );
+}

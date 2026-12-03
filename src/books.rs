@@ -1466,6 +1466,34 @@ struct Mock<'a> {
     primary: String,
 }
 
+fn search_competitors<'a>(s: &Spec, dir: &Path, m: &Mock<'a>, cc: &str) -> Vec<&'a Value> {
+    let name = |c: &Value| opt_string(prop(Some(c), "name")).unwrap_or_default();
+    let listed = string_list(get(s, "app.store.search"));
+    let mut picked: Vec<&Value> = if listed.is_empty() {
+        let mut v = m.comps.clone();
+        v.sort_by_key(|c| {
+            std::cmp::Reverse(
+                store_meta_with_fallback(dir, &name(c), cc, &m.primary)
+                    .and_then(|(_, x)| x.ratings)
+                    .unwrap_or(0),
+            )
+        });
+        v
+    } else {
+        listed
+            .iter()
+            .filter_map(|n| {
+                m.comps
+                    .iter()
+                    .copied()
+                    .find(|c| name(c).eq_ignore_ascii_case(n))
+            })
+            .collect()
+    };
+    picked.truncate(MAX_MOCK_COMPETITORS);
+    picked
+}
+
 fn store_phones(
     s: &Spec,
     dir: &Path,
@@ -1502,9 +1530,8 @@ fn store_phones(
     } else {
         String::new()
     };
-    let comp_rows = m
-        .comps
-        .iter()
+    let comp_rows = search_competitors(s, dir, m, cc)
+        .into_iter()
         .map(|c| {
             let cname = opt_string(prop(Some(c), "name")).unwrap_or_default();
             let meta_pair = store_meta_with_fallback(dir, &cname, cc, primary);
@@ -1705,11 +1732,7 @@ pub fn compare_book(s: &Spec, dir: &Path) -> String {
             .unwrap_or_default(),
         category: opt_string(get(s, "market.category")).unwrap_or_default(),
         you: you.is_some(),
-        comps: cs
-            .iter()
-            .filter(|c| !not_on_store(c))
-            .take(MAX_MOCK_COMPETITORS)
-            .collect(),
+        comps: cs.iter().filter(|c| !not_on_store(c)).collect(),
         primary: primary.clone(),
         app_name: app_name.clone(),
     };
