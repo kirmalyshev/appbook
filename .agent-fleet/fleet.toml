@@ -9,8 +9,10 @@ unset_env = ["CLAUDE_CONFIG_DIR"]
 prefix = "o-"
 
 # First match wins. sonnet is never routed to: pick it with --profile (Kirill 28 Nov 10:55).
+# opus only by label: a bare word like "research" in an issue body routed implementation #60 to opus.
+# Implementation is devin/agy (or sonnet/codex by --profile), never opus (Kirill 3 Dec 14:27).
 [[rules]]
-match = ["research", "audit", "review", "label:research", "label:audit", "label:review"]
+match = ["label:research", "label:audit", "label:review"]
 profile = "opus"
 host = "kir"
 
