@@ -481,7 +481,6 @@ fn fetch_store_search_listing_cache_reviews_and_failures() {
     assert_eq!(
         sorted,
         vec![
-            "Gone: id 999999 is not in the DE store",
             "Nobody: no App Store app titled \"Nobody\" in DE: set app_store_id by hand",
             "Twin!: another app has the same folder name, store/twin; rename one",
             "twin: another app has the same folder name, store/twin; rename one",
@@ -497,6 +496,10 @@ fn fetch_store_search_listing_cache_reviews_and_failures() {
     assert_eq!(meta.screenshots, vec!["01.png", "02.jpg"]);
     assert_eq!(meta.icon.as_deref(), Some("icon.jpg"));
     assert!(dir.join("store/rival/de/reviews.json").exists());
+    let gone = store_meta(dir, "Gone", "de").expect("empty lookup is a cached market fact");
+    assert_eq!(gone.id, "999999");
+    assert_eq!(gone.not_sold, Some(true));
+    assert!(compare_book(&s, dir).contains("Not sold in DE: Gone."));
     assert!(compare_book(&s, dir).contains("Best app"));
     assert!(compare_book(&s, dir).contains("Lowest rated"));
 }
