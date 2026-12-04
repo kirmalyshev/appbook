@@ -558,6 +558,27 @@ fn fetch_country_absence_is_a_cached_note_and_compare_fact() {
     assert_eq!(urls.borrow().clone(), Vec::<String>::new());
 }
 
+#[test]
+fn fetch_lookup_http_error_still_fails() {
+    let t = tmp();
+    let dir = t.path();
+    let http = Mock(|u| {
+        assert!(u.contains("/lookup?"));
+        err(503)
+    });
+    let s = yaml(
+        "market:\n  countries: [DE]\ncompetitors:\n  - name: Rival\n    app_store_id: '111111'\n",
+    );
+
+    let failed = fetch_store(&s, dir, &http, false, &mut |_| {});
+
+    assert_eq!(
+        failed,
+        vec!["Rival: https://itunes.apple.com/lookup?id=111111&country=de: HTTP 503".to_string()]
+    );
+    assert!(store_meta(dir, "Rival", "de").is_none());
+}
+
 // ---- fetch: reviews per country into reviews.json, cached, torn refetched, refresh ----
 
 #[test]
