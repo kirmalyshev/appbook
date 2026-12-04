@@ -84,7 +84,7 @@ survive. Schema: `src/spec.rs` `Spec`; the demo `examples/mealmark/product/appbo
 
 `appbook fetch <yaml>` pulls every competitor's App Store listing (icon, screenshots, price, rating, description) and its latest reviews (`reviews.json`, up to 50)
 from Apple's public lookup API into `store/<slug>/<cc>/` next to appbook.yaml, one folder per country in `market.countries`
-(a country without the app, is one failed line, the rest still fetch; the table row reads the first country). An old
+(a confirmed id with no listing in one country is cached and printed as `not sold in <CC>`, shown in compare.html for that country, and is not a failure; the table row reads the first country). An old
 `store/<slug>/meta.json` is not read: run `appbook fetch --refresh` once. A competitor whose id is absent is searched by name; the printed proposal
 (name, title, seller, id, store URL) and candidates are used for that run only, and fetch never writes them to appbook.yaml. Read the proposal to the
 person and ask `Is this <title> by <seller>? (y / id / -)`: `y` writes the proposed id, an id or store URL writes that id, `-` writes `app_store_id: ""`,

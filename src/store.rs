@@ -1,4 +1,4 @@
-use crate::books::{book_dir, reviews, store_dir, Review, StoreMeta};
+use crate::books::{book_dir, reviews, store_dir, store_meta, Review, StoreMeta};
 use crate::detect::{cached_lookup, detect, landing_urls, DetectionKind, HttpGet};
 use crate::spec::{
     countries, get, http_url, not_on_store, opt_string, slug, store_id, string_list, Spec,
@@ -206,7 +206,41 @@ fn build_store_meta(
         description: jstr(r, "description").map(str::to_string),
         kind: jstr(r, "kind").map(str::to_string),
         screenshots,
+        not_sold: None,
     }
+}
+
+fn not_sold_meta(id: &str) -> StoreMeta {
+    StoreMeta {
+        id: id.to_string(),
+        name: String::new(),
+        seller: None,
+        icon: None,
+        url: None,
+        price: None,
+        rating: None,
+        ratings: None,
+        genre: None,
+        description: None,
+        kind: None,
+        screenshots: vec![],
+        not_sold: Some(true),
+    }
+}
+
+fn write_not_sold(out: &Path, id: &str) -> Result<(), String> {
+    fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    fs::write(
+        out.join("meta.json"),
+        serde_json::to_string_pretty(&not_sold_meta(id)).unwrap_or_default(),
+    )
+    .map_err(|e| format!("{}: {e}", out.join("meta.json").display()))
+}
+
+fn known_not_sold(dir: &Path, name: &str, cc: &str) -> bool {
+    store_meta(dir, name, cc)
+        .map(|m| m.is_not_sold())
+        .unwrap_or(false)
 }
 
 fn log_proposal(
@@ -339,7 +373,10 @@ pub fn fetch_store(
             .collect();
         let work: Vec<String> = ccs
             .iter()
-            .filter(|cc| todo.contains(cc) || reviews(dir, &name, cc).is_none())
+            .filter(|cc| {
+                todo.contains(cc)
+                    || (reviews(dir, &name, cc).is_none() && !known_not_sold(dir, &name, cc))
+            })
             .cloned()
             .collect();
         if work.is_empty() {
@@ -378,10 +415,11 @@ pub fn fetch_store(
                     if let Some(e) = lookup_error {
                         failed.push(format!("{name}: {e}"));
                     } else {
-                        failed.push(format!(
-                            "{name}: id {id} is not in the {} store",
-                            cc.to_uppercase()
-                        ));
+                        let _ = fs::remove_dir_all(&out);
+                        match write_not_sold(&out, &id) {
+                            Ok(()) => log(&format!("{name}: not sold in {}", cc.to_uppercase())),
+                            Err(e) => failed.push(format!("{name}: {e}")),
+                        }
                     }
                     continue;
                 };
@@ -446,7 +484,9 @@ pub fn fetch_store(
                     ));
                 }
             }
-            if todo.contains(&cc) || reviews(dir, &name, &cc).is_none() {
+            if !known_not_sold(dir, &name, &cc)
+                && (todo.contains(&cc) || reviews(dir, &name, &cc).is_none())
+            {
                 let url =
                     format!("{api}/{cc}/rss/customerreviews/page=1/id={id}/sortby=mostrecent/json");
                 match http.get(&url) {
@@ -776,7 +816,10 @@ pub fn import_store(
             .collect();
         let work: Vec<String> = ccs
             .iter()
-            .filter(|cc| todo.contains(cc) || reviews(dir, &name, cc).is_none())
+            .filter(|cc| {
+                todo.contains(cc)
+                    || (reviews(dir, &name, cc).is_none() && !known_not_sold(dir, &name, cc))
+            })
             .cloned()
             .collect();
         if work.is_empty() {
@@ -791,13 +834,14 @@ pub fn import_store(
             };
             if todo.contains(&cc) {
                 let lookup_name = format!("lookup-{id}-{}.json", cc.to_ascii_lowercase());
+                let mut empty_lookup = false;
                 let result = if let Some(path) = find_entry(&entries, &lookup_name) {
                     match read_json_file(path) {
-                        Ok(v) => v
-                            .get("results")
-                            .and_then(|x| x.as_array())
-                            .and_then(|a| a.first())
-                            .cloned(),
+                        Ok(v) => {
+                            let results = v.get("results").and_then(|x| x.as_array());
+                            empty_lookup = results.map(|a| a.is_empty()).unwrap_or(false);
+                            results.and_then(|a| a.first()).cloned()
+                        }
                         Err(e) => {
                             failed.push(format!("{name}: {e}"));
                             continue;
@@ -815,10 +859,18 @@ pub fn import_store(
                     }
                 };
                 let Some(r) = result else {
-                    failed.push(format!(
-                        "{name}: id {id} is not in the {} import (missing {lookup_name})",
-                        cc.to_uppercase()
-                    ));
+                    if empty_lookup {
+                        let _ = fs::remove_dir_all(&out);
+                        match write_not_sold(&out, &id) {
+                            Ok(()) => log(&format!("{name}: not sold in {}", cc.to_uppercase())),
+                            Err(e) => failed.push(format!("{name}: {e}")),
+                        }
+                    } else {
+                        failed.push(format!(
+                            "{name}: id {id} is not in the {} import (missing {lookup_name})",
+                            cc.to_uppercase()
+                        ));
+                    }
                     continue;
                 };
                 let _ = fs::remove_dir_all(&out);
@@ -853,7 +905,9 @@ pub fn import_store(
                     }
                 }
             }
-            if todo.contains(&cc) || reviews(dir, &name, &cc).is_none() {
+            if !known_not_sold(dir, &name, &cc)
+                && (todo.contains(&cc) || reviews(dir, &name, &cc).is_none())
+            {
                 let reviews_name = format!("reviews-{id}-{}.json", cc.to_ascii_lowercase());
                 if let Some(path) = find_entry(&entries, &reviews_name) {
                     match read_json_file(path) {

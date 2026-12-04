@@ -1,4 +1,4 @@
-use appbook::books::{reviews, store_meta};
+use appbook::books::{compare_book, reviews, store_meta};
 use appbook::detect::{lookup_path, HttpGet, HttpResponse};
 use appbook::interview::interview;
 use appbook::project::{locate, resolve_project, LocateOptions};
@@ -50,6 +50,17 @@ fn feed(entries: Vec<serde_json::Value>) -> HttpResponse {
 }
 fn review_entry(rating: u8, title: &str, body: &str, version: &str) -> serde_json::Value {
     serde_json::json!({"im:rating":{"label":rating.to_string()},"title":{"label":title},"content":{"label":body},"updated":{"label":"2026-11-01T10:00:00-07:00"},"im:version":{"label":version}})
+}
+
+/// hay.slice(hay.indexOf(start), hay.indexOf(end))
+fn section<'a>(hay: &'a str, start: &str, end: &str) -> &'a str {
+    let a = hay
+        .find(start)
+        .unwrap_or_else(|| panic!("no {start} in output"));
+    let b = hay
+        .find(end)
+        .unwrap_or_else(|| panic!("no {end} in output"));
+    &hay[a..b]
 }
 
 fn strs(v: Option<&Value>) -> Vec<String> {
@@ -458,10 +469,7 @@ fn fetch_per_country_folders_cache_and_clearing() {
     let s = yaml("market:\n  countries: [US, GB, DE]\ncompetitors:\n  - name: Rival\n");
     let mut quiet = |_: &str| {};
     let failed = fetch_store(&s, dir, &http, false, &mut quiet);
-    assert_eq!(
-        failed,
-        vec!["Rival: id 111111 is not in the GB store".to_string()]
-    );
+    assert_eq!(failed, Vec::<String>::new());
     let searches: Vec<_> = urls
         .borrow()
         .iter()
@@ -478,17 +486,19 @@ fn fetch_per_country_folders_cache_and_clearing() {
             );
         }
     }
-    assert!(!dir.join("store/rival/gb").exists());
+    let gb = store_meta(dir, "Rival", "gb").expect("empty GB lookup is cached");
+    assert_eq!(gb.id, "111111");
+    assert_eq!(gb.not_sold, Some(true));
+    assert!(!dir.join("store/rival/gb/01.png").exists());
 
-    // an unaccepted id is searched again; per-country cache means only the failed country is looked up
+    // an unaccepted id is searched again; per-country cache means the known absence is not looked up
     urls.borrow_mut().clear();
     fetch_store(&s, dir, &http, false, &mut quiet);
     assert_eq!(
         urls.borrow().clone(),
         vec![
             "https://itunes.apple.com/search?term=Rival&entity=software&country=us&limit=5"
-                .to_string(),
-            "https://itunes.apple.com/lookup?id=111111&country=gb".to_string(),
+                .to_string()
         ]
     );
 
@@ -497,6 +507,55 @@ fn fetch_per_country_folders_cache_and_clearing() {
     fetch_store(&s, dir, &http, true, &mut quiet);
     assert!(!dir.join("store/rival/us/stale.jpg").exists());
     assert!(dir.join("store/rival/de/01.png").exists());
+}
+
+#[test]
+fn fetch_country_absence_is_a_cached_note_and_compare_fact() {
+    let t = tmp();
+    let dir = t.path();
+    let urls = RefCell::new(Vec::<String>::new());
+    let http = Mock(|u| {
+        urls.borrow_mut().push(u.to_string());
+        if u.contains("/rss/customerreviews/") {
+            return feed(vec![review_entry(5, "Works", "solid", "1.0")]);
+        }
+        if u.contains("id=111111") && u.contains("country=gb") {
+            return json(serde_json::json!({"results":[]}));
+        }
+        if u.contains("id=111111") {
+            return json(
+                serde_json::json!({"results":[{"trackId":111111,"trackName":"Rival","screenshotUrls":["https://s/1.png"],"artworkUrl512":"https://s/i.jpg"}]}),
+            );
+        }
+        resp("img")
+    });
+    let s = yaml("market:\n  countries: [US, GB]\ncompetitors:\n  - name: Rival\n    app_store_id: '111111'\n");
+    let mut logs = Vec::<String>::new();
+    let failed = fetch_store(&s, dir, &http, false, &mut |l| logs.push(l.to_string()));
+
+    assert_eq!(failed, Vec::<String>::new());
+    assert!(logs.iter().any(|l| l == "Rival: not sold in GB"));
+    let gb = store_meta(dir, "Rival", "gb").expect("negative store fact cached");
+    assert_eq!(gb.id, "111111");
+    assert_eq!(gb.not_sold, Some(true));
+    assert!(!urls
+        .borrow()
+        .iter()
+        .any(|u| u.contains("/gb/rss/customerreviews/")));
+
+    let compare = compare_book(&s, dir);
+    let gb_section = section(&compare, "id=\"cc-gb\"", "id=\"research\"");
+    assert!(gb_section.contains("Not sold in GB: Rival."));
+    assert!(!gb_section.contains("<b>Rival</b>"));
+    let store = section(&compare, "id=\"store\"", "id=\"reviews\"");
+    assert!(store.contains("<h3>Rival · GB</h3><p class=\"none\">Not sold in GB.</p>"));
+    let rev = section(&compare, "id=\"reviews\"", "id=\"creatives\"");
+    assert!(rev.contains("<h3>Rival · GB</h3><p class=\"none\">Not sold in GB.</p>"));
+
+    urls.borrow_mut().clear();
+    let failed = fetch_store(&s, dir, &http, false, &mut |_| {});
+    assert_eq!(failed, Vec::<String>::new());
+    assert_eq!(urls.borrow().clone(), Vec::<String>::new());
 }
 
 // ---- fetch: reviews per country into reviews.json, cached, torn refetched, refresh ----
@@ -1069,6 +1128,42 @@ fn fetch_desktop_app_searches_mac_software_first_and_falls_back_to_ios() {
     assert_eq!(store_meta(dir, "MobileOnly", "us").unwrap().id, "300002");
 }
 
+#[test]
+fn import_empty_lookup_is_country_absence_but_missing_lookup_fails() {
+    let t = tmp();
+    let dir = t.path();
+    let import_src = dir.join("imported");
+    fs::create_dir_all(&import_src).unwrap();
+    fs::write(
+        import_src.join("lookup-111111-us.json"),
+        r#"{"results":[{"trackId":111111,"trackName":"Rival","sellerName":"R Inc"}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        import_src.join("lookup-111111-gb.json"),
+        r#"{"results":[]}"#,
+    )
+    .unwrap();
+    let s = yaml("market:\n  countries: [US, GB, DE]\ncompetitors:\n  - name: Rival\n    app_store_id: '111111'\n");
+    let mut logs = Vec::<String>::new();
+
+    let failed = import_store(&s, dir, &import_src, false, &mut |l| {
+        logs.push(l.to_string())
+    });
+
+    assert_eq!(
+        failed,
+        vec![
+            "Rival: id 111111 is not in the DE import (missing lookup-111111-de.json)".to_string()
+        ]
+    );
+    assert!(logs.iter().any(|l| l == "Rival: not sold in GB"));
+    let gb = store_meta(dir, "Rival", "gb").expect("empty import lookup is cached");
+    assert_eq!(gb.id, "111111");
+    assert_eq!(gb.not_sold, Some(true));
+    assert!(!store_meta(dir, "Rival", "us").unwrap().is_not_sold());
+}
+
 // ---- fetch --import: offline import matches live meta.json fields, reviews, and landings ----
 
 #[test]
@@ -1291,4 +1386,32 @@ fn cli_fetch_import_and_help_document_import_files() {
     assert_eq!(meta.id, "1451544217");
     assert_eq!(meta.price.as_deref(), Some("Free"));
     assert_eq!(meta.rating, Some(4.8));
+
+    fs::write(
+        import_src.join("lookup-999999-us.json"),
+        r#"{"results":[]}"#,
+    )
+    .unwrap();
+    fs::write(
+        &yaml_path,
+        "market:\n  countries: [US]\ncompetitors:\n  - name: Regional Only\n    app_store_id: '999999'\n",
+    )
+    .unwrap();
+    let out = cli(
+        dir,
+        &[
+            "fetch",
+            "--import",
+            import_src.to_str().unwrap(),
+            yaml_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Regional Only: not sold in US"));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("failed:"));
 }

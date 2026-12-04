@@ -31,6 +31,14 @@ pub struct StoreMeta {
     pub description: Option<String>,
     pub kind: Option<String>,
     pub screenshots: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_sold: Option<bool>,
+}
+
+impl StoreMeta {
+    pub fn is_not_sold(&self) -> bool {
+        self.not_sold.unwrap_or(false)
+    }
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -276,6 +284,12 @@ pub fn store_meta(dir: &Path, name: &str, cc: &str) -> Option<StoreMeta> {
     .ok()
 }
 
+pub fn store_not_sold(dir: &Path, name: &str, cc: &str) -> bool {
+    store_meta(dir, name, cc)
+        .map(|m| m.is_not_sold())
+        .unwrap_or(false)
+}
+
 pub fn reviews(dir: &Path, name: &str, cc: &str) -> Option<Vec<Review>> {
     serde_json::from_str(
         &fs::read_to_string(
@@ -310,8 +324,11 @@ pub fn competitors_with_data(s: &Spec, dir: &Path) -> usize {
         .iter()
         .filter(|c| {
             let name = opt_string(get(c, "name")).unwrap_or_default();
-            ccs.iter().any(|cc| store_meta(dir, &name, cc).is_some())
-                || reference_capture_data(dir, &name)
+            ccs.iter().any(|cc| {
+                store_meta(dir, &name, cc)
+                    .map(|m| !m.is_not_sold())
+                    .unwrap_or(false)
+            }) || reference_capture_data(dir, &name)
                 || !captures(c, "landing", dir).is_empty()
         })
         .count()
@@ -1081,6 +1098,9 @@ fn store_meta_with_fallback(
     cc: &str,
     primary: &str,
 ) -> Option<(String, StoreMeta)> {
+    if store_not_sold(dir, name, cc) {
+        return None;
+    }
     let mut tries = vec![cc.to_string()];
     if cc != "us" {
         tries.push("us".into());
@@ -1097,13 +1117,18 @@ fn store_meta_with_fallback(
     }
     for try_cc in tries {
         if let Some(meta) = store_meta(dir, name, &try_cc) {
-            return Some((try_cc, meta));
+            if !meta.is_not_sold() {
+                return Some((try_cc, meta));
+            }
         }
     }
     None
 }
 
 fn live_store_screenshots(dir: &Path, name: &str, cc: &str, primary: &str) -> Vec<PathBuf> {
+    if store_not_sold(dir, name, cc) {
+        return vec![];
+    }
     let mut tries = vec![cc.to_string()];
     if cc != "us" {
         tries.push("us".into());
@@ -1490,6 +1515,7 @@ fn search_competitors<'a>(s: &Spec, dir: &Path, m: &Mock<'a>, cc: &str) -> Vec<&
             })
             .collect()
     };
+    picked.retain(|c| !store_not_sold(dir, &name(c), cc));
     picked.truncate(MAX_MOCK_COMPETITORS);
     picked
 }
@@ -1797,8 +1823,23 @@ pub fn compare_book(s: &Spec, dir: &Path) -> String {
                 store_phones(s, dir, &out, &mk, cc, st, &query),
             ));
         }
+        let not_sold_here: Vec<String> = cs
+            .iter()
+            .filter(|c| !not_on_store(c))
+            .filter_map(|c| opt_string(prop(Some(c), "name")))
+            .filter(|n| !n.is_empty() && store_not_sold(dir, n, cc))
+            .collect();
+        let absence_note = if not_sold_here.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "<p class=\"n mk-off\">Not sold in {}: {}.</p>",
+                e(cc.to_uppercase()),
+                e(not_sold_here.join(", "))
+            )
+        };
         body.push_str(&format!(
-            "<details class=\"s cc\" id=\"cc-{0}\" data-cc=\"{0}\" open><summary><h2>{1}</h2></summary><div class=\"row2\">{cols}</div>{off_note}</details>",
+            "<details class=\"s cc\" id=\"cc-{0}\" data-cc=\"{0}\" open><summary><h2>{1}</h2></summary><div class=\"row2\">{cols}</div>{absence_note}{off_note}</details>",
             e(cc),
             e(&head)
         ));
@@ -1834,7 +1875,9 @@ pub fn compare_book(s: &Spec, dir: &Path) -> String {
             ));
         } else {
             for cc in &ccs {
-                let files = store_meta(dir, &name, cc)
+                let meta = store_meta(dir, &name, cc);
+                let files = meta
+                    .as_ref()
                     .map(|m| {
                         m.screenshots
                             .iter()
@@ -1843,6 +1886,16 @@ pub fn compare_book(s: &Spec, dir: &Path) -> String {
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
+                let content = if meta.as_ref().map(|m| m.is_not_sold()).unwrap_or(false) {
+                    format!(
+                        "<p class=\"none\">Not sold in {}.</p>",
+                        e(cc.to_uppercase())
+                    )
+                } else if files.is_empty() {
+                    "<p class=\"none\">None yet.</p>".into()
+                } else {
+                    strip(&files, &out, &format!("{name}: store {cc}"))
+                };
                 body.push_str(&format!(
                     "<div class=\"row\" data-country=\"{}\"><h3>{}{}</h3>{}</div>",
                     e(cc),
@@ -1852,11 +1905,7 @@ pub fn compare_book(s: &Spec, dir: &Path) -> String {
                     } else {
                         String::new()
                     },
-                    if files.is_empty() {
-                        "<p class=\"none\">None yet.</p>".into()
-                    } else {
-                        strip(&files, &out, &format!("{name}: store {cc}"))
-                    }
+                    content
                 ));
             }
         }
@@ -1880,7 +1929,14 @@ pub fn compare_book(s: &Spec, dir: &Path) -> String {
                     } else {
                         String::new()
                     },
-                    review_block(reviews(dir, &name, cc).as_ref())
+                    if store_not_sold(dir, &name, cc) {
+                        format!(
+                            "<p class=\"none\">Not sold in {}.</p>",
+                            e(cc.to_uppercase())
+                        )
+                    } else {
+                        review_block(reviews(dir, &name, cc).as_ref())
+                    }
                 ));
             }
         }

@@ -90,6 +90,7 @@ It asks only the questions your file does not answer yet, saves after every answ
 App Store listings, captures their public pages (`competitors[].url`) for Reference, takes pictures of your screen
 designs, builds both pages and prints where they are. A competitor
 with `app_store_id: ""` is answered as not on the App Store: no search, and one line saying so in the compare-book.
+A confirmed id missing from one market country's store is likewise a fact, not a failure: fetch prints `not sold in <CC>`, caches it, and compare.html shows it for that country.
 A competitor with no id is searched by name; fetch prints the proposed match, its store URL and the other candidates, uses the
 match only for that run's gitignored store cache, and never writes it into `appbook.yaml`. Write the id there only after the person confirms it.
 Optional `app.keywords` are App Store search phrases used by `appbook discover`; when absent, discovery derives up to five phrases from the app's name and pitch. Discovery prints at most ten cache-only candidates and writes nothing. When fewer than three competitors have store or landing capture data, the build and compare-book warn to run discovery.
