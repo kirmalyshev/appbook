@@ -352,6 +352,19 @@ fn chrome_start_error(chrome: &Path, base: impl AsRef<str>) -> String {
     }
 }
 
+const CHROME_ARGS: &[&str] = &[
+    "--headless=new",
+    "--disable-gpu",
+    "--disable-checker-imaging",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--remote-debugging-port=0",
+    "--no-sandbox",
+    // Keep macOS Chrome off the login keychain ('Chromium Safe Storage' password dialog).
+    "--use-mock-keychain",
+    "--password-store=basic",
+];
+
 struct CdpBrowser {
     child: Child,
     ws: WebSocket<MaybeTlsStream<TcpStream>>,
@@ -388,17 +401,9 @@ impl CdpBrowser {
                 .unwrap_or(0)
         ));
         let mut child = Command::new(&chrome)
-            .args([
-                "--headless=new",
-                "--disable-gpu",
-                "--disable-checker-imaging",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--remote-debugging-port=0",
-                "--no-sandbox",
-                &format!("--user-data-dir={}", profile.display()),
-                "about:blank",
-            ])
+            .args(CHROME_ARGS)
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .arg("about:blank")
             .stderr(Stdio::piped())
             .stdout(Stdio::null())
             .spawn()
@@ -1122,6 +1127,12 @@ pub fn thumbs(s: &Spec, dir: &Path, log: &mut dyn FnMut(&str), http: &dyn HttpGe
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn chrome_never_touches_the_login_keychain() {
+        assert!(CHROME_ARGS.contains(&"--use-mock-keychain"));
+        assert!(CHROME_ARGS.contains(&"--password-store=basic"));
+    }
 
     #[test]
     fn chromium_install_downloads_unpacks_and_reuses_cache() {
