@@ -138,3 +138,12 @@ fn skill_links_the_single_fast_path_source() {
     assert!(skill.contains("https://github.com/kirmalyshev/appbook/blob/main/ONBOARDING.md"));
     assert!(skill.contains("Do not copy or restate its steps"));
 }
+
+#[test]
+fn agents_md_has_the_explicit_state_machines_rule_and_reference() {
+    let agents = read("AGENTS.md");
+    assert!(agents.contains("Explicit state machines"));
+    assert!(agents.contains("one transition table"));
+    assert!(agents.contains("tests/statemachine_example.rs"));
+    assert!(root().join("tests/statemachine_example.rs").exists());
+}
