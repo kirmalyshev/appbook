@@ -8,7 +8,7 @@ enum Phase {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum State {
-    Idle,
+    Idle { last_attempt: u64 },
     Running { attempt: u64 },
     Failed { attempt: u64, reason: String },
     Done { attempt: u64, rows: usize },
@@ -17,7 +17,7 @@ enum State {
 impl State {
     fn phase(&self) -> Phase {
         match self {
-            Self::Idle => Phase::Idle,
+            Self::Idle { .. } => Phase::Idle,
             Self::Running { .. } => Phase::Running,
             Self::Failed { .. } => Phase::Failed,
             Self::Done { .. } => Phase::Done,
@@ -46,95 +46,123 @@ struct Refusal {
     error: MoveError,
 }
 
+fn refuse(from: State, error: MoveError) -> Refusal {
+    Refusal { state: from, error }
+}
+
+fn fresh_attempt(from: &State, to: &State) -> bool {
+    match (from, to) {
+        (State::Idle { last_attempt }, State::Running { attempt })
+        | (
+            State::Failed {
+                attempt: last_attempt,
+                ..
+            },
+            State::Running { attempt },
+        ) => attempt > last_attempt,
+        (State::Running { attempt }, State::Failed { attempt: event, .. })
+        | (State::Running { attempt }, State::Done { attempt: event, .. }) => event == attempt,
+        (State::Failed { attempt, .. }, State::Idle { last_attempt })
+        | (State::Done { attempt, .. }, State::Idle { last_attempt }) => last_attempt == attempt,
+        _ => true,
+    }
+}
+
 fn move_state(from: State, to: State) -> Result<State, Refusal> {
-    if let State::Running { attempt } = &from {
-        let event_attempt = match &to {
-            State::Failed { attempt, .. } | State::Done { attempt, .. } => Some(*attempt),
-            State::Idle | State::Running { .. } => None,
-        };
-        if event_attempt.is_some_and(|event| event != *attempt) {
-            return Err(Refusal {
-                state: from,
-                error: MoveError::Late,
-            });
-        }
+    if !TRANSITIONS.contains(&(from.phase(), to.phase())) {
+        return Err(refuse(from, MoveError::Unlisted));
     }
-    if TRANSITIONS.contains(&(from.phase(), to.phase())) {
-        Ok(to)
-    } else {
-        Err(Refusal {
-            state: from,
-            error: MoveError::Unlisted,
-        })
+    if !fresh_attempt(&from, &to) {
+        return Err(refuse(from, MoveError::Late));
     }
+    Ok(to)
+}
+
+fn idle(last_attempt: u64) -> State {
+    State::Idle { last_attempt }
+}
+
+fn running(attempt: u64) -> State {
+    State::Running { attempt }
+}
+
+fn failed(attempt: u64) -> State {
+    State::Failed {
+        attempt,
+        reason: "timeout".into(),
+    }
+}
+
+fn done(attempt: u64) -> State {
+    State::Done { attempt, rows: 3 }
 }
 
 fn samples() -> Vec<State> {
-    vec![
-        State::Idle,
-        State::Running { attempt: 1 },
-        State::Failed {
-            attempt: 1,
-            reason: "timeout".into(),
-        },
-        State::Done {
-            attempt: 1,
-            rows: 3,
-        },
-    ]
+    vec![idle(1), running(2), failed(1), done(1)]
 }
 
 #[test]
-fn every_pair_follows_the_transition_table() {
-    let legal = [
-        (Phase::Idle, Phase::Running),
-        (Phase::Running, Phase::Done),
-        (Phase::Running, Phase::Failed),
-        (Phase::Failed, Phase::Running),
-        (Phase::Failed, Phase::Idle),
-        (Phase::Done, Phase::Idle),
-    ];
+fn unlisted_pairs_are_refused() {
     for from in samples() {
         for to in samples() {
             let pair = (from.phase(), to.phase());
-            match move_state(from.clone(), to.clone()) {
-                Ok(got) => {
-                    assert!(legal.contains(&pair), "{pair:?} succeeded unlisted");
-                    assert_eq!(got, to);
-                }
-                Err(refusal) => {
-                    assert!(!legal.contains(&pair), "{pair:?} was refused");
-                    assert_eq!(refusal.error, MoveError::Unlisted);
-                    assert_eq!(refusal.state, from);
-                }
+            if TRANSITIONS.contains(&pair) {
+                continue;
             }
+            let refusal = move_state(from.clone(), to).expect_err("unlisted move");
+            assert_eq!(refusal.error, MoveError::Unlisted, "{pair:?}");
+            assert_eq!(refusal.state, from);
         }
     }
+}
+
+#[test]
+fn listed_moves_accept_coherent_attempts() {
+    for (from, to) in [
+        (idle(0), running(1)),
+        (running(1), done(1)),
+        (running(1), failed(1)),
+        (failed(1), running(2)),
+        (failed(1), idle(1)),
+        (done(1), idle(1)),
+    ] {
+        assert_eq!(
+            move_state(from.clone(), to.clone()),
+            Ok(to),
+            "{from:?} must move"
+        );
+    }
+}
+
+#[test]
+fn failed_does_not_retry_the_same_or_an_older_attempt() {
+    let state = failed(2);
+    for stale in [running(2), running(1)] {
+        let refusal = move_state(state.clone(), stale).expect_err("stale retry");
+        assert_eq!(refusal.error, MoveError::Late);
+        assert_eq!(refusal.state, state);
+    }
+}
+
+#[test]
+fn idle_remembers_the_last_attempt() {
+    let mut state = move_state(failed(2), idle(2)).expect("failed job can idle");
+    for stale in [running(2), running(1)] {
+        let refusal = move_state(state.clone(), stale).expect_err("stale retry");
+        assert_eq!(refusal.error, MoveError::Late);
+        assert_eq!(refusal.state, state);
+    }
+    state = move_state(state, running(3)).expect("a newer attempt can run");
+    assert_eq!(state, running(3));
 }
 
 #[test]
 fn a_late_event_of_an_older_attempt_is_refused() {
-    let mut state = State::Idle;
-    for next in [
-        State::Running { attempt: 1 },
-        State::Failed {
-            attempt: 1,
-            reason: "timeout".into(),
-        },
-        State::Running { attempt: 2 },
-    ] {
+    let mut state = idle(0);
+    for next in [running(1), failed(1), running(2)] {
         state = move_state(state, next).expect("listed move");
     }
-    for late in [
-        State::Done {
-            attempt: 1,
-            rows: 3,
-        },
-        State::Failed {
-            attempt: 1,
-            reason: "timeout".into(),
-        },
-    ] {
+    for late in [done(1), failed(1)] {
         let refusal = move_state(state.clone(), late).expect_err("late event");
         assert_eq!(refusal.error, MoveError::Late);
         assert_eq!(refusal.state, state);
