@@ -299,26 +299,34 @@ fn a_row_says_what_the_board_or_the_config_says() {
     let dir = t.path();
     fs::create_dir_all(dir.join("boards")).unwrap();
     let board = |name: &str, head: &str| {
-        let html = format!("<!doctype html><head>{head}</head><body><svg><title>Icon</title></svg></body>");
+        let html = format!(
+            "<!doctype html><head>{head}</head><body><svg><title>Icon</title></svg></body>"
+        );
         fs::write(dir.join(format!("boards/{name}.html")), html).unwrap();
     };
     board("day", "<title>Today &amp; tomorrow | Acme</title><meta content='What is left \"today\".' name=\"description\">");
-    board("day-de", "<title>Heute</title><meta name=\"description\" content=\"Was heute bleibt.\">");
+    board(
+        "day-de",
+        "<title>Heute</title><meta name=\"description\" content=\"Was heute bleibt.\">",
+    );
     board("empty-state", "");
     board("same-1", "<title>Board</title>");
     board("same-2", "<title>Board</title>");
     board("app-only", "<title>Acme</title>");
-    board("step", "<title>From the board</title><meta name=\"description\" content=\"From the board.\">");
+    board(
+        "step",
+        "<title>From the board</title><meta name=\"description\" content=\"From the board.\">",
+    );
     let s = yaml(
         "app:\n  name: Acme\nmarket:\n  locales: [en, de]\nparts:\n  mobile:\n    sections:\n      - section: All\n        boards: boards/*.html\n        steps:\n          - title: Its step\n            note: From the step.\n            boards: boards/step.html\n",
     );
     let d = design_book(&s, dir);
     for row in [
         "<h3>Today &#38; tomorrow</h3><p>What is left &#34;today&#34;.</p><div",
-        "<h3>Empty state</h3><div",
+        "<h3>Empty State</h3><div",
         "<h3>Same 1</h3><div",
         "<h3>Same 2</h3><div",
-        "<h3>App only</h3><div",
+        "<h3>App Only</h3><div",
         "<h3>1 · Its step</h3><p>From the step.</p><div",
     ] {
         assert!(d.contains(row), "{row}");
@@ -1011,4 +1019,215 @@ fn compare_search_phone_ranks_competitors_by_country_rating_count_unless_listed(
         order("  store:\n    search: [delta, alpha]\n"),
         ["delta", "alpha"]
     );
+}
+
+// "design: a board shows its own capture, or none"
+#[test]
+fn a_board_shows_its_own_capture_or_none() {
+    let book = |captures: &[&str], boards: &[&str]| {
+        let t = tmp();
+        let dir = t.path();
+        for f in captures.iter().chain(boards) {
+            fs::create_dir_all(dir.join(f).parent().unwrap()).unwrap();
+            fs::write(dir.join(f), "").unwrap();
+        }
+        let s = yaml("market:\n  locales: [en, de]\nparts:\n  mobile:\n    shots: renders/**/*.jpg\n    sections:\n      - section: All\n        boards: boards/**/*.html\n");
+        let d = design_book(&s, dir);
+        // the picture of each tile, in the order of the boards
+        boards
+            .iter()
+            .map(|b| {
+                let link = d
+                    .find(&format!("href=\"../{b}\""))
+                    .unwrap_or_else(|| panic!("{b} is not in the book"));
+                let img = d[..link].rfind("<img src=\"").unwrap() + 10;
+                d[img..img + d[img..].find('"').unwrap()].to_string()
+            })
+            .collect::<Vec<_>>()
+    };
+    let own = |b: &str| format!("./shots/{b}-390.jpg"); // what `appbook thumbs` draws
+
+    // a longer name is another board, whichever sorts first
+    assert_eq!(
+        book(
+            &["renders/home-dark-390.jpg", "renders/home-390.jpg"],
+            &["boards/home.html"]
+        ),
+        ["../renders/home-390.jpg"]
+    );
+    assert_eq!(
+        book(&["renders/home-dark-390.jpg"], &["boards/home.html"]),
+        [own("boards/home")]
+    );
+    // both spellings of the name
+    assert_eq!(
+        book(&["renders/home.html-390.jpg"], &["boards/home.html"]),
+        ["../renders/home.html-390.jpg"]
+    );
+    // the same name in several folders: the board's own folder, then the shortest way to it
+    assert_eq!(
+        book(
+            &[
+                "renders/app/home-390.jpg",
+                "renders/old/app/home-390.jpg",
+                "renders/web/home-390.jpg"
+            ],
+            &["boards/app/home.html", "boards/web/home.html"]
+        ),
+        ["../renders/app/home-390.jpg", "../renders/web/home-390.jpg"]
+    );
+    // a folder of another language is another picture, and between two equals nobody guesses
+    assert_eq!(
+        book(&["renders/de/home-390.jpg"], &["boards/home.html"]),
+        [own("boards/home")]
+    );
+    assert_eq!(
+        book(
+            &["renders/de/home-390.jpg", "renders/home-390.jpg"],
+            &["boards/de/home.html"]
+        ),
+        ["../renders/de/home-390.jpg"]
+    );
+    assert_eq!(
+        book(
+            &["renders/a/home-390.jpg", "renders/b/home-390.jpg"],
+            &["boards/home.html"]
+        ),
+        [own("boards/home")]
+    );
+    // the board's folders count wherever they stand in the capture's path
+    assert_eq!(
+        book(
+            &[
+                "renders/app/phone/x/home-390.jpg",
+                "renders/web/phone/home-390.jpg"
+            ],
+            &["boards/app/home.html"]
+        ),
+        ["../renders/app/phone/x/home-390.jpg"]
+    );
+    for below in ["390", "en"] {
+        let [app, web] = ["app", "web"].map(|f| format!("renders/{f}/{below}/home-390.jpg"));
+        assert_eq!(
+            book(
+                &[&app, &web],
+                &["boards/app/home.html", "boards/web/home.html"]
+            ),
+            [format!("../{app}"), format!("../{web}")]
+        );
+    }
+    // a capture that fits another board of that name as well or better is not this board's
+    assert_eq!(
+        book(
+            &["renders/web/home-390.jpg"],
+            &["boards/app/home.html", "boards/web/home.html"]
+        ),
+        [
+            own("boards/app/home"),
+            "../renders/web/home-390.jpg".to_string()
+        ]
+    );
+    assert_eq!(
+        book(
+            &["renders/home-390.jpg"],
+            &["boards/app/home.html", "boards/web/home.html"]
+        ),
+        [own("boards/app/home"), own("boards/web/home")]
+    );
+}
+
+/// The other board of that name is known however the book comes to draw it, at the width it is drawn at.
+#[test]
+fn a_capture_of_a_board_known_only_by_a_step_or_the_web_map_stays_that_board_s() {
+    let shown = |parts: &str, files: &[&str], capture: &str| {
+        let t = tmp();
+        let dir = t.path();
+        for f in files.iter().chain([&capture]) {
+            fs::create_dir_all(dir.join(f).parent().unwrap()).unwrap();
+            fs::write(dir.join(f), "").unwrap();
+        }
+        let rows: Vec<_> = files
+            .iter()
+            .map(|b| format!("{{\"screen\":\"home\",\"now\":\"x-390.png\",\"target\":\"{b}\"}}"))
+            .collect();
+        fs::write(dir.join("map.json"), format!("[{}]", rows.join(","))).unwrap();
+        let s = yaml(&format!("parts:\n{parts}"));
+        let widths: Vec<_> = boards(&s, dir).iter().map(|b| b.w).collect();
+        assert_eq!(widths, [390, 390], "what `appbook thumbs` draws");
+        let d = design_book(&s, dir);
+        files
+            .iter()
+            .map(|b| {
+                let link = d
+                    .find(&format!("href=\"../{b}\""))
+                    .unwrap_or_else(|| panic!("{b} is not in the book"));
+                let img = d[..link].rfind("<img src=\"").unwrap() + 10;
+                d[img..].starts_with(&format!("../{capture}\""))
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        shown(
+            "  mobile:\n    shots: renders/**/*.jpg\n    sections:\n      - {section: A, boards: boards/app/*.html}\n      - {section: B, steps: [boards/web/home.html]}\n",
+            &["boards/app/home.html", "boards/web/home.html"],
+            "renders/web/home-390.jpg"
+        ),
+        [false, true]
+    );
+    assert_eq!(
+        shown(
+            "  web:\n    shots: renders/**/*.jpg\n    sections:\n      - {section: All, boards: boards/**/*.html}\n",
+            &["boards/app/phone/home.html", "boards/web/phone/home.html"],
+            "renders/web/phone/home-390.jpg"
+        ),
+        [false, true]
+    );
+    assert_eq!(
+        shown(
+            "  web:\n    map: map.json\n    shots: renders/**/*.jpg\n    sections:\n      - {section: Home, screens: [home]}\n",
+            &["boards/app/home.html", "boards/web/home.html"],
+            "renders/web/home-390.jpg"
+        ),
+        [false, true]
+    );
+}
+
+#[test]
+fn a_capture_s_language_is_read_inside_the_project() {
+    let shown = |project: &str, locales: &str, capture: &str, board: &str| {
+        let t = tmp();
+        let dir = &t.path().join(project);
+        for f in [capture, board] {
+            fs::create_dir_all(dir.join(f).parent().unwrap()).unwrap();
+            fs::write(dir.join(f), "").unwrap();
+        }
+        let s = yaml(&format!("market:\n  locales: [{locales}]\nparts:\n  mobile:\n    shots: renders/**/*.jpg\n    sections:\n      - section: All\n        boards: boards/**/*.html\n"));
+        design_book(&s, dir).contains(&format!("<img src=\"../{capture}\""))
+    };
+    // a project that lies under a folder named like a language
+    assert!(shown(
+        "de/shop",
+        "en, de",
+        "renders/en/home-390.jpg",
+        "boards/home.html"
+    ));
+    assert!(!shown(
+        "de/shop",
+        "en, de",
+        "renders/de/home-390.jpg",
+        "boards/home.html"
+    ));
+    // `de` is the folder of `de-DE`
+    assert!(!shown(
+        "shop",
+        "en-US, de-DE",
+        "renders/de/home-390.jpg",
+        "boards/home.html"
+    ));
+    assert!(shown(
+        "shop",
+        "en-US, de-DE",
+        "renders/de/home-390.jpg",
+        "boards/de-DE/home.html"
+    ));
 }

@@ -69,7 +69,7 @@ The tree, each node with what to look up first and the recommended answer:
    and never writes the detection back to yaml. An explicit `parts.<x>` object or `false` is the override. Ask each
    selected `parts.<part>` only when its files are not already answered:
    - `landing`: a glob of landing captures (`landing/*.jpg`) or one or more landing URLs, separated by `;` (`https://example.com; https://example.com/help`); each URL is captured full-page at phone and desktop width. Assets may be committed image files.
-   - `mobile`: sections as `Section=glob; Section=glob`; optional `steps` in yaml for an ordered, numbered flow (`title`, `boards`) and optional `flows` for multi-board rows (`section`, `heading`, `title`, `boards`).
+   - `mobile`: sections as `Section=glob; Section=glob`; optional `steps` in yaml for an ordered, numbered flow (`title`, optional `note`, `boards`); give each board you draw a `<title>` and a one-line `<meta name="description">`, the book shows them as the screen's name and note and optional `flows` for multi-board rows (`section`, `heading`, `title`, `boards`).
    - `web`: `map=web-map.json` for Now → Target rows (`{now,target,screen,state,width,note}`), plus the sections' screen names; ordered onboarding `steps` may be repeated here.
    - `desktop`: sections as `Section=glob; Section=glob`, the same shape as `mobile` (`steps`, `flows`), rendered wide for Mac and Windows screens; the glob/list may also name local jpg/png/webp images or http(s) image URLs, downloaded once into the book output.
    - `store`: a frame glob with `{locale}` (`store-frames/{locale}/*.jpg`), `dirs` when folder names differ from locale codes, `unlisted` locales when frames exist before the store listing does, and optional Play assets.
