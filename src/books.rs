@@ -390,6 +390,22 @@ fn phone_board_file(file: &Path) -> bool {
             .is_match(&x.rsplit('/').next().unwrap_or("").to_lowercase())
 }
 
+/// The boards of one step: a glob or a list, bare or under `boards`.
+fn step_boards(step: &Value) -> Option<&Value> {
+    if step.is_mapping() {
+        prop(Some(step), "boards")
+    } else {
+        Some(step)
+    }
+}
+
+/// The width a web-map row is drawn at: its own, else what the name of its `now` picture says.
+fn web_row_width(row: &serde_json::Value) -> u32 {
+    let now = row.get("now").and_then(|x| x.as_str()).unwrap_or("");
+    let named = if now.contains("390") { 390 } else { 1280 };
+    row.get("width").and_then(|x| x.as_u64()).unwrap_or(named) as u32
+}
+
 pub fn boards(s: &Spec, dir: &Path) -> Vec<Board> {
     let out = book_dir(dir);
     let locales = string_list(get(s, "market.locales"));
@@ -403,7 +419,11 @@ pub fn boards(s: &Spec, dir: &Path) -> Vec<Board> {
         file: PathBuf,
         size: &str,
     ) {
-        let (w, h) = if size == "web" { WEB_SIZE } else { PHONE_SIZE };
+        let (w, h) = if size == "web" && !phone_board_file(&file) {
+            WEB_SIZE
+        } else {
+            PHONE_SIZE
+        };
         let relpath = rel(dir, &file).replace('\\', "/");
         let mut stem = relpath.clone();
         for ext in [".html", ".htm"] {
@@ -443,8 +463,11 @@ pub fn boards(s: &Spec, dir: &Path) -> Vec<Board> {
                         opt_string(prop(Some(sc), "section")).unwrap_or_else(|| "Section".into());
                     let size =
                         opt_string(prop(Some(sc), "size")).unwrap_or_else(|| fallback.into());
-                    for f in scan_files(dir, prop(Some(sc), "boards"), false)
-                        .into_iter()
+                    let steps = prop(Some(sc), "steps").and_then(Value::as_sequence);
+                    let inputs = steps.into_iter().flatten().map(step_boards);
+                    for f in std::iter::once(prop(Some(sc), "boards"))
+                        .chain(inputs)
+                        .flat_map(|input| scan_files(dir, input, false))
                         .filter(|f| html_file(f))
                     {
                         push_board(&out, dir, &locales, all, &section, f, &size);
@@ -479,9 +502,7 @@ pub fn boards(s: &Spec, dir: &Path) -> Vec<Board> {
                     if let Some(target) = row.get("target").and_then(|x| x.as_str()) {
                         let file = base.join(target);
                         if file.exists() && html_file(&file) {
-                            let width =
-                                row.get("width").and_then(|x| x.as_u64()).unwrap_or(1280) as u32;
-                            let size = if width <= 500 || phone_board_file(&file) {
+                            let size = if web_row_width(&row) <= 500 {
                                 "phone"
                             } else {
                                 "web"
@@ -2508,12 +2529,7 @@ fn section_boards(s: &Spec, dir: &Path, book: &Mapping, names: &Rc<Names>) -> Ve
             .into_iter()
             .enumerate()
         {
-            let input = if st.is_string() {
-                Some(&st)
-            } else {
-                prop(Some(&st), "boards")
-            };
-            let files = scan_files(dir, input, false)
+            let files = scan_files(dir, step_boards(&st), false)
                 .into_iter()
                 .filter(|f| html_file(f))
                 .collect::<Vec<_>>();
@@ -3165,7 +3181,7 @@ fn web_map_part(s: &Spec, dir: &Path, out: &Path, web: &Mapping) -> String {
                 .iter()
                 .map(|m| {
                     let now = m.get("now").and_then(|x| if x.is_null() { None } else { x.as_str() }).unwrap_or("");
-                    let width = m.get("width").and_then(|x| x.as_u64()).unwrap_or(if now.contains("390") { 390 } else { 1280 }) as u32;
+                    let width = web_row_width(m);
                     let narrow = width <= 500;
                     let target = m.get("target").and_then(|x| x.as_str()).map(|x| base.join(x));
                     let target_exists = target.as_ref().map(|x| x.exists()).unwrap_or(false);

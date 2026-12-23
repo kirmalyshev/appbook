@@ -1095,6 +1095,62 @@ fn a_board_shows_its_own_capture_or_none() {
     );
 }
 
+/// The other board of that name is known however the book comes to draw it, at the width it is drawn at.
+#[test]
+fn a_capture_of_a_board_known_only_by_a_step_or_the_web_map_stays_that_board_s() {
+    let shown = |parts: &str, files: &[&str], capture: &str| {
+        let t = tmp();
+        let dir = t.path();
+        for f in files.iter().chain([&capture]) {
+            fs::create_dir_all(dir.join(f).parent().unwrap()).unwrap();
+            fs::write(dir.join(f), "").unwrap();
+        }
+        let rows: Vec<_> = files
+            .iter()
+            .map(|b| format!("{{\"screen\":\"home\",\"now\":\"x-390.png\",\"target\":\"{b}\"}}"))
+            .collect();
+        fs::write(dir.join("map.json"), format!("[{}]", rows.join(","))).unwrap();
+        let s = yaml(&format!("parts:\n{parts}"));
+        let widths: Vec<_> = boards(&s, dir).iter().map(|b| b.w).collect();
+        assert_eq!(widths, [390, 390], "what `appbook thumbs` draws");
+        let d = design_book(&s, dir);
+        files
+            .iter()
+            .map(|b| {
+                let link = d
+                    .find(&format!("href=\"../{b}\""))
+                    .unwrap_or_else(|| panic!("{b} is not in the book"));
+                let img = d[..link].rfind("<img src=\"").unwrap() + 10;
+                d[img..].starts_with(&format!("../{capture}\""))
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        shown(
+            "  mobile:\n    shots: renders/**/*.jpg\n    sections:\n      - {section: A, boards: boards/app/*.html}\n      - {section: B, steps: [boards/web/home.html]}\n",
+            &["boards/app/home.html", "boards/web/home.html"],
+            "renders/web/home-390.jpg"
+        ),
+        [false, true]
+    );
+    assert_eq!(
+        shown(
+            "  web:\n    shots: renders/**/*.jpg\n    sections:\n      - {section: All, boards: boards/**/*.html}\n",
+            &["boards/app/phone/home.html", "boards/web/phone/home.html"],
+            "renders/web/phone/home-390.jpg"
+        ),
+        [false, true]
+    );
+    assert_eq!(
+        shown(
+            "  web:\n    map: map.json\n    shots: renders/**/*.jpg\n    sections:\n      - {section: Home, screens: [home]}\n",
+            &["boards/app/home.html", "boards/web/home.html"],
+            "renders/web/home-390.jpg"
+        ),
+        [false, true]
+    );
+}
+
 #[test]
 fn a_capture_s_language_is_read_inside_the_project() {
     let shown = |project: &str, locales: &str, capture: &str, board: &str| {
