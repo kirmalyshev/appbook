@@ -2004,6 +2004,38 @@ pub fn compare_book(s: &Spec, dir: &Path) -> String {
 
 // ── the six-part design book ───────────────────────────────────────────────────────────────────────────────
 
+/// What a board says about itself: its `<title>` without the app's name, and its `<meta name="description">`.
+fn board_says(file: &Path, app: &str) -> (Option<String>, Option<String>) {
+    let html = fs::read_to_string(file).unwrap_or_default();
+    let head = html.find("<body").map_or(html.as_str(), |i| &html[..i]);
+    let plain = |t: &str| {
+        let mut t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+        for (code, c) in [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"), ("&amp;", "&")] {
+            t = t.replace(code, c);
+        }
+        Some(t).filter(|t| !t.is_empty())
+    };
+    let first = |re: &str, text: &str| {
+        let found = regex::Regex::new(re).unwrap().captures(text)?;
+        found.iter().skip(1).flatten().next().and_then(|m| plain(m.as_str()))
+    };
+    let title = first(r"(?is)<title[^>]*>(.*?)</title>", head).and_then(|t| {
+        let own = match t.rsplit_once(app) {
+            Some((own, "")) if !app.is_empty() => own.trim_end_matches([' ', '|', '-', '–', '—', '·', ':']),
+            _ => &t,
+        };
+        plain(own)
+    });
+    let note = regex::Regex::new(r"(?is)<meta\b[^>]*>")
+        .unwrap()
+        .find_iter(head)
+        .find(|m| {
+            first(r#"(?is)\sname\s*=\s*["']?(description)\b"#, m.as_str()).is_some()
+        })
+        .and_then(|m| first(r#"(?is)\scontent\s*=\s*(?:"([^"]*)"|'([^']*)')"#, m.as_str()));
+    (title, note)
+}
+
 fn titleize(s: &str) -> String {
     let mut x = regex::Regex::new(r"\.html?$")
         .unwrap()
@@ -2332,6 +2364,7 @@ fn nav_for(prefix: &str, sections: &[String]) -> String {
 struct StepPack {
     index: usize,
     title: Option<String>,
+    note: Option<String>,
     files: Vec<PathBuf>,
     key: String,
 }
@@ -2345,6 +2378,7 @@ struct RowBoard {
 #[derive(Clone)]
 struct RowPack {
     title: String,
+    note: Option<String>,
     boards: Vec<RowBoard>,
 }
 
@@ -2411,14 +2445,11 @@ fn section_boards(s: &Spec, dir: &Path, book: &Mapping) -> Vec<SectionPack> {
                 .first()
                 .map(|f| logical_key(dir, f, &locales))
                 .unwrap_or_default();
-            let title = if st.is_mapping() {
-                opt_string(prop(Some(&st), "title"))
-            } else {
-                None
-            };
+            let say = |field| opt_string(st.is_mapping().then(|| prop(Some(&st), field)).flatten());
             steps.push(StepPack {
                 index,
-                title,
+                title: say("title"),
+                note: say("note"),
                 files,
                 key,
             });
@@ -2444,6 +2475,7 @@ fn section_boards(s: &Spec, dir: &Path, book: &Mapping) -> Vec<SectionPack> {
             rows.entry(key.clone())
                 .or_insert_with(|| RowPack {
                     title,
+                    note: None,
                     boards: vec![],
                 })
                 .boards
@@ -2451,6 +2483,26 @@ fn section_boards(s: &Spec, dir: &Path, book: &Mapping) -> Vec<SectionPack> {
                     file: f,
                     locale: loc,
                 });
+        }
+        // a title that several rows share names none of them: the file name does
+        let app = opt_string(get(s, "app.name")).unwrap_or_default();
+        let mut used = HashMap::<String, usize>::new();
+        let said: Vec<_> = rows
+            .values()
+            .map(|row| {
+                let own = row.boards.iter().find(|b| b.locale == dflt);
+                let says = own.or(row.boards.first()).map(|b| board_says(&b.file, &app)).unwrap_or_default();
+                if let Some(t) = &says.0 {
+                    *used.entry(t.to_lowercase()).or_default() += 1;
+                }
+                says
+            })
+            .collect();
+        for (row, (title, note)) in rows.values_mut().zip(said) {
+            row.note = note;
+            if let Some(t) = title.filter(|t| used[&t.to_lowercase()] == 1) {
+                row.title = t;
+            }
         }
         let renders = scan_files(
             dir,
@@ -2602,8 +2654,13 @@ fn render_section_rows(
                     }
                 }
             }
+            let note = step
+                .and_then(|st| st.note.clone())
+                .or_else(|| row.note.clone())
+                .map(|n| format!("<p>{}</p>", e(n)))
+                .unwrap_or_default();
             format!(
-                "<div class=\"row\"><h3>{}</h3><div class=\"fs\">{fs}</div></div>",
+                "<div class=\"row\"><h3>{}</h3>{note}<div class=\"fs\">{fs}</div></div>",
                 e(row_title)
             )
         })
@@ -3388,7 +3445,7 @@ const DESIGN_CSS_BASE: &str = r##"
 input[type=radio]{position:absolute;opacity:0}.fb{position:sticky;top:0;z-index:5;background:var(--bg);display:grid;gap:8px;margin:30px 0 0;padding:12px 0;border-bottom:1px solid var(--hair)}@media (max-width:700px){.fb{position:static}}
 .fb .f{display:flex;flex-wrap:wrap;gap:6px;align-items:center}.fb .f>span{width:100px;font-size:12px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}.fb label{padding:6px 14px;border-radius:10px;font-weight:600;font-size:13px;color:var(--muted);cursor:pointer;border:1px solid var(--hair)}.fb label:has(:checked){background:var(--ink);color:var(--bg);border-color:var(--ink)}.fb label:has(:focus-visible){outline:2px solid var(--accent)}
 .pane{display:none}body:has([name=part][value=landing]:checked) .pl,body:has([name=part][value=mobile]:checked) .pm,body:has([name=part][value=web]:checked) .pw,body:has([name=part][value=desktop]:checked) .pd,body:has([name=part][value=store]:checked) .pa,body:has([name=part][value=reference]:checked) .pr{display:block}.wrap [hidden]{display:none!important}h2.g,h3.rs,h4.sub,.row{scroll-margin-top:160px}
-.nav{display:flex;flex-wrap:wrap;gap:6px 16px;margin:14px 0 4px;font-size:13px;font-weight:600}.nav a{color:var(--accent);text-decoration:none}h2.g{font-size:22px;margin:40px 0 4px;padding-top:8px;border-top:1px solid var(--hair)}.grp{display:flex;flex-wrap:wrap;gap:28px 24px;align-items:flex-start;margin-top:16px}.grp .row{margin:0;max-width:100%}.row{margin-top:22px}.row h3{font-size:14px;margin:0;line-height:1.3}.row p{margin:4px 0 0;color:var(--muted);font-size:12px;line-height:1.4;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}.grp .row h3{min-height:2.6em}
+.nav{display:flex;flex-wrap:wrap;gap:6px 16px;margin:14px 0 4px;font-size:13px;font-weight:600}.nav a{color:var(--accent);text-decoration:none}h2.g{font-size:22px;margin:40px 0 4px;padding-top:8px;border-top:1px solid var(--hair)}.grp{display:flex;flex-wrap:wrap;gap:28px 24px;align-items:stretch;margin-top:16px}.grp .row{margin:0;max-width:100%;display:flex;flex-direction:column}.grp .row>.fs{margin-top:auto;padding-top:12px}.row{margin-top:22px}.row h3{font-size:14px;margin:0;line-height:1.3}.row p{margin:4px 0 0;color:var(--muted);font-size:12px;line-height:1.4;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}.grp .row h3{min-height:2.6em}
 .fs{display:flex;gap:16px;flex-wrap:wrap;margin-top:12px;align-items:flex-start}figure{margin:0;position:relative}[data-k]{position:relative}.fl{display:none;position:absolute;z-index:4;top:5px;left:5px;padding:2px 6px;border-radius:6px;background:var(--ink);color:var(--bg);font:700 10px/1.2 system-ui,sans-serif;letter-spacing:.04em}.en-fallback>.fl{display:block}
 .b .tn{position:relative;width:calc(390px*var(--s));height:calc(844px*var(--s));overflow:hidden;border-radius:14px;border:1px solid var(--hair);background:#fff}.tn img{display:block;max-width:none;position:relative}.tn:has(> img) .nc{visibility:hidden}.tn .nc{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:10px;font-size:12px;color:var(--muted);background:var(--surface)}.b .tn img{transform:scale(var(--s));transform-origin:0 0}.b .tn a{position:absolute;inset:0}.tn a.cap{position:absolute;inset:0;z-index:1;background:#fff}.tn a.cap img{width:100%;height:100%;object-fit:cover;object-position:top;transform:none;margin:0;left:0}.tn a.cap.fit img{object-fit:contain;background:var(--surface)}figure.c:not(:has(a.cap)) figcaption b::after{content:" · board"}.b .tn:hover{outline:2px solid var(--accent)}
 .tl{margin-top:4px;font-size:11px;line-height:1.4;color:var(--muted);max-width:min(448px,42vw)}.b .tl{max-width:calc(390px*var(--s))}h3.rs{font-size:17px;margin:26px 0 0}h4.sub,.row h4{font-size:13px;margin:16px 0 0;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}.pr .s.n .sh{width:150px;max-height:325px}.pr .s.w .sh{width:340px;max-height:260px}.pr .s.w figcaption{max-width:340px}.lv .tn{position:relative;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.lv,.lv .tn{max-width:100%}.lv .tn img[width]{width:100%;height:auto}.lv .tn a{position:absolute;inset:0}.lv figcaption a{color:var(--accent)}figcaption{margin-top:6px;font-size:12px;color:var(--muted);max-width:calc(390px*var(--s))}

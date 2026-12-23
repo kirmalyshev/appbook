@@ -293,6 +293,39 @@ fn design_steps_order_numbered_rows() {
     assert!(d.find("<h3>1 · Last step</h3>").unwrap() < d.find("<h3>2 · First step</h3>").unwrap());
 }
 
+#[test]
+fn a_row_says_what_the_board_or_the_config_says() {
+    let t = tmp();
+    let dir = t.path();
+    fs::create_dir_all(dir.join("boards")).unwrap();
+    let board = |name: &str, head: &str| {
+        let html = format!("<!doctype html><head>{head}</head><body><svg><title>Icon</title></svg></body>");
+        fs::write(dir.join(format!("boards/{name}.html")), html).unwrap();
+    };
+    board("day", "<title>Today &amp; tomorrow | Acme</title><meta content='What is left \"today\".' name=\"description\">");
+    board("day-de", "<title>Heute</title><meta name=\"description\" content=\"Was heute bleibt.\">");
+    board("empty-state", "");
+    board("same-1", "<title>Board</title>");
+    board("same-2", "<title>Board</title>");
+    board("app-only", "<title>Acme</title>");
+    board("step", "<title>From the board</title><meta name=\"description\" content=\"From the board.\">");
+    let s = yaml(
+        "app:\n  name: Acme\nmarket:\n  locales: [en, de]\nparts:\n  mobile:\n    sections:\n      - section: All\n        boards: boards/*.html\n        steps:\n          - title: Its step\n            note: From the step.\n            boards: boards/step.html\n",
+    );
+    let d = design_book(&s, dir);
+    for row in [
+        "<h3>Today &#38; tomorrow</h3><p>What is left &#34;today&#34;.</p><div",
+        "<h3>Empty state</h3><div",
+        "<h3>Same 1</h3><div",
+        "<h3>Same 2</h3><div",
+        "<h3>App only</h3><div",
+        "<h3>1 · Its step</h3><p>From the step.</p><div",
+    ] {
+        assert!(d.contains(row), "{row}");
+    }
+    assert!(!d.contains("Heute"), "the row speaks the default language");
+}
+
 // "design: an empty web section says it is not on the web"
 #[test]
 fn design_empty_web_section_not_on_web() {
