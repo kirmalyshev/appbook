@@ -688,6 +688,96 @@ fn no_part_is_wider_than_the_window() {
     }
 }
 
+// rows of one line: short, long and no note, a caption that wraps, a beside picture taller than the tile
+#[test]
+fn pictures_of_rows_side_by_side_start_on_one_line() {
+    let _guard = test_lock();
+    let dir = mk();
+    let long = "A sentence that says what this screen is for. ".repeat(5);
+    for (name, head) in [
+        ("line-1", "<title>One</title>".to_string()),
+        (
+            "line-2",
+            format!("<title>Two</title><meta name=\"description\" content=\"{long}\">"),
+        ),
+        (
+            "line-3",
+            "<title>A title long enough to need a second line under it</title>".to_string(),
+        ),
+        (
+            "line-4",
+            "<title>Four</title><meta name=\"description\" content=\"Short.\">".to_string(),
+        ),
+    ] {
+        fs::write(
+            dir.path().join(format!("boards/{name}.html")),
+            format!("<!doctype html><head>{head}</head><body></body>"),
+        )
+        .unwrap();
+    }
+    for (name, height) in [("low", 100), ("tall", 900)] {
+        let svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"200\" height=\"{height}\"/>"
+        );
+        fs::write(dir.path().join(format!("ref/{name}.svg")), svg).unwrap();
+    }
+    let mut s = load(&dir.path().join("appbook.yaml"));
+    set(
+        &mut s,
+        "parts.mobile.sections",
+        yaml("- section: Lines\n  boards: boards/line-*.html\n"),
+    );
+    set(
+        &mut s,
+        "competitors",
+        yaml("- name: A competitor whose name is so long that the caption under its picture wraps\n  captures:\n    beside:\n      boards/line-1: ref/low.svg\n- name: Tall\n  captures:\n    beside:\n      boards/line-2: ref/tall.svg\n"),
+    );
+    build(&s, dir.path());
+    let mut br = Browser::launch();
+    let page = br.open_book(dir.path(), "design.html");
+    br.pick(&page, "part", "mobile");
+    for width in [1440, 390] {
+        br.rpc(
+            "Emulation.setDeviceMetricsOverride",
+            json!({ "width": width, "height": 4000, "deviceScaleFactor": 1, "mobile": false }),
+            Some(&page),
+        );
+        sleep(Duration::from_millis(300));
+        let facts = br.eval(
+            &page,
+            r#"(() => {
+                const lines = {};
+                for (const row of document.querySelectorAll(".pm .grp > .row")) {
+                    const box = (x) => x.getBoundingClientRect(), text = [...row.querySelectorAll(":scope > h3, :scope > p")];
+                    const pictures = [...row.querySelectorAll(".tn, .sh")].map((x) => Math.round(box(x).top));
+                    (lines[Math.round(box(row).top)] ??= []).push({ top: pictures[0], gap: Math.round(pictures[0] - Math.max(...text.map((x) => box(x).bottom))) });
+                }
+                const one = Object.values(lines), h = (q) => document.querySelector(q)?.offsetHeight ?? 0;
+                const cap = [...document.querySelectorAll(".pm figcaption")].find((x) => x.textContent.startsWith("A competitor"));
+                return {
+                    rows: one.flat().length,
+                    longest: Math.max(...one.map((l) => l.length)),
+                    uneven: one.filter((l) => new Set(l.map((r) => r.top)).size > 1),
+                    holes: one.map((l) => Math.min(...l.map((r) => r.gap))).filter((gap) => gap < 11 || gap > 13),
+                    wraps: cap.offsetHeight > 30,
+                    tall: h('.pm .sh:has(img[src*="tall"])') > h(".pm .tn"),
+                };
+            })()"#,
+        );
+        assert_eq!(facts["rows"], json!(4), "{width} px: {facts}");
+        assert_eq!(facts["uneven"], json!([]), "{width} px: {facts}");
+        assert_eq!(facts["holes"], json!([]), "{width} px: {facts}");
+        assert_eq!(facts["wraps"], json!(true), "{width} px: {facts}");
+        assert_eq!(facts["tall"], json!(true), "{width} px: {facts}");
+        if width == 1440 {
+            assert!(
+                facts["longest"].as_u64() > Some(1),
+                "rows stand side by side: {facts}"
+            );
+        }
+    }
+}
+
 #[test]
 fn skipped_part_renders_neither_radio_nor_pane() {
     let _guard = test_lock();
