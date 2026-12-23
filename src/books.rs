@@ -5,9 +5,11 @@ use crate::spec::{
 };
 use serde_norway::{Mapping, Value};
 use sha2::{Digest, Sha256};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 use url::Url;
 
 trait JoinSep: Iterator<Item = String> + Sized {
@@ -388,6 +390,22 @@ fn phone_board_file(file: &Path) -> bool {
             .is_match(&x.rsplit('/').next().unwrap_or("").to_lowercase())
 }
 
+/// The boards of one step: a glob or a list, bare or under `boards`.
+fn step_boards(step: &Value) -> Option<&Value> {
+    if step.is_mapping() {
+        prop(Some(step), "boards")
+    } else {
+        Some(step)
+    }
+}
+
+/// The width a web-map row is drawn at: its own, else what the name of its `now` picture says.
+fn web_row_width(row: &serde_json::Value) -> u32 {
+    let now = row.get("now").and_then(|x| x.as_str()).unwrap_or("");
+    let named = if now.contains("390") { 390 } else { 1280 };
+    row.get("width").and_then(|x| x.as_u64()).unwrap_or(named) as u32
+}
+
 pub fn boards(s: &Spec, dir: &Path) -> Vec<Board> {
     let out = book_dir(dir);
     let locales = string_list(get(s, "market.locales"));
@@ -401,7 +419,11 @@ pub fn boards(s: &Spec, dir: &Path) -> Vec<Board> {
         file: PathBuf,
         size: &str,
     ) {
-        let (w, h) = if size == "web" { WEB_SIZE } else { PHONE_SIZE };
+        let (w, h) = if size == "web" && !phone_board_file(&file) {
+            WEB_SIZE
+        } else {
+            PHONE_SIZE
+        };
         let relpath = rel(dir, &file).replace('\\', "/");
         let mut stem = relpath.clone();
         for ext in [".html", ".htm"] {
@@ -441,8 +463,11 @@ pub fn boards(s: &Spec, dir: &Path) -> Vec<Board> {
                         opt_string(prop(Some(sc), "section")).unwrap_or_else(|| "Section".into());
                     let size =
                         opt_string(prop(Some(sc), "size")).unwrap_or_else(|| fallback.into());
-                    for f in scan_files(dir, prop(Some(sc), "boards"), false)
-                        .into_iter()
+                    let steps = prop(Some(sc), "steps").and_then(Value::as_sequence);
+                    let inputs = steps.into_iter().flatten().map(step_boards);
+                    for f in std::iter::once(prop(Some(sc), "boards"))
+                        .chain(inputs)
+                        .flat_map(|input| scan_files(dir, input, false))
                         .filter(|f| html_file(f))
                     {
                         push_board(&out, dir, &locales, all, &section, f, &size);
@@ -477,9 +502,7 @@ pub fn boards(s: &Spec, dir: &Path) -> Vec<Board> {
                     if let Some(target) = row.get("target").and_then(|x| x.as_str()) {
                         let file = base.join(target);
                         if file.exists() && html_file(&file) {
-                            let width =
-                                row.get("width").and_then(|x| x.as_u64()).unwrap_or(1280) as u32;
-                            let size = if width <= 500 || phone_board_file(&file) {
+                            let size = if web_row_width(&row) <= 500 {
                                 "phone"
                             } else {
                                 "web"
@@ -2057,46 +2080,154 @@ fn fig(cls: &str, l: &str, k: &str, kinds: &[&str], key: &str, inner: String) ->
     )
 }
 
-fn render_for(file: &Path, w: u32, renders: &[PathBuf], dir: &Path) -> (PathBuf, String, bool) {
-    let base = file
-        .file_name()
-        .and_then(|x| x.to_str())
-        .unwrap_or_default()
-        .to_lowercase();
-    let stem = regex::Regex::new(r"\.html?$")
-        .unwrap()
-        .replace(&base, "")
-        .to_string();
-    let candidates: Vec<_> = renders
-        .iter()
-        .filter(|r| {
-            let b = r
-                .file_name()
-                .and_then(|x| x.to_str())
-                .unwrap_or_default()
-                .to_lowercase();
-            b == format!("{base}-{w}.jpg")
-                || b == format!("{stem}-{w}.jpg")
-                || (b.starts_with(&format!("{stem}-")) && b.ends_with(&format!("-{w}.jpg")))
-        })
-        .collect();
-    let parent = file
-        .parent()
-        .and_then(|p| p.file_name())
-        .and_then(|x| x.to_str())
-        .unwrap_or_default()
-        .to_lowercase();
-    let hit = candidates
-        .iter()
-        .find(|r| {
-            r.to_string_lossy()
-                .replace('\\', "/")
-                .to_lowercase()
-                .contains(&format!("/{parent}/"))
-        })
-        .or_else(|| candidates.first());
-    if let Some(hit) = hit {
-        return ((*hit).clone(), String::new(), false);
+/// Every board of the book, by file name: whether a capture is a board's own depends on who else has that name.
+struct Names {
+    dir: PathBuf,
+    locales: Vec<String>,
+    boards: HashMap<String, Vec<(Vec<String>, PathBuf, u32)>>,
+}
+
+impl Names {
+    fn new(s: &Spec, dir: &Path) -> Rc<Self> {
+        let mut names = Names {
+            dir: dir.to_path_buf(),
+            locales: string_list(get(s, "market.locales"))
+                .iter()
+                .map(|l| l.to_lowercase())
+                .collect(),
+            boards: HashMap::new(),
+        };
+        for b in boards(s, dir) {
+            let at = names.folders(&b.file);
+            let known = names.boards.entry(norm_stem(&b.file)).or_default();
+            known.push((at, b.file, b.w));
+        }
+        Rc::new(names)
+    }
+
+    /// The folders of a file as the project sees them: where the project itself lies says nothing.
+    fn folders(&self, file: &Path) -> Vec<String> {
+        let path = rel(&self.dir, file).replace('\\', "/").to_lowercase();
+        let mut folders: Vec<_> = path
+            .split('/')
+            .filter(|f| !matches!(*f, "" | "." | ".."))
+            .map(String::from)
+            .collect();
+        folders.pop();
+        folders
+    }
+
+    /// The declared locale a file stands under: the nearest folder named like one, `de` also for `de-DE`; else the default.
+    fn language(&self, folders: &[String]) -> Option<&String> {
+        let named = |f: &String| {
+            self.locales.iter().find(|l| *l == f).or_else(|| {
+                self.locales
+                    .iter()
+                    .find(|l| l.split('-').next() == Some(f.as_str()))
+            })
+        };
+        folders
+            .iter()
+            .rev()
+            .find_map(named)
+            .or(self.locales.first())
+    }
+
+    /// How well a capture's folders fit a board's, the better the greater: the board's folders found in the capture's path
+    /// in the same order, the nearest counting most, then how few are not found.
+    fn fit(
+        &self,
+        board: &Path,
+        at: &[String],
+        capture: &[String],
+    ) -> Option<(Vec<bool>, Reverse<usize>)> {
+        let own = locale_variant(board, &self.locales);
+        let language = self.language(capture);
+        if language != self.language(at) && language != own.as_ref() {
+            return None;
+        }
+        let mut left = capture;
+        let mut found: Vec<bool> = at
+            .iter()
+            .rev()
+            .map(|f| match left.iter().rposition(|c| c == f) {
+                Some(i) => {
+                    left = &left[..i];
+                    true
+                }
+                None => false,
+            })
+            .collect();
+        let missing = found.iter().filter(|x| !**x).count();
+        found.truncate(found.iter().rposition(|x| *x).map_or(0, |i| i + 1));
+        Some((found, Reverse(missing)))
+    }
+}
+
+/// The captures a person already has, by file name. `<board>-<width>.jpg` is the capture of that board and of no other
+/// (`home-dark-390.jpg` is not `home`), and its folders settle which of several is meant.
+struct Captures {
+    by_name: HashMap<String, Vec<(Vec<String>, PathBuf)>>,
+    names: Rc<Names>,
+}
+
+impl Captures {
+    fn new(files: Vec<PathBuf>, names: &Rc<Names>) -> Self {
+        let mut by_name = HashMap::<String, Vec<_>>::new();
+        for f in files {
+            let name = f.file_name().unwrap_or_default().to_string_lossy();
+            let entry = by_name.entry(name.to_lowercase()).or_default();
+            entry.push((names.folders(&f), f));
+        }
+        Captures {
+            by_name,
+            names: names.clone(),
+        }
+    }
+
+    /// The board's own capture: its folders fit this board, and no other board of that name as well or better. Of several,
+    /// the best fit, then the shortest way; between two equals nobody guesses, and the tile says it is not rendered yet.
+    fn of(&self, board: &Path, w: u32) -> Option<&Path> {
+        let base = board.file_name()?.to_string_lossy().to_lowercase();
+        let stem = norm_stem(board);
+        let at = self.names.folders(board);
+        let rivals: Vec<_> = self
+            .names
+            .boards
+            .get(&stem)
+            .into_iter()
+            .flatten()
+            .filter(|(folders, _, width)| *folders != at && *width == w)
+            .collect();
+        let mut found: Vec<_> = [&base, &stem]
+            .iter()
+            .enumerate()
+            .flat_map(|(spelling, name)| {
+                let named = self.by_name.get(&format!("{name}-{w}.jpg"));
+                named.into_iter().flatten().map(move |c| (spelling, c))
+            })
+            .filter_map(|(spelling, (folders, file))| {
+                let fit = self.names.fit(board, &at, folders)?;
+                let theirs = rivals
+                    .iter()
+                    .filter_map(|(at, b, _)| self.names.fit(b, at, folders))
+                    .max();
+                (theirs.as_ref() < Some(&fit))
+                    .then_some(((Reverse(fit), folders.len(), spelling), file))
+            })
+            .collect();
+        found.sort();
+        match found.as_slice() {
+            [(best, _), (next, _), ..] if best == next => None,
+            [(_, file), ..] => Some(file),
+            [] => None,
+        }
+    }
+}
+
+fn render_for(file: &Path, w: u32, renders: &Captures, dir: &Path) -> (PathBuf, String, bool) {
+    if let Some(hit) = renders.of(file, w) {
+        return (hit.to_path_buf(), String::new(), false);
     }
     let mut rel = rel(dir, file).replace('\\', "/");
     for ext in [".html", ".htm"] {
@@ -2122,7 +2253,7 @@ fn frame_fig(
     title: &str,
     w: u32,
     h: u32,
-    renders: &[PathBuf],
+    renders: &Captures,
     dir: &Path,
     out: &Path,
     locale: &str,
@@ -2352,11 +2483,11 @@ struct SectionPack {
     sc: Mapping,
     rows: BTreeMap<String, RowPack>,
     steps: Vec<StepPack>,
-    renders: Vec<PathBuf>,
+    renders: Captures,
     now: Vec<CaptureIdx>,
 }
 
-fn section_boards(s: &Spec, dir: &Path, book: &Mapping) -> Vec<SectionPack> {
+fn section_boards(s: &Spec, dir: &Path, book: &Mapping, names: &Rc<Names>) -> Vec<SectionPack> {
     let locales = string_list(get(s, "market.locales"));
     let dflt = first_locale(s);
     let superseded: HashSet<String> = listify(book.get(yaml_key("superseded")))
@@ -2398,12 +2529,7 @@ fn section_boards(s: &Spec, dir: &Path, book: &Mapping) -> Vec<SectionPack> {
             .into_iter()
             .enumerate()
         {
-            let input = if st.is_string() {
-                Some(&st)
-            } else {
-                prop(Some(&st), "boards")
-            };
-            let files = scan_files(dir, input, false)
+            let files = scan_files(dir, step_boards(&st), false)
                 .into_iter()
                 .filter(|f| html_file(f))
                 .collect::<Vec<_>>();
@@ -2452,11 +2578,14 @@ fn section_boards(s: &Spec, dir: &Path, book: &Mapping) -> Vec<SectionPack> {
                     locale: loc,
                 });
         }
-        let renders = scan_files(
-            dir,
-            sc.get(yaml_key("shots"))
-                .or_else(|| book.get(yaml_key("shots"))),
-            true,
+        let renders = Captures::new(
+            scan_files(
+                dir,
+                sc.get(yaml_key("shots"))
+                    .or_else(|| book.get(yaml_key("shots"))),
+                true,
+            ),
+            names,
         );
         let now_files = scan_files(
             dir,
@@ -2483,7 +2612,7 @@ fn render_section_rows(
     sc: &Mapping,
     rows: &BTreeMap<String, RowPack>,
     steps: &[StepPack],
-    renders: &[PathBuf],
+    renders: &Captures,
     now: &[CaptureIdx],
     beside: &HashMap<String, Vec<(PathBuf, String)>>,
     prefix: &str,
@@ -2619,9 +2748,17 @@ fn section_note(sc: &Mapping) -> String {
 }
 
 fn board_rows(s: &Spec, dir: &Path, out: &Path, book: &Mapping, prefix: &str) -> String {
+    // gathered once: a flow shows many boards of one folder of captures
+    let flow_captures = if book.contains_key(yaml_key("flows")) {
+        scan_files(dir, book.get(yaml_key("shots")), true)
+    } else {
+        vec![]
+    };
+    let names = Names::new(s, dir);
+    let flow_captures = Captures::new(flow_captures, &names);
     let dflt = first_locale(s);
     let beside = beside_index(s, dir);
-    let secs = section_boards(s, dir, book);
+    let secs = section_boards(s, dir, book, &names);
     let media = if prefix == "d" {
         desktop_images(s, dir, Some(out))
     } else {
@@ -2677,7 +2814,7 @@ fn board_rows(s: &Spec, dir: &Path, out: &Path, book: &Mapping, prefix: &str) ->
                                 .filter(|f| f.exists())
                                 .map(|f| {
                                     let is_phone = prefix == "m";
-                                    frame_fig(&f, &titleize(f.file_stem().and_then(|x| x.to_str()).unwrap_or("")), if is_phone { 390 } else { 1280 }, if is_phone { 844 } else { 800 }, &scan_files(dir, book.get(yaml_key("shots")), true), dir, out, &dflt, &["board"], &logical_key(dir, &f, std::slice::from_ref(&dflt)), None, None, None)
+                                    frame_fig(&f, &titleize(f.file_stem().and_then(|x| x.to_str()).unwrap_or("")), if is_phone { 390 } else { 1280 }, if is_phone { 844 } else { 800 }, &flow_captures, dir, out, &dflt, &["board"], &logical_key(dir, &f, std::slice::from_ref(&dflt)), None, None, None)
                                 })
                                 .join("<span class=\"arr\">→</span>");
                             format!(
@@ -2957,7 +3094,8 @@ fn web_map_part(s: &Spec, dir: &Path, out: &Path, web: &Mapping) -> String {
     let base = opt_string(web.get(yaml_key("base")))
         .map(|b| dir.join(b))
         .unwrap_or_else(|| map_path.parent().unwrap_or(dir).to_path_buf());
-    let renders = scan_files(dir, web.get(yaml_key("shots")), true);
+    let names = Names::new(s, dir);
+    let renders = Captures::new(scan_files(dir, web.get(yaml_key("shots")), true), &names);
     let now_files = scan_files(dir, web.get(yaml_key("now")), true);
     let now_by_name: HashMap<String, PathBuf> = now_files
         .iter()
@@ -3035,7 +3173,7 @@ fn web_map_part(s: &Spec, dir: &Path, out: &Path, web: &Mapping) -> String {
             if sc.get(yaml_key("steps")).is_some() {
                 let mut onebook = web.clone();
                 onebook.insert(yaml_key("sections"), Value::Sequence(vec![Value::Mapping(sc.clone())]));
-                if let Some(pack) = section_boards(s, dir, &onebook).into_iter().next() {
+                if let Some(pack) = section_boards(s, dir, &onebook, &names).into_iter().next() {
                     step_rs = render_section_rows(s, dir, out, &pack.sc, &pack.rows, &pack.steps, &pack.renders, &pack.now, &beside, "w", true);
                 }
             }
@@ -3043,7 +3181,7 @@ fn web_map_part(s: &Spec, dir: &Path, out: &Path, web: &Mapping) -> String {
                 .iter()
                 .map(|m| {
                     let now = m.get("now").and_then(|x| if x.is_null() { None } else { x.as_str() }).unwrap_or("");
-                    let width = m.get("width").and_then(|x| x.as_u64()).unwrap_or(if now.contains("390") { 390 } else { 1280 }) as u32;
+                    let width = web_row_width(m);
                     let narrow = width <= 500;
                     let target = m.get("target").and_then(|x| x.as_str()).map(|x| base.join(x));
                     let target_exists = target.as_ref().map(|x| x.exists()).unwrap_or(false);
