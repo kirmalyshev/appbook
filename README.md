@@ -116,6 +116,7 @@ parts:
     icons:
       - file: assets/icon.svg
         label: Light       # optional; the file name is the fallback label
+    note: The plate is the brand. # optional line beside the icons; `app.pitch` is the intro above them
   links:
     Direction: direction.html
   landing:
