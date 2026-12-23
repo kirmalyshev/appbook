@@ -352,6 +352,10 @@ fn chrome_start_error(chrome: &Path, base: impl AsRef<str>) -> String {
     }
 }
 
+/// Keeps Chrome off the macOS login keychain: without these it asks for the password of 'Chromium Safe Storage' in a
+/// window. Every start of a browser needs them, the tests' own included.
+pub const NO_KEYCHAIN: [&str; 2] = ["--use-mock-keychain", "--password-store=basic"];
+
 const CHROME_ARGS: &[&str] = &[
     "--headless=new",
     "--disable-gpu",
@@ -360,9 +364,8 @@ const CHROME_ARGS: &[&str] = &[
     "--no-default-browser-check",
     "--remote-debugging-port=0",
     "--no-sandbox",
-    // Keep macOS Chrome off the login keychain ('Chromium Safe Storage' password dialog).
-    "--use-mock-keychain",
-    "--password-store=basic",
+    NO_KEYCHAIN[0],
+    NO_KEYCHAIN[1],
 ];
 
 struct CdpBrowser {
