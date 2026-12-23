@@ -820,15 +820,15 @@ fn a_picture_that_loads_late_keeps_its_line_even() {
     let _guard = test_lock();
     let dir = mk();
     fs::create_dir_all(dir.path().join("desk")).unwrap();
-    // a black 1200 x 700 bitmap; the browser goes by the content, not by the name
+    // a black 480 x 280 bitmap; the browser goes by the content, not by the name
     let mut picture = b"BM".to_vec();
     for n in [
-        62 + 152 * 700,
+        62 + 60 * 280,
         0,
         62,
         40,
-        1200,
-        700,
+        480,
+        280,
         1 | 1 << 16,
         0,
         0,
@@ -841,7 +841,7 @@ fn a_picture_that_loads_late_keeps_its_line_even() {
     ] {
         picture.extend(n.to_le_bytes());
     }
-    picture.resize(62 + 152 * 700, 0);
+    picture.resize(62 + 60 * 280, 0);
     for name in [
         "a",
         "b-window-with-a-name-that-is-long-enough-to-wrap-above-it",
