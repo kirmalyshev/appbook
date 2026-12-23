@@ -2027,52 +2027,94 @@ pub fn compare_book(s: &Spec, dir: &Path) -> String {
 
 // ── the six-part design book ───────────────────────────────────────────────────────────────────────────────
 
-/// What a board says about itself: its `<title>` without the app's name, and its `<meta name="description">`.
+/// The characters a hand-written title spells as `&name;`. A name that is not here stays as it was written.
+const ENTITIES: &str = "amp & lt < gt > quot \" apos ' middot · bull • ndash – mdash — hellip … lsquo ‘ rsquo ’ \
+    sbquo ‚ ldquo “ rdquo ” bdquo „ laquo « raquo » rarr → larr ← times × deg ° copy © reg ® trade ™ euro € pound £ \
+    auml ä ouml ö uuml ü Auml Ä Ouml Ö Uuml Ü szlig ß eacute é egrave è ecirc ê agrave à acirc â ccedil ç ntilde ñ \
+    aacute á iacute í oacute ó uacute ú";
+
+/// The text of a piece of HTML that holds no tags: entities read once, white space as one space.
+fn html_text(raw: &str) -> Option<String> {
+    let text = regex::Regex::new(r"&(?:#(\d+)|#[xX]([0-9a-fA-F]+)|(\w+));")
+        .unwrap()
+        .replace_all(raw, |m: &regex::Captures| {
+            let code = match (m.get(1), m.get(2)) {
+                (Some(n), _) => n.as_str().parse().ok(),
+                (_, Some(n)) => u32::from_str_radix(n.as_str(), 16).ok(),
+                _ => None,
+            };
+            let name = m.get(3).map(|n| n.as_str());
+            let mut known = ENTITIES.split_whitespace();
+            if name == Some("nbsp") || code == Some(0xa0) {
+                " ".to_string()
+            } else if let Some(c) = code.and_then(char::from_u32) {
+                c.to_string()
+            } else if let Some(c) = name.and_then(|n| {
+                known.find(|word| *word == n)?;
+                known.next()
+            }) {
+                c.to_string()
+            } else {
+                m[0].to_string()
+            }
+        })
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(text).filter(|t| !t.is_empty())
+}
+
+/// `title` without the app's name at its end, which counts as the app's only behind a separator: `Goal | Meal`, not
+/// `PreMeal`, not `Order a Meal`. None when nothing else is left.
+fn without_app_name(title: &str, app: &str) -> Option<String> {
+    let Some(before) = title.strip_suffix(app).filter(|_| !app.is_empty()) else {
+        return Some(title.to_string());
+    };
+    let own = before.trim_end();
+    if own.is_empty() {
+        return None;
+    }
+    let bare = own.trim_end_matches(['|', '-', '–', '—', '·', '•', ':']);
+    // a hyphen with no space on either side joins one word
+    let apart = own.ends_with('|') || own.len() < before.len() || bare.ends_with(' ');
+    if bare.len() == own.len() || !apart {
+        return Some(title.to_string());
+    }
+    Some(bare.trim_end().to_string()).filter(|t| !t.is_empty())
+}
+
+/// What a board says about itself: its `<title>` without the app's name, and its `<meta name="description">`. Only the
+/// head is asked, which ends at the first tag that cannot stand in it: `<body>` may be missing, and an icon in the page
+/// has a `<title>` too.
 fn board_says(file: &Path, app: &str) -> (Option<String>, Option<String>) {
     let html = fs::read_to_string(file).unwrap_or_default();
-    let head = html.find("<body").map_or(html.as_str(), |i| &html[..i]);
-    let plain = |t: &str| {
-        let mut t = t.split_whitespace().collect::<Vec<_>>().join(" ");
-        for (code, c) in [
-            ("&lt;", "<"),
-            ("&gt;", ">"),
-            ("&quot;", "\""),
-            ("&#39;", "'"),
-            ("&amp;", "&"),
-        ] {
-            t = t.replace(code, c);
-        }
-        Some(t).filter(|t| !t.is_empty())
+    let piece = regex::Regex::new(
+        r#"(?is)<!--.*?-->|<style\b.*?</style\s*>|<script\b.*?</script\s*>|<title\b[^>]*>(.*?)</title\s*>|(<meta\b(?:"[^"]*"|'[^']*'|[^'">])*>)|<([a-z][\w-]*)"#,
+    )
+    .unwrap();
+    let attr = |tag: &str, name: &str| {
+        let re = format!(r#"(?is)\s{name}\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))"#);
+        let found = regex::Regex::new(&re).unwrap().captures(tag)?;
+        let value = found.iter().skip(1).flatten().next()?;
+        html_text(value.as_str())
     };
-    let first = |re: &str, text: &str| {
-        let found = regex::Regex::new(re).unwrap().captures(text)?;
-        found
-            .iter()
-            .skip(1)
-            .flatten()
-            .next()
-            .and_then(|m| plain(m.as_str()))
-    };
-    let title = first(r"(?is)<title[^>]*>(.*?)</title>", head).and_then(|t| {
-        let own = match t.rsplit_once(app) {
-            Some((own, "")) if !app.is_empty() => {
-                own.trim_end_matches([' ', '|', '-', '–', '—', '·', ':'])
+    let (mut title, mut note) = (None, None);
+    for m in piece.captures_iter(&html) {
+        if let Some(t) = m.get(1) {
+            title = title.or_else(|| html_text(t.as_str()));
+        } else if let Some(tag) = m.get(2) {
+            let named = attr(tag.as_str(), "name");
+            if note.is_none() && named.is_some_and(|n| n.eq_ignore_ascii_case("description")) {
+                note = attr(tag.as_str(), "content");
             }
-            _ => &t,
-        };
-        plain(own)
-    });
-    let note = regex::Regex::new(r"(?is)<meta\b[^>]*>")
-        .unwrap()
-        .find_iter(head)
-        .find(|m| first(r#"(?is)\sname\s*=\s*["']?(description)\b"#, m.as_str()).is_some())
-        .and_then(|m| {
-            first(
-                r#"(?is)\scontent\s*=\s*(?:"([^"]*)"|'([^']*)')"#,
-                m.as_str(),
-            )
-        });
-    (title, note)
+        } else if let Some(tag) = m.get(3) {
+            let inside = ["html", "head", "link", "base", "noscript", "template"];
+            if !inside.contains(&tag.as_str().to_lowercase().as_str()) {
+                break;
+            }
+        }
+    }
+    (title.and_then(|t| without_app_name(&t, app)), note)
 }
 
 fn titleize(s: &str) -> String {

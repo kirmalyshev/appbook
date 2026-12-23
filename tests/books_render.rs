@@ -334,6 +334,41 @@ fn a_row_says_what_the_board_or_the_config_says() {
     assert!(!d.contains("Heute"), "the row speaks the default language");
 }
 
+#[test]
+fn a_board_s_title_and_note_are_read_as_a_browser_reads_them() {
+    let t = tmp();
+    let dir = t.path();
+    fs::create_dir_all(dir.join("boards")).unwrap();
+    for (name, html) in [
+        ("dash", "<title>Goal &mdash; Meal</title><meta name=description content='It&rsquo;s one&nbsp;tap &#8212; &#x64;one &amp;lt; &unknown;'>"),
+        ("word", "<title>Pick a PreMeal</title>"),
+        ("sentence", "<title>Order a Meal</title>"),
+        ("hyphen", "<title>The Pre-Meal</title>"),
+        ("pipe", "<title>Plan|Meal</title>"),
+        ("icon-only", "<svg><title>Close icon</title></svg>"),
+        ("upper", "<HTML><HEAD></HEAD><BODY><svg><title>Upper icon</title></svg></BODY></HTML>"),
+        ("comment", "<!-- <title>Old</title> --><style>b{content:'<title>Css</title>'}</style><title>New one</title><p>"),
+        ("short", "<title>Two metas</title><meta name=\"description-short\" content=\"wrong\"><meta content=\"More > less\" name=\"Description\">"),
+    ] {
+        fs::write(dir.join(format!("boards/{name}.html")), html).unwrap();
+    }
+    let s = yaml("app:\n  name: Meal\nparts:\n  mobile:\n    sections:\n      - section: All\n        boards: boards/*.html\n");
+    let d = design_book(&s, dir);
+    for row in [
+        "<h3>Goal</h3><p>It’s one tap — done &#38;lt; &#38;unknown;</p><div",
+        "<h3>Pick a PreMeal</h3><div",
+        "<h3>Order a Meal</h3><div",
+        "<h3>The Pre-Meal</h3><div",
+        "<h3>Plan</h3><div",
+        "<h3>Icon Only</h3><div",
+        "<h3>Upper</h3><div",
+        "<h3>New one</h3><div",
+        "<h3>Two metas</h3><p>More &#62; less</p><div",
+    ] {
+        assert!(d.contains(row), "{row}");
+    }
+}
+
 // "design: an empty web section says it is not on the web"
 #[test]
 fn design_empty_web_section_not_on_web() {
