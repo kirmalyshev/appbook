@@ -70,6 +70,7 @@ impl Browser {
             .port();
         let data = tempfile::tempdir().unwrap();
         let child = Command::new(chrome)
+            .args(appbook::thumbs::NO_KEYCHAIN)
             .args([
                 "--headless",
                 "--disable-gpu",
