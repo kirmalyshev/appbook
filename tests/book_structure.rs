@@ -643,6 +643,51 @@ fn design_desktop_radio_shows_its_wide_pane() {
     );
 }
 
+// "design and compare: no part is wider than the window; a long flow scrolls inside its row"
+#[test]
+fn no_part_is_wider_than_the_window() {
+    let _guard = test_lock();
+    let dir = mk();
+    let mut s = load(&dir.path().join("appbook.yaml"));
+    let flow = "boards/home.html, ".repeat(14);
+    set(
+        &mut s,
+        "parts.mobile.flows",
+        yaml(&format!("- title: A long way\n  boards: [{flow}]\n")),
+    );
+    build(&s, dir.path());
+    let mut br = Browser::launch();
+    for file in ["design.html", "compare.html"] {
+        let page = br.open_book(dir.path(), file);
+        for width in [390, 768, 1440] {
+            br.rpc(
+                "Emulation.setDeviceMetricsOverride",
+                json!({ "width": width, "height": 900, "deviceScaleFactor": 1, "mobile": false }),
+                Some(&page),
+            );
+            let wide = br.eval(
+                &page,
+                r#"(() => {
+                    const d = document.documentElement, parts = [...document.querySelectorAll('input[name="part"]')];
+                    const over = () => d.scrollWidth - d.clientWidth;
+                    if (!parts.length) return over() > 0 ? ["page +" + over()] : [];
+                    return parts.flatMap((p) => (p.click(), over() > 0 ? [p.value + " +" + over()] : []));
+                })()"#,
+            );
+            assert_eq!(wide, json!([]), "{file} at {width} px");
+        }
+        if file == "design.html" {
+            br.pick(&page, "part", "mobile");
+            let scrolls = br.eval(&page, r#"[...document.querySelectorAll(".pm .prow .fs")].some((f) => f.scrollWidth > f.clientWidth + 500)"#);
+            assert_eq!(
+                scrolls,
+                json!(true),
+                "the flow is whole and scrolls in its row"
+            );
+        }
+    }
+}
+
 #[test]
 fn skipped_part_renders_neither_radio_nor_pane() {
     let _guard = test_lock();

@@ -7,6 +7,7 @@ kind = "claude"
 args = ["--model", "opus", "--permission-mode", "auto"]
 unset_env = ["CLAUDE_CONFIG_DIR"]
 prefix = "o-"
+review = "reviewer"
 
 # First match wins. sonnet is never routed to: pick it with --profile (Kirill 28 Nov 10:55).
 # opus only by label: a bare word like "research" in an issue body routed implementation #60 to opus.
@@ -31,6 +32,7 @@ kind = "devin"
 args = ["--model", "swe-2-1"]
 prefix = "dv-"
 cap = 1
+review = "reviewer"
 fallback = "agy"
 handoff_min = 5
 
@@ -39,6 +41,7 @@ kind = "agy"
 args = ["--dangerously-skip-permissions"]
 prefix = "g-"
 cap = 1
+review = "reviewer"
 
 # Sonnet as implementer while agy is blocked (Kirill 28 Nov 10:55); picked with --profile sonnet.
 [profiles.sonnet]
@@ -47,3 +50,12 @@ args = ["--model", "sonnet", "--dangerously-skip-permissions"]
 unset_env = ["CLAUDE_CONFIG_DIR"]
 prefix = "s-"
 cap = 1
+review = "reviewer"
+
+# Reads a pull request at READY and decides; seats of its own, so a review never waits for an implementer.
+[profiles.reviewer]
+kind = "claude"
+args = ["--model", "opus", "--permission-mode", "auto"]
+unset_env = ["CLAUDE_CONFIG_DIR"]
+prefix = "v-"
+cap = 2
