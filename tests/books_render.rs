@@ -979,3 +979,79 @@ fn compare_search_phone_ranks_competitors_by_country_rating_count_unless_listed(
         ["delta", "alpha"]
     );
 }
+
+// "design: a board shows its own capture, or none"
+#[test]
+fn a_board_shows_its_own_capture_or_none() {
+    let book = |captures: &[&str], boards: &[&str]| {
+        let t = tmp();
+        let dir = t.path();
+        for f in captures.iter().chain(boards) {
+            fs::create_dir_all(dir.join(f).parent().unwrap()).unwrap();
+            fs::write(dir.join(f), "").unwrap();
+        }
+        let s = yaml("market:\n  locales: [en, de]\nparts:\n  mobile:\n    shots: renders/**/*.jpg\n    sections:\n      - section: All\n        boards: boards/**/*.html\n");
+        let d = design_book(&s, dir);
+        // the picture of each tile, in the order of the boards
+        boards
+            .iter()
+            .map(|b| {
+                let link = d
+                    .find(&format!("href=\"../{b}\""))
+                    .unwrap_or_else(|| panic!("{b} is not in the book"));
+                let img = d[..link].rfind("<img src=\"").unwrap() + 10;
+                d[img..img + d[img..].find('"').unwrap()].to_string()
+            })
+            .collect::<Vec<_>>()
+    };
+    let own = |b: &str| format!("./shots/{b}-390.jpg"); // what `appbook thumbs` draws
+
+    // a longer name is another board, whichever sorts first
+    assert_eq!(
+        book(
+            &["renders/home-dark-390.jpg", "renders/home-390.jpg"],
+            &["boards/home.html"]
+        ),
+        ["../renders/home-390.jpg"]
+    );
+    assert_eq!(
+        book(&["renders/home-dark-390.jpg"], &["boards/home.html"]),
+        [own("boards/home")]
+    );
+    // both spellings of the name
+    assert_eq!(
+        book(&["renders/home.html-390.jpg"], &["boards/home.html"]),
+        ["../renders/home.html-390.jpg"]
+    );
+    // the same name in several folders: the board's own folder, then the shortest way to it
+    assert_eq!(
+        book(
+            &[
+                "renders/app/home-390.jpg",
+                "renders/old/app/home-390.jpg",
+                "renders/web/home-390.jpg"
+            ],
+            &["boards/app/home.html", "boards/web/home.html"]
+        ),
+        ["../renders/app/home-390.jpg", "../renders/web/home-390.jpg"]
+    );
+    // a folder of another language is another picture, and between two equals nobody guesses
+    assert_eq!(
+        book(&["renders/de/home-390.jpg"], &["boards/home.html"]),
+        [own("boards/home")]
+    );
+    assert_eq!(
+        book(
+            &["renders/de/home-390.jpg", "renders/home-390.jpg"],
+            &["boards/de/home.html"]
+        ),
+        ["../renders/de/home-390.jpg"]
+    );
+    assert_eq!(
+        book(
+            &["renders/a/home-390.jpg", "renders/b/home-390.jpg"],
+            &["boards/home.html"]
+        ),
+        [own("boards/home")]
+    );
+}

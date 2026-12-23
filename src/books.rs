@@ -2057,46 +2057,90 @@ fn fig(cls: &str, l: &str, k: &str, kinds: &[&str], key: &str, inner: String) ->
     )
 }
 
-fn render_for(file: &Path, w: u32, renders: &[PathBuf], dir: &Path) -> (PathBuf, String, bool) {
-    let base = file
-        .file_name()
-        .and_then(|x| x.to_str())
-        .unwrap_or_default()
-        .to_lowercase();
-    let stem = regex::Regex::new(r"\.html?$")
-        .unwrap()
-        .replace(&base, "")
-        .to_string();
-    let candidates: Vec<_> = renders
-        .iter()
-        .filter(|r| {
-            let b = r
-                .file_name()
-                .and_then(|x| x.to_str())
-                .unwrap_or_default()
-                .to_lowercase();
-            b == format!("{base}-{w}.jpg")
-                || b == format!("{stem}-{w}.jpg")
-                || (b.starts_with(&format!("{stem}-")) && b.ends_with(&format!("-{w}.jpg")))
-        })
-        .collect();
-    let parent = file
-        .parent()
-        .and_then(|p| p.file_name())
-        .and_then(|x| x.to_str())
-        .unwrap_or_default()
-        .to_lowercase();
-    let hit = candidates
-        .iter()
-        .find(|r| {
-            r.to_string_lossy()
-                .replace('\\', "/")
-                .to_lowercase()
-                .contains(&format!("/{parent}/"))
-        })
-        .or_else(|| candidates.first());
-    if let Some(hit) = hit {
-        return ((*hit).clone(), String::new(), false);
+/// The captures a person already has, by file name. `<board>-<width>.jpg` is the capture of that board and of no other
+/// (`home-dark-390.jpg` is not `home`), and its folder settles which of several is meant.
+struct Captures {
+    by_name: HashMap<String, Vec<(Vec<String>, PathBuf)>>,
+    locales: Vec<String>,
+}
+
+impl Captures {
+    fn new(files: Vec<PathBuf>, locales: &[String]) -> Self {
+        let mut by_name = HashMap::<String, Vec<_>>::new();
+        for f in files {
+            let name = f.file_name().unwrap_or_default().to_string_lossy();
+            by_name
+                .entry(name.to_lowercase())
+                .or_default()
+                .push((folders(&f), f));
+        }
+        Captures {
+            by_name,
+            locales: locales.iter().map(|l| l.to_lowercase()).collect(),
+        }
+    }
+
+    /// The language a file stands under: a folder named like a declared locale, else the default.
+    fn language(&self, folders: &[String]) -> Option<String> {
+        folders
+            .iter()
+            .rev()
+            .find(|f| self.locales.contains(f))
+            .or(self.locales.first())
+            .cloned()
+    }
+
+    /// The board's own capture. Of several, the one that shares the most folders with the board, then the one with the
+    /// shortest way to it; between two equals nobody guesses, and the tile says it is not rendered yet.
+    fn of(&self, board: &Path, w: u32) -> Option<&Path> {
+        let base = board.file_name()?.to_string_lossy().to_lowercase();
+        let stem = base
+            .strip_suffix(".html")
+            .or(base.strip_suffix(".htm"))
+            .unwrap_or(&base);
+        let at = folders(board);
+        let languages = [
+            self.language(&at),
+            locale_variant(board, &self.locales).or_else(|| self.language(&at)),
+        ];
+        let mut found: Vec<_> = [&base, stem]
+            .iter()
+            .enumerate()
+            .flat_map(|(spelling, name)| {
+                let named = self.by_name.get(&format!("{name}-{w}.jpg"));
+                named.into_iter().flatten().map(move |c| (spelling, c))
+            })
+            .filter(|(_, (dirs, _))| languages.contains(&self.language(dirs)))
+            .map(|(spelling, (dirs, file))| {
+                let shared = at
+                    .iter()
+                    .rev()
+                    .zip(dirs.iter().rev())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                ((std::cmp::Reverse(shared), dirs.len(), spelling), file)
+            })
+            .collect();
+        found.sort();
+        match found.as_slice() {
+            [(best, _), (next, _), ..] if best == next => None,
+            [(_, file), ..] => Some(file),
+            [] => None,
+        }
+    }
+}
+
+fn folders(file: &Path) -> Vec<String> {
+    file.parent()
+        .into_iter()
+        .flat_map(|p| p.components())
+        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        .collect()
+}
+
+fn render_for(file: &Path, w: u32, renders: &Captures, dir: &Path) -> (PathBuf, String, bool) {
+    if let Some(hit) = renders.of(file, w) {
+        return (hit.to_path_buf(), String::new(), false);
     }
     let mut rel = rel(dir, file).replace('\\', "/");
     for ext in [".html", ".htm"] {
@@ -2122,7 +2166,7 @@ fn frame_fig(
     title: &str,
     w: u32,
     h: u32,
-    renders: &[PathBuf],
+    renders: &Captures,
     dir: &Path,
     out: &Path,
     locale: &str,
@@ -2352,7 +2396,7 @@ struct SectionPack {
     sc: Mapping,
     rows: BTreeMap<String, RowPack>,
     steps: Vec<StepPack>,
-    renders: Vec<PathBuf>,
+    renders: Captures,
     now: Vec<CaptureIdx>,
 }
 
@@ -2452,11 +2496,14 @@ fn section_boards(s: &Spec, dir: &Path, book: &Mapping) -> Vec<SectionPack> {
                     locale: loc,
                 });
         }
-        let renders = scan_files(
-            dir,
-            sc.get(yaml_key("shots"))
-                .or_else(|| book.get(yaml_key("shots"))),
-            true,
+        let renders = Captures::new(
+            scan_files(
+                dir,
+                sc.get(yaml_key("shots"))
+                    .or_else(|| book.get(yaml_key("shots"))),
+                true,
+            ),
+            &locales,
         );
         let now_files = scan_files(
             dir,
@@ -2483,7 +2530,7 @@ fn render_section_rows(
     sc: &Mapping,
     rows: &BTreeMap<String, RowPack>,
     steps: &[StepPack],
-    renders: &[PathBuf],
+    renders: &Captures,
     now: &[CaptureIdx],
     beside: &HashMap<String, Vec<(PathBuf, String)>>,
     prefix: &str,
@@ -2619,6 +2666,13 @@ fn section_note(sc: &Mapping) -> String {
 }
 
 fn board_rows(s: &Spec, dir: &Path, out: &Path, book: &Mapping, prefix: &str) -> String {
+    // gathered once: a flow shows many boards of one folder of captures
+    let flow_captures = if book.contains_key(yaml_key("flows")) {
+        scan_files(dir, book.get(yaml_key("shots")), true)
+    } else {
+        vec![]
+    };
+    let flow_captures = Captures::new(flow_captures, &string_list(get(s, "market.locales")));
     let dflt = first_locale(s);
     let beside = beside_index(s, dir);
     let secs = section_boards(s, dir, book);
@@ -2677,7 +2731,7 @@ fn board_rows(s: &Spec, dir: &Path, out: &Path, book: &Mapping, prefix: &str) ->
                                 .filter(|f| f.exists())
                                 .map(|f| {
                                     let is_phone = prefix == "m";
-                                    frame_fig(&f, &titleize(f.file_stem().and_then(|x| x.to_str()).unwrap_or("")), if is_phone { 390 } else { 1280 }, if is_phone { 844 } else { 800 }, &scan_files(dir, book.get(yaml_key("shots")), true), dir, out, &dflt, &["board"], &logical_key(dir, &f, std::slice::from_ref(&dflt)), None, None, None)
+                                    frame_fig(&f, &titleize(f.file_stem().and_then(|x| x.to_str()).unwrap_or("")), if is_phone { 390 } else { 1280 }, if is_phone { 844 } else { 800 }, &flow_captures, dir, out, &dflt, &["board"], &logical_key(dir, &f, std::slice::from_ref(&dflt)), None, None, None)
                                 })
                                 .join("<span class=\"arr\">→</span>");
                             format!(
@@ -2957,7 +3011,10 @@ fn web_map_part(s: &Spec, dir: &Path, out: &Path, web: &Mapping) -> String {
     let base = opt_string(web.get(yaml_key("base")))
         .map(|b| dir.join(b))
         .unwrap_or_else(|| map_path.parent().unwrap_or(dir).to_path_buf());
-    let renders = scan_files(dir, web.get(yaml_key("shots")), true);
+    let renders = Captures::new(
+        scan_files(dir, web.get(yaml_key("shots")), true),
+        &string_list(get(s, "market.locales")),
+    );
     let now_files = scan_files(dir, web.get(yaml_key("now")), true);
     let now_by_name: HashMap<String, PathBuf> = now_files
         .iter()
