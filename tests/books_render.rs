@@ -1054,4 +1054,83 @@ fn a_board_shows_its_own_capture_or_none() {
         ),
         [own("boards/home")]
     );
+    // the board's folders count wherever they stand in the capture's path
+    assert_eq!(
+        book(
+            &[
+                "renders/app/phone/x/home-390.jpg",
+                "renders/web/phone/home-390.jpg"
+            ],
+            &["boards/app/home.html"]
+        ),
+        ["../renders/app/phone/x/home-390.jpg"]
+    );
+    for below in ["390", "en"] {
+        let [app, web] = ["app", "web"].map(|f| format!("renders/{f}/{below}/home-390.jpg"));
+        assert_eq!(
+            book(
+                &[&app, &web],
+                &["boards/app/home.html", "boards/web/home.html"]
+            ),
+            [format!("../{app}"), format!("../{web}")]
+        );
+    }
+    // a capture that fits another board of that name as well or better is not this board's
+    assert_eq!(
+        book(
+            &["renders/web/home-390.jpg"],
+            &["boards/app/home.html", "boards/web/home.html"]
+        ),
+        [
+            own("boards/app/home"),
+            "../renders/web/home-390.jpg".to_string()
+        ]
+    );
+    assert_eq!(
+        book(
+            &["renders/home-390.jpg"],
+            &["boards/app/home.html", "boards/web/home.html"]
+        ),
+        [own("boards/app/home"), own("boards/web/home")]
+    );
+}
+
+#[test]
+fn a_capture_s_language_is_read_inside_the_project() {
+    let shown = |project: &str, locales: &str, capture: &str, board: &str| {
+        let t = tmp();
+        let dir = &t.path().join(project);
+        for f in [capture, board] {
+            fs::create_dir_all(dir.join(f).parent().unwrap()).unwrap();
+            fs::write(dir.join(f), "").unwrap();
+        }
+        let s = yaml(&format!("market:\n  locales: [{locales}]\nparts:\n  mobile:\n    shots: renders/**/*.jpg\n    sections:\n      - section: All\n        boards: boards/**/*.html\n"));
+        design_book(&s, dir).contains(&format!("<img src=\"../{capture}\""))
+    };
+    // a project that lies under a folder named like a language
+    assert!(shown(
+        "de/shop",
+        "en, de",
+        "renders/en/home-390.jpg",
+        "boards/home.html"
+    ));
+    assert!(!shown(
+        "de/shop",
+        "en, de",
+        "renders/de/home-390.jpg",
+        "boards/home.html"
+    ));
+    // `de` is the folder of `de-DE`
+    assert!(!shown(
+        "shop",
+        "en-US, de-DE",
+        "renders/de/home-390.jpg",
+        "boards/home.html"
+    ));
+    assert!(shown(
+        "shop",
+        "en-US, de-DE",
+        "renders/de/home-390.jpg",
+        "boards/de-DE/home.html"
+    ));
 }

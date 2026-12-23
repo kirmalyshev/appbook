@@ -5,9 +5,11 @@ use crate::spec::{
 };
 use serde_norway::{Mapping, Value};
 use sha2::{Digest, Sha256};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 use url::Url;
 
 trait JoinSep: Iterator<Item = String> + Sized {
@@ -2057,68 +2059,140 @@ fn fig(cls: &str, l: &str, k: &str, kinds: &[&str], key: &str, inner: String) ->
     )
 }
 
-/// The captures a person already has, by file name. `<board>-<width>.jpg` is the capture of that board and of no other
-/// (`home-dark-390.jpg` is not `home`), and its folder settles which of several is meant.
-struct Captures {
-    by_name: HashMap<String, Vec<(Vec<String>, PathBuf)>>,
+/// Every board of the book, by file name: whether a capture is a board's own depends on who else has that name.
+struct Names {
+    dir: PathBuf,
     locales: Vec<String>,
+    boards: HashMap<String, Vec<(Vec<String>, PathBuf, u32)>>,
 }
 
-impl Captures {
-    fn new(files: Vec<PathBuf>, locales: &[String]) -> Self {
-        let mut by_name = HashMap::<String, Vec<_>>::new();
-        for f in files {
-            let name = f.file_name().unwrap_or_default().to_string_lossy();
-            by_name
-                .entry(name.to_lowercase())
-                .or_default()
-                .push((folders(&f), f));
+impl Names {
+    fn new(s: &Spec, dir: &Path) -> Rc<Self> {
+        let mut names = Names {
+            dir: dir.to_path_buf(),
+            locales: string_list(get(s, "market.locales"))
+                .iter()
+                .map(|l| l.to_lowercase())
+                .collect(),
+            boards: HashMap::new(),
+        };
+        for b in boards(s, dir) {
+            let at = names.folders(&b.file);
+            let known = names.boards.entry(norm_stem(&b.file)).or_default();
+            known.push((at, b.file, b.w));
         }
-        Captures {
-            by_name,
-            locales: locales.iter().map(|l| l.to_lowercase()).collect(),
-        }
+        Rc::new(names)
     }
 
-    /// The language a file stands under: a folder named like a declared locale, else the default.
-    fn language(&self, folders: &[String]) -> Option<String> {
+    /// The folders of a file as the project sees them: where the project itself lies says nothing.
+    fn folders(&self, file: &Path) -> Vec<String> {
+        let path = rel(&self.dir, file).replace('\\', "/").to_lowercase();
+        let mut folders: Vec<_> = path
+            .split('/')
+            .filter(|f| !matches!(*f, "" | "." | ".."))
+            .map(String::from)
+            .collect();
+        folders.pop();
+        folders
+    }
+
+    /// The declared locale a file stands under: the nearest folder named like one, `de` also for `de-DE`; else the default.
+    fn language(&self, folders: &[String]) -> Option<&String> {
+        let named = |f: &String| {
+            self.locales.iter().find(|l| *l == f).or_else(|| {
+                self.locales
+                    .iter()
+                    .find(|l| l.split('-').next() == Some(f.as_str()))
+            })
+        };
         folders
             .iter()
             .rev()
-            .find(|f| self.locales.contains(f))
+            .find_map(named)
             .or(self.locales.first())
-            .cloned()
     }
 
-    /// The board's own capture. Of several, the one that shares the most folders with the board, then the one with the
-    /// shortest way to it; between two equals nobody guesses, and the tile says it is not rendered yet.
+    /// How well a capture's folders fit a board's, the better the greater: the board's folders found in the capture's path
+    /// in the same order, the nearest counting most, then how few are not found.
+    fn fit(
+        &self,
+        board: &Path,
+        at: &[String],
+        capture: &[String],
+    ) -> Option<(Vec<bool>, Reverse<usize>)> {
+        let own = locale_variant(board, &self.locales);
+        let language = self.language(capture);
+        if language != self.language(at) && language != own.as_ref() {
+            return None;
+        }
+        let mut left = capture;
+        let mut found: Vec<bool> = at
+            .iter()
+            .rev()
+            .map(|f| match left.iter().rposition(|c| c == f) {
+                Some(i) => {
+                    left = &left[..i];
+                    true
+                }
+                None => false,
+            })
+            .collect();
+        let missing = found.iter().filter(|x| !**x).count();
+        found.truncate(found.iter().rposition(|x| *x).map_or(0, |i| i + 1));
+        Some((found, Reverse(missing)))
+    }
+}
+
+/// The captures a person already has, by file name. `<board>-<width>.jpg` is the capture of that board and of no other
+/// (`home-dark-390.jpg` is not `home`), and its folders settle which of several is meant.
+struct Captures {
+    by_name: HashMap<String, Vec<(Vec<String>, PathBuf)>>,
+    names: Rc<Names>,
+}
+
+impl Captures {
+    fn new(files: Vec<PathBuf>, names: &Rc<Names>) -> Self {
+        let mut by_name = HashMap::<String, Vec<_>>::new();
+        for f in files {
+            let name = f.file_name().unwrap_or_default().to_string_lossy();
+            let entry = by_name.entry(name.to_lowercase()).or_default();
+            entry.push((names.folders(&f), f));
+        }
+        Captures {
+            by_name,
+            names: names.clone(),
+        }
+    }
+
+    /// The board's own capture: its folders fit this board, and no other board of that name as well or better. Of several,
+    /// the best fit, then the shortest way; between two equals nobody guesses, and the tile says it is not rendered yet.
     fn of(&self, board: &Path, w: u32) -> Option<&Path> {
         let base = board.file_name()?.to_string_lossy().to_lowercase();
-        let stem = base
-            .strip_suffix(".html")
-            .or(base.strip_suffix(".htm"))
-            .unwrap_or(&base);
-        let at = folders(board);
-        let languages = [
-            self.language(&at),
-            locale_variant(board, &self.locales).or_else(|| self.language(&at)),
-        ];
-        let mut found: Vec<_> = [&base, stem]
+        let stem = norm_stem(board);
+        let at = self.names.folders(board);
+        let rivals: Vec<_> = self
+            .names
+            .boards
+            .get(&stem)
+            .into_iter()
+            .flatten()
+            .filter(|(folders, _, width)| *folders != at && *width == w)
+            .collect();
+        let mut found: Vec<_> = [&base, &stem]
             .iter()
             .enumerate()
             .flat_map(|(spelling, name)| {
                 let named = self.by_name.get(&format!("{name}-{w}.jpg"));
                 named.into_iter().flatten().map(move |c| (spelling, c))
             })
-            .filter(|(_, (dirs, _))| languages.contains(&self.language(dirs)))
-            .map(|(spelling, (dirs, file))| {
-                let shared = at
+            .filter_map(|(spelling, (folders, file))| {
+                let fit = self.names.fit(board, &at, folders)?;
+                let theirs = rivals
                     .iter()
-                    .rev()
-                    .zip(dirs.iter().rev())
-                    .take_while(|(a, b)| a == b)
-                    .count();
-                ((std::cmp::Reverse(shared), dirs.len(), spelling), file)
+                    .filter_map(|(at, b, _)| self.names.fit(b, at, folders))
+                    .max();
+                (theirs.as_ref() < Some(&fit))
+                    .then_some(((Reverse(fit), folders.len(), spelling), file))
             })
             .collect();
         found.sort();
@@ -2128,14 +2202,6 @@ impl Captures {
             [] => None,
         }
     }
-}
-
-fn folders(file: &Path) -> Vec<String> {
-    file.parent()
-        .into_iter()
-        .flat_map(|p| p.components())
-        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
-        .collect()
 }
 
 fn render_for(file: &Path, w: u32, renders: &Captures, dir: &Path) -> (PathBuf, String, bool) {
@@ -2400,7 +2466,7 @@ struct SectionPack {
     now: Vec<CaptureIdx>,
 }
 
-fn section_boards(s: &Spec, dir: &Path, book: &Mapping) -> Vec<SectionPack> {
+fn section_boards(s: &Spec, dir: &Path, book: &Mapping, names: &Rc<Names>) -> Vec<SectionPack> {
     let locales = string_list(get(s, "market.locales"));
     let dflt = first_locale(s);
     let superseded: HashSet<String> = listify(book.get(yaml_key("superseded")))
@@ -2503,7 +2569,7 @@ fn section_boards(s: &Spec, dir: &Path, book: &Mapping) -> Vec<SectionPack> {
                     .or_else(|| book.get(yaml_key("shots"))),
                 true,
             ),
-            &locales,
+            names,
         );
         let now_files = scan_files(
             dir,
@@ -2672,10 +2738,11 @@ fn board_rows(s: &Spec, dir: &Path, out: &Path, book: &Mapping, prefix: &str) ->
     } else {
         vec![]
     };
-    let flow_captures = Captures::new(flow_captures, &string_list(get(s, "market.locales")));
+    let names = Names::new(s, dir);
+    let flow_captures = Captures::new(flow_captures, &names);
     let dflt = first_locale(s);
     let beside = beside_index(s, dir);
-    let secs = section_boards(s, dir, book);
+    let secs = section_boards(s, dir, book, &names);
     let media = if prefix == "d" {
         desktop_images(s, dir, Some(out))
     } else {
@@ -3011,10 +3078,8 @@ fn web_map_part(s: &Spec, dir: &Path, out: &Path, web: &Mapping) -> String {
     let base = opt_string(web.get(yaml_key("base")))
         .map(|b| dir.join(b))
         .unwrap_or_else(|| map_path.parent().unwrap_or(dir).to_path_buf());
-    let renders = Captures::new(
-        scan_files(dir, web.get(yaml_key("shots")), true),
-        &string_list(get(s, "market.locales")),
-    );
+    let names = Names::new(s, dir);
+    let renders = Captures::new(scan_files(dir, web.get(yaml_key("shots")), true), &names);
     let now_files = scan_files(dir, web.get(yaml_key("now")), true);
     let now_by_name: HashMap<String, PathBuf> = now_files
         .iter()
@@ -3092,7 +3157,7 @@ fn web_map_part(s: &Spec, dir: &Path, out: &Path, web: &Mapping) -> String {
             if sc.get(yaml_key("steps")).is_some() {
                 let mut onebook = web.clone();
                 onebook.insert(yaml_key("sections"), Value::Sequence(vec![Value::Mapping(sc.clone())]));
-                if let Some(pack) = section_boards(s, dir, &onebook).into_iter().next() {
+                if let Some(pack) = section_boards(s, dir, &onebook, &names).into_iter().next() {
                     step_rs = render_section_rows(s, dir, out, &pack.sc, &pack.rows, &pack.steps, &pack.renders, &pack.now, &beside, "w", true);
                 }
             }
