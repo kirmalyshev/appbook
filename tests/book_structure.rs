@@ -778,6 +778,109 @@ fn pictures_of_rows_side_by_side_start_on_one_line() {
     }
 }
 
+// a click that opens every section measures the rows once, not once per section
+#[test]
+fn expand_all_levels_the_rows_once() {
+    let _guard = test_lock();
+    let dir = mk();
+    let mut s = load(&dir.path().join("appbook.yaml"));
+    let sections: String = (0..12)
+        .map(|i| format!("- section: Part {i}\n  boards: boards/home*.html\n"))
+        .collect();
+    set(&mut s, "parts.mobile.sections", yaml(&sections));
+    build(&s, dir.path());
+    let mut br = Browser::launch();
+    let page = br.open_book(dir.path(), "design.html");
+    br.pick(&page, "part", "mobile");
+    sleep(Duration::from_millis(300));
+    br.eval(
+        &page,
+        r#"(() => {
+            const all = document.querySelectorAll.bind(document);
+            window.runs = 0; window.toggles = 0;
+            document.querySelectorAll = (q) => (q === ".grp > .row > .fs" && window.runs++, all(q));
+            document.addEventListener("toggle", () => window.toggles++, true);
+            return true;
+        })()"#,
+    );
+    for button in ["Collapse all", "Expand all"] {
+        br.eval(&page, &format!(r#"(() => {{ window.runs = window.toggles = 0; [...document.querySelectorAll(".pm .xa button")].find((b) => b.textContent === "{button}").click(); return true; }})()"#));
+        sleep(Duration::from_millis(400));
+        let facts = br.eval(&page, "({ runs, toggles })");
+        assert!(facts["toggles"].as_u64() >= Some(12), "{button}: {facts}");
+        let runs = facts["runs"].as_u64().unwrap();
+        // toggle events may fall into two frames
+        assert!((1..=2).contains(&runs), "{button}: {facts}");
+    }
+}
+
+// a desktop picture sets the width of its row, so its title wraps anew once it is there
+#[test]
+fn a_picture_that_loads_late_keeps_its_line_even() {
+    let _guard = test_lock();
+    let dir = mk();
+    fs::create_dir_all(dir.path().join("desk")).unwrap();
+    // a black 1200 x 700 bitmap; the browser goes by the content, not by the name
+    let mut picture = b"BM".to_vec();
+    for n in [
+        62 + 152 * 700,
+        0,
+        62,
+        40,
+        1200,
+        700,
+        1 | 1 << 16,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0xFFFFFF_u32,
+    ] {
+        picture.extend(n.to_le_bytes());
+    }
+    picture.resize(62 + 152 * 700, 0);
+    for name in [
+        "a",
+        "b-window-with-a-name-that-is-long-enough-to-wrap-above-it",
+    ] {
+        fs::write(dir.path().join(format!("desk/{name}.png")), &picture).unwrap();
+    }
+    let mut s = load(&dir.path().join("appbook.yaml"));
+    set(
+        &mut s,
+        "parts.desktop",
+        yaml("sections:\n  - section: Windows\n    boards: desk/*.png\n"),
+    );
+    build(&s, dir.path());
+    let mut br = Browser::launch();
+    let page = br.open_book(dir.path(), "design.html");
+    br.rpc(
+        "Emulation.setDeviceMetricsOverride",
+        json!({ "width": 1440, "height": 2000, "deviceScaleFactor": 1, "mobile": false }),
+        Some(&page),
+    );
+    br.pick(&page, "part", "desktop");
+    sleep(Duration::from_millis(400));
+    let tops = r#"[...document.querySelectorAll(".pd .grp > .row .sh")].map((x) => Math.round(x.getBoundingClientRect().top - x.closest(".row").getBoundingClientRect().top))"#;
+    let loaded = br.eval(&page, tops);
+    // take the picture away, as before it has loaded, and level that state
+    br.eval(&page, r#"(() => { const i = document.querySelector('.pd img[src*="b-window"]'); window.late = [i, i.src, i.closest(".sh")]; i.remove(); late[2].style.width = "200px"; late[2].parentElement.style.width = "200px"; dispatchEvent(new Event("resize")); return true; })()"#);
+    sleep(Duration::from_millis(300));
+    let waiting = br.eval(&page, tops);
+    assert_ne!(
+        waiting, loaded,
+        "the title wraps while the picture is not there"
+    );
+    assert_eq!(waiting[0], waiting[1], "{waiting}");
+    br.eval(&page, r#"(() => { const [i, src, sh] = late; sh.style.width = sh.parentElement.style.width = ""; const n = new Image(); n.src = src; sh.append(n); return true; })()"#);
+    sleep(Duration::from_millis(300));
+    assert_eq!(br.eval(&page, tops), loaded, "level again once it is there");
+    assert_eq!(loaded[0], loaded[1], "{loaded}");
+}
+
 #[test]
 fn skipped_part_renders_neither_radio_nor_pane() {
     let _guard = test_lock();

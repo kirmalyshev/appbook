@@ -3628,7 +3628,6 @@ const DESIGN_SCRIPT: &str = r##"
   // or beside a picture has no say
   const level = () => {
     const rows = [...document.querySelectorAll(".grp > .row > .fs")].filter(fs => fs.offsetParent);
-    for (const fs of rows) fs.style.paddingTop = "";
     const lines = new Map();
     const at = rows.map(fs => {
       const row = fs.parentElement, top = row.getBoundingClientRect().top;
@@ -3637,11 +3636,18 @@ const DESIGN_SCRIPT: &str = r##"
       line.set(y, Math.max(line.get(y) ?? 0, text));
       return { fs, line, y, text };
     });
-    for (const { fs, line, y, text } of at) if (line.get(y) > text) fs.style.paddingTop = line.get(y) - text + "px";
+    for (const { fs, line, y, text } of at) {
+      const pad = line.get(y) > text ? line.get(y) - text + "px" : "";
+      if (fs.style.paddingTop !== pad) fs.style.paddingTop = pad;
+    }
   };
-  addEventListener("resize", level);
-  document.addEventListener("toggle", level, true);
-  document.fonts?.ready.then(level);
+  // many sections open at once, many pictures load at once: one run per frame
+  let frame = 0;
+  const soon = () => { frame ||= requestAnimationFrame(() => { frame = 0; level(); }); };
+  addEventListener("resize", soon);
+  document.addEventListener("toggle", soon, true);
+  document.addEventListener("load", soon, true);
+  document.fonts?.ready.then(soon);
   const fromHash = () => {
     const h = location.hash.slice(1);
     if (!h) { pick("loc", defLoc); pick("type", "all"); pick("part", document.querySelector('input[name="part"]')?.value ?? "mobile"); }
