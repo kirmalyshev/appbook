@@ -21,6 +21,7 @@
   interview and the skill's `appbook missing` call pick it up.
 - Reviews are shown raw (lowest-rated below five stars, and five-star), never summarised; Creatives show `creatives/<slug>/` images, the http(s) `sources.creatives` and one Meta Ad Library search per country. A new library link needs a search URL verified to open without login.
 - Every value that reaches HTML goes through `e()`; a test fails on a raw `<` from a competitor name.
+- No part is wider than the window, at 390, 768 and 1440 px (`no_part_is_wider_than_the_window`): what cannot wrap scrolls inside its own row.
 - Under a locale a board shows that locale's variant (`paywall-de.html`), else the default locale's board of the same name; the default is `data-over` the locales that replace it. All shows every board.
 - A board is shown as its capture `book/shots/<path>-<w>.jpg`, never an iframe; a missing capture shows the name. `parts.mobile`, `parts.web`, `parts.desktop` sections, their flows and web-map targets are all part of the thumbs inventory; a part may point `shots` at an existing render tree instead.
 - A part detection selects but yaml leaves absent renders as a pane with one note (`Detected as …`, the `parts.<x>` field to fill), not as missing-board content; an explicitly present but empty object still renders nothing, and `false` excludes the part everywhere.
