@@ -2,7 +2,10 @@ use regex::Regex;
 use serde_norway::{Mapping, Value};
 use std::fs;
 use std::path::Path;
+use std::sync::LazyLock;
 use url::Url;
+
+static STORE_ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:^|id)(\d{6,})").unwrap());
 
 pub type Spec = Value;
 
@@ -370,8 +373,7 @@ pub fn http_url(v: &str) -> bool {
 }
 
 pub fn store_id(v: &str) -> Option<String> {
-    Regex::new(r"(?:^|id)(\d{6,})")
-        .ok()?
+    STORE_ID_RE
         .captures(v)?
         .get(1)
         .map(|m| m.as_str().to_string())

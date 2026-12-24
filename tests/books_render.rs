@@ -1617,3 +1617,196 @@ fn store_sets_map_languages_to_countries_and_name_fallback_in_title() {
     );
     assert_ne!(s_us2["label"], s_gb2["label"]);
 }
+
+#[test]
+fn second_build_in_same_process_sees_changed_meta_added_picture_and_swapped_symlink() {
+    let write = |path: &Path, content: &str| {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, content).unwrap();
+    };
+    let dir = tmp();
+    let root = dir.path();
+
+    // Store meta.json for a competitor
+    let meta_path = root.join("store/rival/us/meta.json");
+    write(
+        &meta_path,
+        r#"{"id":"111111","name":"Rival","seller":"Old Seller","price":"$4.99","rating":4.2,"ratings":100,"screenshots":[]}"#,
+    );
+
+    // Captures folder with one initial picture
+    write(&root.join("captures/rival/01.jpg"), "img1");
+
+    // Two real targets for symlink swap (both a file symlink and a folder symlink)
+    write(&root.join("targets/file-v1.jpg"), "v1");
+    write(&root.join("targets/file-v2.jpg"), "v2");
+    write(&root.join("targets/dir-v1/shot.jpg"), "d1");
+    write(&root.join("targets/dir-v2/shot.jpg"), "d2");
+    fs::create_dir_all(root.join("linked")).unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(
+            root.join("targets/file-v1.jpg"),
+            root.join("linked/file.jpg"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(root.join("targets/dir-v1"), root.join("linked/folder"))
+            .unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        write(&root.join("linked/file.jpg"), "v1");
+        write(&root.join("linked/folder/shot.jpg"), "d1");
+    }
+
+    let s = yaml(
+        "app:\n  name: Demo\nmarket:\n  countries: [US]\n  locales: [en]\nparts:\n  reference: {}\ncompetitors:\n  - name: Rival\n    app_store_id: '111111'\n    captures:\n      store: captures/rival\n      onboarding: linked\n      product: linked/folder\n",
+    );
+
+    // First build
+    let out1 = appbook::books::build(&s, root);
+    let html1 = fs::read_to_string(out1.join("design.html")).unwrap();
+    assert!(html1.contains("Old Seller"));
+    assert!(html1.contains("01.jpg"));
+    assert!(!html1.contains("02.jpg"));
+    #[cfg(unix)]
+    {
+        assert!(html1.contains("targets/file-v1.jpg"));
+        assert!(!html1.contains("targets/file-v2.jpg"));
+        assert!(html1.contains("targets/dir-v1/shot.jpg"));
+        assert!(!html1.contains("targets/dir-v2/shot.jpg"));
+    }
+
+    // Mutate all three before building a second time in the same process:
+    // 1. Change meta.json
+    write(
+        &meta_path,
+        r#"{"id":"111111","name":"Rival","seller":"New Seller","price":"$9.99","rating":4.9,"ratings":250,"screenshots":[]}"#,
+    );
+    // 2. Add a picture
+    write(&root.join("captures/rival/02.jpg"), "img2");
+    // 3. Swap both symbolic links
+    #[cfg(unix)]
+    {
+        fs::remove_file(root.join("linked/file.jpg")).unwrap();
+        std::os::unix::fs::symlink(
+            root.join("targets/file-v2.jpg"),
+            root.join("linked/file.jpg"),
+        )
+        .unwrap();
+        fs::remove_file(root.join("linked/folder")).unwrap();
+        std::os::unix::fs::symlink(root.join("targets/dir-v2"), root.join("linked/folder"))
+            .unwrap();
+    }
+
+    // Second build in the same process must see every change
+    let out2 = appbook::books::build(&s, root);
+    let html2 = fs::read_to_string(out2.join("design.html")).unwrap();
+    assert!(html2.contains("New Seller"));
+    assert!(!html2.contains("Old Seller"));
+    assert!(html2.contains("$9.99"));
+    assert!(html2.contains("01.jpg"));
+    assert!(html2.contains("02.jpg"));
+    #[cfg(unix)]
+    {
+        assert!(html2.contains("targets/file-v2.jpg"));
+        assert!(!html2.contains("targets/file-v1.jpg"));
+        assert!(html2.contains("targets/dir-v2/shot.jpg"));
+        assert!(!html2.contains("targets/dir-v1/shot.jpg"));
+    }
+}
+
+#[test]
+fn project_folder_with_glob_brackets_keeps_compare_store_set_frames() {
+    let dir = tmp();
+    let project = dir.path().join("pro[1]");
+    fs::create_dir_all(project.join("shots/en")).unwrap();
+    fs::write(project.join("shots/en/01.jpg"), "f1").unwrap();
+    fs::write(project.join("shots/en/02.jpg"), "f2").unwrap();
+
+    let s = yaml(
+        "app:\n  name: Demo\n  store:\n    sets:\n      - name: Main\n        frames: shots/{locale}\nmarket:\n  countries: [US]\n  locales: [en]\nparts:\n  store:\n    frames: shots/{locale}\ncompetitors:\n  - name: Rival\n    app_store_id: ''\n",
+    );
+
+    let html = design_book(&s, &project);
+    let cmp = section(&html, "id=\"sets\"", "id=\"research\"");
+    assert!(
+        cmp.contains("../shots/en/01.jpg") && cmp.contains("../shots/en/02.jpg"),
+        "expected Compare creative set frames under pro[1], got:\n{cmp}"
+    );
+    assert!(
+        !cmp.contains("No frames yet."),
+        "Compare lost store set frames when project dir contained brackets:\n{cmp}"
+    );
+}
+
+fn filesystem_ignores_case(dir: &Path) -> bool {
+    let probe = dir.join("CaseProbe.txt");
+    fs::write(&probe, "probe").unwrap();
+    let lower = dir.join("caseprobe.txt");
+    let same = lower.exists()
+        && probe
+            .canonicalize()
+            .ok()
+            .zip(lower.canonicalize().ok())
+            .is_some_and(|(a, b)| a == b);
+    let _ = fs::remove_file(&probe);
+    same
+}
+
+#[test]
+fn typed_paths_preserve_on_disk_case_on_case_insensitive_disk() {
+    let dir = tmp();
+    let root = dir.path();
+    if !filesystem_ignores_case(root) {
+        return;
+    }
+
+    fs::create_dir_all(root.join("assets/sub")).unwrap();
+    fs::create_dir_all(root.join("boards")).unwrap();
+    fs::write(root.join("assets/icon.png"), "ic").unwrap();
+    fs::write(root.join("assets/sub/badge.png"), "bg").unwrap();
+    fs::write(
+        root.join("boards/home.html"),
+        "<!doctype html><html><head><title>Home</title></head><body></body></html>",
+    )
+    .unwrap();
+    fs::write(
+        root.join("web-map.json"),
+        r#"[{"screen":"main","state":"Home","now":"","target":"boards/Home.HTML"}]"#,
+    )
+    .unwrap();
+
+    let s = yaml(
+        "app:\n  name: Demo\n  icon: assets/Icon.PNG\nmarket:\n  countries: [US]\n  locales: [en]\nparts:\n  brand:\n    icons: [assets/*/Badge.PNG]\n  web:\n    map: web-map.json\n    base: .\ncompetitors:\n  - name: Rival\n    app_store_id: ''\n",
+    );
+
+    let html = design_book(&s, root);
+    assert!(
+        html.contains("../assets/icon.png"),
+        "app.icon should resolve to on-disk lowercase icon.png"
+    );
+    assert!(
+        !html.contains("Icon.PNG"),
+        "app.icon kept typed case instead of on-disk case"
+    );
+    assert!(
+        html.contains("../assets/sub/badge.png"),
+        "glob with literal last segment should resolve to on-disk lowercase badge.png"
+    );
+    assert!(
+        !html.contains("Badge.PNG"),
+        "glob with literal last segment kept typed case"
+    );
+    assert!(
+        html.contains("../boards/home.html"),
+        "web map target should resolve to on-disk lowercase home.html"
+    );
+    assert!(
+        !html.contains("Home.HTML"),
+        "web map target kept typed case instead of on-disk case"
+    );
+}

@@ -10,8 +10,12 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tungstenite::{connect, stream::MaybeTlsStream, Message, WebSocket};
+
+static CSS_LINK_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r#"<link[^>]+href=["']?([^"'\s>?#]+\.css)"#).unwrap());
 
 const CHROME_VERSION: &str = "156.0.8078.4";
 const MAX_DEVICE_HEIGHT: u32 = 16384;
@@ -41,9 +45,8 @@ pub fn stale(b: &Board, out: &Path) -> bool {
         return true;
     }
     let html = fs::read_to_string(&b.file).unwrap_or_default();
-    let re = regex::Regex::new(r#"<link[^>]+href=["']?([^"'\s>?#]+\.css)"#).unwrap();
     let mut deps = vec![b.file.clone()];
-    for cap in re.captures_iter(&html) {
+    for cap in CSS_LINK_RE.captures_iter(&html) {
         deps.push(
             b.file
                 .parent()

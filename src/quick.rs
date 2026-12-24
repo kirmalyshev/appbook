@@ -1,9 +1,17 @@
 use crate::detect::HttpGet;
 use crate::spec::{answered, get, load, save, set, string_list};
+use regex::Regex;
 use serde_norway::{Mapping, Value};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::LazyLock;
 use url::Url;
+
+static TITLE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)<title[^>]*>(.*?)</title>").unwrap());
+static META_TAG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<meta\s+[^>]*>").unwrap());
+static META_ATTR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?is)([a-z0-9_:-]+)\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)"#).unwrap());
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QuickInput {
@@ -45,8 +53,7 @@ fn decode_title_entities(raw: &str) -> String {
 }
 
 pub fn html_title(html: &str) -> Option<String> {
-    let re = regex::Regex::new(r"(?is)<title[^>]*>(.*?)</title>").ok()?;
-    let raw = re.captures(html)?.get(1)?.as_str();
+    let raw = TITLE_RE.captures(html)?.get(1)?.as_str();
     let title = clean_text(&decode_title_entities(raw));
     if title.is_empty() {
         None
@@ -56,13 +63,10 @@ pub fn html_title(html: &str) -> Option<String> {
 }
 
 fn meta_content(html: &str, wanted: &str) -> Option<String> {
-    let tag_re = regex::Regex::new(r"(?is)<meta\s+[^>]*>").ok()?;
-    let attr_re =
-        regex::Regex::new(r#"(?is)([a-z0-9_:-]+)\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)"#).ok()?;
-    for tag in tag_re.find_iter(html) {
+    for tag in META_TAG_RE.find_iter(html) {
         let mut key = None;
         let mut content = None;
-        for attr in attr_re.captures_iter(tag.as_str()) {
+        for attr in META_ATTR_RE.captures_iter(tag.as_str()) {
             let raw_value = attr.get(2)?.as_str();
             let unquoted = raw_value
                 .strip_prefix('"')

@@ -1,8 +1,38 @@
 use crate::spec::{countries, get, http_url, slug, store_id, string_list, value_string, Spec};
+use regex::{Regex, RegexBuilder};
 use serde_norway::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use url::Url;
+
+fn ci_regex(pat: &str) -> Regex {
+    RegexBuilder::new(pat)
+        .case_insensitive(true)
+        .build()
+        .unwrap()
+}
+
+static MT12_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(?:[?&])mt=12(?:[&#]|$)").unwrap());
+static HTML_TAG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<[^>]+>").unwrap());
+static ANCHOR_RE: LazyLock<Regex> =
+    LazyLock::new(|| ci_regex(r#"(?s)<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>(.*?)</a>"#));
+static MAC_TEXT_RE: LazyLock<Regex> = LazyLock::new(|| ci_regex(r"\bmac\s+app\s+store\b"));
+static MAC_SCHEME_RE: LazyLock<Regex> = LazyLock::new(|| ci_regex(r"macappstore:"));
+static APPLE_URL_RE: LazyLock<Regex> =
+    LazyLock::new(|| ci_regex(r"(?:https?:)?//apps\.apple\.com[^\s\x22'<>]+"));
+static PLAY_STORE_RE: LazyLock<Regex> = LazyLock::new(|| ci_regex(r"play\.google\.com"));
+static DOWNLOAD_MAC_RE: LazyLock<Regex> =
+    LazyLock::new(|| ci_regex(r"download\s+for\s+(?:a\s+)?mac(?:os)?\b"));
+static DMG_PKG_RE: LazyLock<Regex> =
+    LazyLock::new(|| ci_regex(r#"href=["'][^"']+\.(?:dmg|pkg)(?:[?#][^"']*)?["']"#));
+static DOWNLOAD_WIN_RE: LazyLock<Regex> = LazyLock::new(|| ci_regex(r"download\s+for\s+windows\b"));
+static EXE_MSI_RE: LazyLock<Regex> =
+    LazyLock::new(|| ci_regex(r#"href=["'][^"']+\.(?:exe|msi)(?:[?#][^"']*)?["']"#));
+static SIGN_IN_RE: LazyLock<Regex> = LazyLock::new(|| ci_regex(r"\b(?:sign|log)[ -]?in\b"));
+static START_FREE_RE: LazyLock<Regex> = LazyLock::new(|| ci_regex(r"\bstart\s+free\b"));
+static APP_SUBDOMAIN_RE: LazyLock<Regex> = LazyLock::new(|| ci_regex(r"https?://app\."));
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DetectionKind {
@@ -322,31 +352,17 @@ fn mac_app_store_url(raw: &str) -> bool {
             return true;
         }
     }
-    regex::Regex::new(r"(?i)(?:[?&])mt=12(?:[&#]|$)")
-        .unwrap()
-        .is_match(&normalized)
+    MT12_RE.is_match(&normalized)
 }
 
 fn without_tags(html: &str) -> String {
-    regex::Regex::new(r"(?s)<[^>]+>")
-        .unwrap()
-        .replace_all(html, "")
-        .replace("&amp;", "&")
+    HTML_TAG_RE.replace_all(html, "").replace("&amp;", "&")
 }
 
 fn apple_store_link_platforms(html: &str) -> (bool, bool) {
-    let anchor_re =
-        regex::RegexBuilder::new(r#"(?s)<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>(.*?)</a>"#)
-            .case_insensitive(true)
-            .build()
-            .unwrap();
-    let mac_text_re = regex::RegexBuilder::new(r"\bmac\s+app\s+store\b")
-        .case_insensitive(true)
-        .build()
-        .unwrap();
     let mut ios = false;
     let mut mac = false;
-    for cap in anchor_re.captures_iter(html) {
+    for cap in ANCHOR_RE.captures_iter(html) {
         let href = cap.get(1).map(|x| x.as_str()).unwrap_or_default();
         let lower = href.to_ascii_lowercase();
         let apple = lower.contains("apps.apple.com");
@@ -358,28 +374,19 @@ fn apple_store_link_platforms(html: &str) -> (bool, bool) {
         let text = without_tags(inner);
         if mac_scheme
             || mac_app_store_url(href)
-            || mac_text_re.is_match(&text)
-            || mac_text_re.is_match(inner)
+            || MAC_TEXT_RE.is_match(&text)
+            || MAC_TEXT_RE.is_match(inner)
         {
             mac = true;
         } else {
             ios = true;
         }
     }
-    if regex::RegexBuilder::new(r"macappstore:")
-        .case_insensitive(true)
-        .build()
-        .unwrap()
-        .is_match(html)
-    {
+    if MAC_SCHEME_RE.is_match(html) {
         mac = true;
     }
-    let outside_anchors = anchor_re.replace_all(html, "");
-    let url_re = regex::RegexBuilder::new(r"(?:https?:)?//apps\.apple\.com[^\s\x22'<>]+")
-        .case_insensitive(true)
-        .build()
-        .unwrap();
-    for cap in url_re.captures_iter(outside_anchors.as_ref()) {
+    let outside_anchors = ANCHOR_RE.replace_all(html, "");
+    for cap in APPLE_URL_RE.captures_iter(outside_anchors.as_ref()) {
         if mac_app_store_url(cap.get(0).map(|x| x.as_str()).unwrap_or_default()) {
             mac = true;
         } else {
@@ -391,46 +398,39 @@ fn apple_store_link_platforms(html: &str) -> (bool, bool) {
 
 fn html_signals(html: &str, host: &str) -> HtmlSignals {
     let mut out = HtmlSignals::default();
-    let has = |pat: &str| {
-        regex::RegexBuilder::new(pat)
-            .case_insensitive(true)
-            .build()
-            .unwrap()
-            .is_match(html)
-    };
     let (apple_ios, apple_mac) = apple_store_link_platforms(html);
     if apple_ios {
         out.ios = Some(format!("App Store link on {host}"));
     }
     if apple_mac {
         out.mac.push(format!("Mac App Store link on {host}"));
-    } else if has(r"\bmac\s+app\s+store\b") {
+    } else if MAC_TEXT_RE.is_match(html) {
         out.mac.push(format!("Mac App Store button on {host}"));
     }
-    if has(r"play\.google\.com") {
+    if PLAY_STORE_RE.is_match(html) {
         out.android = Some(format!("Play Store link on {host}"));
     }
-    if has(r"download\s+for\s+(?:a\s+)?mac(?:os)?\b") {
+    if DOWNLOAD_MAC_RE.is_match(html) {
         out.mac.push(format!("Download for Mac link on {host}"));
     }
-    if has(r#"href=["'][^"']+\.(?:dmg|pkg)(?:[?#][^"']*)?["']"#) {
+    if DMG_PKG_RE.is_match(html) {
         out.mac.push(format!(".dmg/.pkg download link on {host}"));
     }
-    if has(r"download\s+for\s+windows\b") {
+    if DOWNLOAD_WIN_RE.is_match(html) {
         out.windows
             .push(format!("Download for Windows link on {host}"));
     }
-    if has(r#"href=["'][^"']+\.(?:exe|msi)(?:[?#][^"']*)?["']"#) {
+    if EXE_MSI_RE.is_match(html) {
         out.windows
             .push(format!(".exe/.msi download link on {host}"));
     }
-    if has(r"\b(?:sign|log)[ -]?in\b") {
+    if SIGN_IN_RE.is_match(html) {
         out.web.push(format!("sign-in on {host}"));
     }
-    if has(r"\bstart\s+free\b") {
+    if START_FREE_RE.is_match(html) {
         out.web.push(format!("start free on {host}"));
     }
-    if has(r"https?://app\.") {
+    if APP_SUBDOMAIN_RE.is_match(html) {
         out.web.push(format!("app. subdomain link on {host}"));
     }
     out
