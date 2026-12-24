@@ -1528,9 +1528,16 @@ fn store_sets_map_languages_to_countries_and_name_fallback_in_title() {
         ("au", "en", &["US", "AU"], "au", None),
         ("mx", "es", &["ES", "MX"], "mx", None),
         ("at", "de", &["DE", "AT"], "at", None),
-        ("gb/en", "en", &["US", "GB"], "us", None),
+        ("gb/en", "en", &["US", "GB"], "gb", None),
+        ("en/gb", "en", &["US", "GB"], "gb", None),
+        ("gb/en", "en", &["US", "DE"], "us", Some("beside US")),
+        ("ch/de", "de", &["DE", "CH"], "ch", None),
+        ("mx/es", "es", &["ES", "MX"], "mx", None),
+        ("my/en", "en", &["US", "MY"], "us", None),
         ("en-US", "en-GB", &["US", "GB"], "us", None),
+        ("us/en", "en-GB", &["US", "GB"], "us", None),
         ("en-AU", "en-GB", &["US", "GB"], "gb", None),
+        ("au/en", "en-GB", &["US", "GB"], "gb", None),
     ];
 
     for &(folder, loc, ccs, want_cc, want_note) in cases {

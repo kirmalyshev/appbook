@@ -628,76 +628,98 @@ fn match_region(region: &str, ccs: &[String]) -> Option<String> {
     }
 }
 
+fn language_countries(tag: &str) -> Option<&'static [&'static str]> {
+    if tag.starts_with("zh-hant") {
+        return Some(&["tw", "hk", "cn", "sg"]);
+    }
+    if tag.starts_with("zh-hans") {
+        return Some(&["cn", "sg", "tw", "hk"]);
+    }
+    let lang = tag.split('-').next().unwrap_or(tag);
+    match lang {
+        "en" => Some(&["us", "gb", "au", "ca", "nz", "ie", "sg", "za"]),
+        "de" => Some(&["de", "at", "ch"]),
+        "fr" => Some(&["fr", "be", "ch", "ca"]),
+        "es" => Some(&["es", "mx", "ar", "co", "cl", "pe"]),
+        "pt" => Some(&["br", "pt"]),
+        "it" => Some(&["it", "ch"]),
+        "nl" => Some(&["nl", "be"]),
+        "sv" => Some(&["se"]),
+        "da" => Some(&["dk"]),
+        "nb" | "nn" | "no" => Some(&["no"]),
+        "fi" => Some(&["fi"]),
+        "is" => Some(&["is"]),
+        "cs" => Some(&["cz"]),
+        "sk" => Some(&["sk"]),
+        "pl" => Some(&["pl"]),
+        "hu" => Some(&["hu"]),
+        "ro" => Some(&["ro"]),
+        "bg" => Some(&["bg"]),
+        "hr" => Some(&["hr"]),
+        "sl" => Some(&["si"]),
+        "sr" => Some(&["rs"]),
+        "uk" => Some(&["ua"]),
+        "ru" => Some(&["ru"]),
+        "el" => Some(&["gr"]),
+        "tr" => Some(&["tr"]),
+        "he" | "iw" => Some(&["il"]),
+        "ar" => Some(&["sa", "ae", "eg"]),
+        "zh" => Some(&["cn", "tw", "hk", "sg"]),
+        "ja" => Some(&["jp"]),
+        "ko" => Some(&["kr"]),
+        "vi" => Some(&["vn"]),
+        "th" => Some(&["th"]),
+        "id" => Some(&["id"]),
+        "ms" => Some(&["my"]),
+        "tl" | "fil" => Some(&["ph"]),
+        "hi" => Some(&["in"]),
+        "ca" => Some(&["es"]),
+        "et" => Some(&["ee"]),
+        "lv" => Some(&["lv"]),
+        "lt" => Some(&["lt"]),
+        "be" => Some(&["by"]),
+        "kk" => Some(&["kz"]),
+        _ => None,
+    }
+}
+
+fn language_includes_country(tag: &str, cc: &str) -> bool {
+    let lang = tag.split('-').next().unwrap_or(tag);
+    match language_countries(tag) {
+        Some(list) => list.iter().any(|c| c.eq_ignore_ascii_case(cc)),
+        None => lang.eq_ignore_ascii_case(cc),
+    }
+}
+
 fn match_language(tag: &str, ccs: &[String]) -> Option<String> {
     let has = |code: &str| ccs.iter().find(|c| c.eq_ignore_ascii_case(code)).cloned();
     let lang = tag.split('-').next().unwrap_or(tag);
-    let preferred: &[&str] = if tag.starts_with("zh-hant") {
-        &["tw", "hk", "cn", "sg"]
-    } else if tag.starts_with("zh-hans") {
-        &["cn", "sg", "tw", "hk"]
-    } else {
-        match lang {
-            "en" => &["us", "gb", "au", "ca", "nz", "ie", "sg", "za"],
-            "de" => &["de", "at", "ch"],
-            "fr" => &["fr", "be", "ch", "ca"],
-            "es" => &["es", "mx", "ar", "co", "cl", "pe"],
-            "pt" => &["br", "pt"],
-            "it" => &["it", "ch"],
-            "nl" => &["nl", "be"],
-            "sv" => &["se"],
-            "da" => &["dk"],
-            "nb" | "nn" | "no" => &["no"],
-            "fi" => &["fi"],
-            "is" => &["is"],
-            "cs" => &["cz"],
-            "sk" => &["sk"],
-            "pl" => &["pl"],
-            "hu" => &["hu"],
-            "ro" => &["ro"],
-            "bg" => &["bg"],
-            "hr" => &["hr"],
-            "sl" => &["si"],
-            "sr" => &["rs"],
-            "uk" => &["ua"],
-            "ru" => &["ru"],
-            "el" => &["gr"],
-            "tr" => &["tr"],
-            "he" | "iw" => &["il"],
-            "ar" => &["sa", "ae", "eg"],
-            "zh" => &["cn", "tw", "hk", "sg"],
-            "ja" => &["jp"],
-            "ko" => &["kr"],
-            "vi" => &["vn"],
-            "th" => &["th"],
-            "id" => &["id"],
-            "ms" => &["my"],
-            "tl" | "fil" => &["ph"],
-            "hi" => &["in"],
-            "ca" => &["es"],
-            "et" => &["ee"],
-            "lv" => &["lv"],
-            "lt" => &["lt"],
-            "be" => &["by"],
-            "kk" => &["kz"],
-            _ => &[lang],
-        }
-    };
-    for cand in preferred {
-        if let Some(hit) = has(cand) {
-            return Some(hit);
-        }
+    match language_countries(tag) {
+        Some(preferred) => preferred.iter().find_map(|cand| has(cand)),
+        None => has(lang),
     }
-    None
+}
+
+fn folder_language_country(folder: &str, tag: &str) -> Option<String> {
+    folder
+        .split(['/', '\\'])
+        .filter(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_alphabetic()))
+        .map(str::to_ascii_lowercase)
+        .find(|low| low != tag && language_includes_country(tag, low))
 }
 
 fn country_for_locale(folder: &str, loc: &str, ccs: &[String]) -> (String, bool) {
     let loc_tag = parse_locale_segment(loc);
     let loc_lang = loc_tag.as_deref().map(|t| t.split('-').next().unwrap_or(t));
     let dir_tag = extract_folder_tag(folder, loc_lang);
-    let dir_region = dir_tag.as_deref().and_then(locale_region);
+    let dir_region: Option<String> = dir_tag.as_deref().and_then(|t| {
+        locale_region(t)
+            .map(str::to_string)
+            .or_else(|| folder_language_country(folder, t))
+    });
     let loc_region = loc_tag.as_deref().and_then(locale_region);
 
-    if let Some(r) = dir_region {
+    if let Some(r) = dir_region.as_deref() {
         if let Some(hit) = match_region(r, ccs) {
             return (hit, true);
         }
