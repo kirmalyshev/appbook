@@ -2027,6 +2027,96 @@ pub fn compare_book(s: &Spec, dir: &Path) -> String {
 
 // ── the six-part design book ───────────────────────────────────────────────────────────────────────────────
 
+/// The characters a hand-written title spells as `&name;`. A name that is not here stays as it was written.
+const ENTITIES: &str = "amp & lt < gt > quot \" apos ' middot · bull • ndash – mdash — hellip … lsquo ‘ rsquo ’ \
+    sbquo ‚ ldquo “ rdquo ” bdquo „ laquo « raquo » rarr → larr ← times × deg ° copy © reg ® trade ™ euro € pound £ \
+    auml ä ouml ö uuml ü Auml Ä Ouml Ö Uuml Ü szlig ß eacute é egrave è ecirc ê agrave à acirc â ccedil ç ntilde ñ \
+    aacute á iacute í oacute ó uacute ú";
+
+/// The text of a piece of HTML that holds no tags: entities read once, white space as one space.
+fn html_text(raw: &str) -> Option<String> {
+    let text = regex::Regex::new(r"&(?:#(\d+)|#[xX]([0-9a-fA-F]+)|(\w+));")
+        .unwrap()
+        .replace_all(raw, |m: &regex::Captures| {
+            let code = match (m.get(1), m.get(2)) {
+                (Some(n), _) => n.as_str().parse().ok(),
+                (_, Some(n)) => u32::from_str_radix(n.as_str(), 16).ok(),
+                _ => None,
+            };
+            let name = m.get(3).map(|n| n.as_str());
+            let mut known = ENTITIES.split_whitespace();
+            if name == Some("nbsp") || code == Some(0xa0) {
+                " ".to_string()
+            } else if let Some(c) = code.and_then(char::from_u32) {
+                c.to_string()
+            } else if let Some(c) = name.and_then(|n| {
+                known.find(|word| *word == n)?;
+                known.next()
+            }) {
+                c.to_string()
+            } else {
+                m[0].to_string()
+            }
+        })
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(text).filter(|t| !t.is_empty())
+}
+
+/// `title` without the app's name at its end, which counts as the app's only behind a separator: `Goal | Meal`, not
+/// `PreMeal`, not `Order a Meal`. None when nothing else is left.
+fn without_app_name(title: &str, app: &str) -> Option<String> {
+    let Some(before) = title.strip_suffix(app).filter(|_| !app.is_empty()) else {
+        return Some(title.to_string());
+    };
+    let own = before.trim_end();
+    if own.is_empty() {
+        return None;
+    }
+    let bare = own.trim_end_matches(['|', '-', '–', '—', '·', '•', ':']);
+    // a hyphen with no space on either side joins one word
+    let apart = own.ends_with('|') || own.len() < before.len() || bare.ends_with(' ');
+    if bare.len() == own.len() || !apart {
+        return Some(title.to_string());
+    }
+    Some(bare.trim_end().to_string()).filter(|t| !t.is_empty())
+}
+
+/// What a board says about itself: its `<title>` without the app's name, and its `<meta name="description">`. Only the
+/// head is asked, which ends at the first tag that cannot stand in it: `<body>` may be missing, and an icon in the page
+/// has a `<title>` too.
+fn board_says(file: &Path, app: &str) -> (Option<String>, Option<String>) {
+    let html = fs::read_to_string(file).unwrap_or_default();
+    let piece = regex::Regex::new(
+        r#"(?is)<!--.*?-->|<style\b.*?</style\s*>|<script\b.*?</script\s*>|<title\b[^>]*>(.*?)</title\s*>|(<meta\b(?:"[^"]*"|'[^']*'|[^'">])*>)|<([a-z][\w-]*)"#,
+    )
+    .unwrap();
+    let attr = |tag: &str, name: &str| {
+        let re = format!(r#"(?is)\s{name}\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))"#);
+        let found = regex::Regex::new(&re).unwrap().captures(tag)?;
+        let value = found.iter().skip(1).flatten().next()?;
+        html_text(value.as_str())
+    };
+    let (mut title, mut note) = (None, None);
+    for m in piece.captures_iter(&html) {
+        if let Some(t) = m.get(1) {
+            title = title.or_else(|| html_text(t.as_str()));
+        } else if let Some(tag) = m.get(2) {
+            let named = attr(tag.as_str(), "name");
+            if note.is_none() && named.is_some_and(|n| n.eq_ignore_ascii_case("description")) {
+                note = attr(tag.as_str(), "content");
+            }
+        } else if let Some(tag) = m.get(3) {
+            let inside = ["html", "head", "link", "base", "noscript", "template"];
+            if !inside.contains(&tag.as_str().to_lowercase().as_str()) {
+                break;
+            }
+        }
+    }
+    (title.and_then(|t| without_app_name(&t, app)), note)
+}
+
 fn titleize(s: &str) -> String {
     let mut x = regex::Regex::new(r"\.html?$")
         .unwrap()
@@ -2463,6 +2553,7 @@ fn nav_for(prefix: &str, sections: &[String]) -> String {
 struct StepPack {
     index: usize,
     title: Option<String>,
+    note: Option<String>,
     files: Vec<PathBuf>,
     key: String,
 }
@@ -2476,6 +2567,7 @@ struct RowBoard {
 #[derive(Clone)]
 struct RowPack {
     title: String,
+    note: Option<String>,
     boards: Vec<RowBoard>,
 }
 
@@ -2537,14 +2629,11 @@ fn section_boards(s: &Spec, dir: &Path, book: &Mapping, names: &Rc<Names>) -> Ve
                 .first()
                 .map(|f| logical_key(dir, f, &locales))
                 .unwrap_or_default();
-            let title = if st.is_mapping() {
-                opt_string(prop(Some(&st), "title"))
-            } else {
-                None
-            };
+            let say = |field| opt_string(st.is_mapping().then(|| prop(Some(&st), field)).flatten());
             steps.push(StepPack {
                 index,
-                title,
+                title: say("title"),
+                note: say("note"),
                 files,
                 key,
             });
@@ -2570,6 +2659,7 @@ fn section_boards(s: &Spec, dir: &Path, book: &Mapping, names: &Rc<Names>) -> Ve
             rows.entry(key.clone())
                 .or_insert_with(|| RowPack {
                     title,
+                    note: None,
                     boards: vec![],
                 })
                 .boards
@@ -2577,6 +2667,29 @@ fn section_boards(s: &Spec, dir: &Path, book: &Mapping, names: &Rc<Names>) -> Ve
                     file: f,
                     locale: loc,
                 });
+        }
+        // a title that several rows share names none of them: the file name does
+        let app = opt_string(get(s, "app.name")).unwrap_or_default();
+        let mut used = HashMap::<String, usize>::new();
+        let said: Vec<_> = rows
+            .values()
+            .map(|row| {
+                let own = row.boards.iter().find(|b| b.locale == dflt);
+                let says = own
+                    .or(row.boards.first())
+                    .map(|b| board_says(&b.file, &app))
+                    .unwrap_or_default();
+                if let Some(t) = &says.0 {
+                    *used.entry(t.to_lowercase()).or_default() += 1;
+                }
+                says
+            })
+            .collect();
+        for (row, (title, note)) in rows.values_mut().zip(said) {
+            row.note = note;
+            if let Some(t) = title.filter(|t| used[&t.to_lowercase()] == 1) {
+                row.title = t;
+            }
         }
         let renders = Captures::new(
             scan_files(
@@ -2731,8 +2844,13 @@ fn render_section_rows(
                     }
                 }
             }
+            let note = step
+                .and_then(|st| st.note.clone())
+                .or_else(|| row.note.clone())
+                .map(|n| format!("<p>{}</p>", e(n)))
+                .unwrap_or_default();
             format!(
-                "<div class=\"row\"><h3>{}</h3><div class=\"fs\">{fs}</div></div>",
+                "<div class=\"row\"><h3>{}</h3>{note}<div class=\"fs\">{fs}</div></div>",
                 e(row_title)
             )
         })
@@ -3459,7 +3577,7 @@ const DESIGN_SCRIPT: &str = r##"
       b.onclick = () => pane.querySelectorAll("details.c").forEach(d => d.open = v); xa.appendChild(b); }
     pane.prepend(xa);
   }
-  const reveal = id => { const t = id && document.getElementById(id); for (let d = t?.closest("details"); d; d = d.parentElement.closest("details")) d.open = true; t?.scrollIntoView(); };
+  const reveal = id => { const t = id && document.getElementById(id); for (let d = t?.closest("details"); d; d = d.parentElement.closest("details")) d.open = true; level(); t?.scrollIntoView(); };
   document.addEventListener("click", e => { const a = e.target.closest('a[href^="#"]'); if (a) { e.preventDefault(); reveal(a.hash.slice(1)); } });
   const PART = { pl: "landing", pm: "mobile", pw: "web", pd: "desktop", pa: "store", pr: "reference" };
   const pick = (n, v) => { const i = document.querySelector('input[name="' + CSS.escape(n) + '"][value="' + CSS.escape(v) + '"]'); if (i) i.checked = true; };
@@ -3504,7 +3622,32 @@ const DESIGN_SCRIPT: &str = r##"
     for (const b of boxes.filter(b => pane.contains(b))) b.hidden = !((b.matches("[data-k]") && !b.hidden) || b.querySelector("[data-k]:not([hidden])"));
     for (const s of pane.querySelectorAll(".arr")) { const p = s.previousElementSibling, n = s.nextElementSibling; s.hidden = !p || p.hidden || !n || n.hidden; }
     for (const a of pane.querySelectorAll('.nav a[href^="#"]')) a.hidden = !!document.getElementById(a.hash.slice(1))?.closest("[hidden]");
+    level();
   };
+  // rows that stand side by side get one height for title and note, so their pictures start on one line; what is under
+  // or beside a picture has no say
+  const level = () => {
+    const rows = [...document.querySelectorAll(".grp > .row > .fs")].filter(fs => fs.offsetParent);
+    const lines = new Map();
+    const at = rows.map(fs => {
+      const row = fs.parentElement, top = row.getBoundingClientRect().top;
+      if (!lines.has(row.parentElement)) lines.set(row.parentElement, new Map());
+      const line = lines.get(row.parentElement), y = Math.round(top), text = fs.getBoundingClientRect().top - top;
+      line.set(y, Math.max(line.get(y) ?? 0, text));
+      return { fs, line, y, text };
+    });
+    for (const { fs, line, y, text } of at) {
+      const pad = line.get(y) > text ? line.get(y) - text + "px" : "";
+      if (fs.style.paddingTop !== pad) fs.style.paddingTop = pad;
+    }
+  };
+  // many sections open at once, many pictures load at once: one run per frame
+  let frame = 0;
+  const soon = () => { frame ||= requestAnimationFrame(() => { frame = 0; level(); }); };
+  addEventListener("resize", soon);
+  document.addEventListener("toggle", soon, true);
+  document.addEventListener("load", soon, true);
+  document.fonts?.ready.then(soon);
   const fromHash = () => {
     const h = location.hash.slice(1);
     if (!h) { pick("loc", defLoc); pick("type", "all"); pick("part", document.querySelector('input[name="part"]')?.value ?? "mobile"); }
@@ -3526,7 +3669,7 @@ const DESIGN_CSS_BASE: &str = r##"
 input[type=radio]{position:absolute;opacity:0}.fb{position:sticky;top:0;z-index:5;background:var(--bg);display:grid;gap:8px;margin:30px 0 0;padding:12px 0;border-bottom:1px solid var(--hair)}@media (max-width:700px){.fb{position:static}}
 .fb .f{display:flex;flex-wrap:wrap;gap:6px;align-items:center}.fb .f>span{width:100px;font-size:12px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}.fb label{padding:6px 14px;border-radius:10px;font-weight:600;font-size:13px;color:var(--muted);cursor:pointer;border:1px solid var(--hair)}.fb label:has(:checked){background:var(--ink);color:var(--bg);border-color:var(--ink)}.fb label:has(:focus-visible){outline:2px solid var(--accent)}
 .pane{display:none}body:has([name=part][value=landing]:checked) .pl,body:has([name=part][value=mobile]:checked) .pm,body:has([name=part][value=web]:checked) .pw,body:has([name=part][value=desktop]:checked) .pd,body:has([name=part][value=store]:checked) .pa,body:has([name=part][value=reference]:checked) .pr{display:block}.wrap [hidden]{display:none!important}h2.g,h3.rs,h4.sub,.row{scroll-margin-top:160px}
-.nav{display:flex;flex-wrap:wrap;gap:6px 16px;margin:14px 0 4px;font-size:13px;font-weight:600}.nav a{color:var(--accent);text-decoration:none}h2.g{font-size:22px;margin:40px 0 4px;padding-top:8px;border-top:1px solid var(--hair)}.grp{display:flex;flex-wrap:wrap;gap:28px 24px;align-items:flex-start;margin-top:16px}.grp .row{margin:0;max-width:100%}.row{margin-top:22px}.row h3{font-size:14px;margin:0;line-height:1.3}.row p{margin:4px 0 0;color:var(--muted);font-size:12px;line-height:1.4;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}.grp .row h3{min-height:2.6em}
+.nav{display:flex;flex-wrap:wrap;gap:6px 16px;margin:14px 0 4px;font-size:13px;font-weight:600}.nav a{color:var(--accent);text-decoration:none}h2.g{font-size:22px;margin:40px 0 4px;padding-top:8px;border-top:1px solid var(--hair)}.grp{display:flex;flex-wrap:wrap;gap:28px 24px;align-items:flex-start;margin-top:16px}.grp .row{margin:0;max-width:100%}.row{margin-top:22px}.row h3{font-size:14px;margin:0;line-height:1.3}.row p{margin:4px 0 0;color:var(--muted);font-size:12px;line-height:1.4;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}.grp .row>:is(h3,p){width:0;min-width:100%}
 .fs{display:flex;gap:16px;flex-wrap:wrap;margin-top:12px;align-items:flex-start}figure{margin:0;position:relative}[data-k]{position:relative}.fl{display:none;position:absolute;z-index:4;top:5px;left:5px;padding:2px 6px;border-radius:6px;background:var(--ink);color:var(--bg);font:700 10px/1.2 system-ui,sans-serif;letter-spacing:.04em}.en-fallback>.fl{display:block}
 .b .tn{position:relative;width:calc(390px*var(--s));height:calc(844px*var(--s));overflow:hidden;border-radius:14px;border:1px solid var(--hair);background:#fff}.tn img{display:block;max-width:none;position:relative}.tn:has(> img) .nc{visibility:hidden}.tn .nc{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:10px;font-size:12px;color:var(--muted);background:var(--surface)}.b .tn img{transform:scale(var(--s));transform-origin:0 0}.b .tn a{position:absolute;inset:0}.tn a.cap{position:absolute;inset:0;z-index:1;background:#fff}.tn a.cap img{width:100%;height:100%;object-fit:cover;object-position:top;transform:none;margin:0;left:0}.tn a.cap.fit img{object-fit:contain;background:var(--surface)}figure.c:not(:has(a.cap)) figcaption b::after{content:" · board"}.b .tn:hover{outline:2px solid var(--accent)}
 .tl{margin-top:4px;font-size:11px;line-height:1.4;color:var(--muted);max-width:min(448px,42vw)}.b .tl{max-width:calc(390px*var(--s))}h3.rs{font-size:17px;margin:26px 0 0}h4.sub,.row h4{font-size:13px;margin:16px 0 0;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}.pr .s.n .sh{width:150px;max-height:325px}.pr .s.w .sh{width:340px;max-height:260px}.pr .s.w figcaption{max-width:340px}.lv .tn{position:relative;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.lv,.lv .tn{max-width:100%}.lv .tn img[width]{width:100%;height:auto}.lv .tn a{position:absolute;inset:0}.lv figcaption a{color:var(--accent)}figcaption{margin-top:6px;font-size:12px;color:var(--muted);max-width:calc(390px*var(--s))}

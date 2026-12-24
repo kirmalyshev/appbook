@@ -71,6 +71,7 @@ parts:
     icons:
       - file: assets/icon.svg
         label: Light
+    note: One plate, one mark. The same icon on every surface.
   links:
     DIRECTION: direction.html
     STATES: states.html
