@@ -218,19 +218,22 @@ const GENERIC_JS: &str = r##"(() => {
 
 const SECTIONS_JS: &str = r#"(() => {
   const out = {};
-  let cur = "";
-  for (const el of Array.from(((r) => ((r.open = true), r.children))(document.getElementById('research')))) {
-    if (el.tagName === "H2") out[(cur = el.id)] = [];
-    else if (cur) {
-      for (const r of el.matches(".row") ? [el] : []) {
-        if (!r.checkVisibility()) continue;
-        out[cur].push({
-          name: r.querySelector("h3") ? r.querySelector("h3").textContent : "",
-          country: r.dataset.country,
-          chips: Array.from(r.querySelectorAll("a[data-country]")).filter((a) => a.checkVisibility()).map((a) => a.dataset.country),
-        });
-      }
-    }
+  const research = document.getElementById("research")?.closest("details.c");
+  if (!research) return out;
+  research.open = true;
+  for (const sub of research.querySelectorAll("details.c.l2")) {
+    sub.open = true;
+    const h = sub.querySelector(":scope > summary > h3.rs");
+    if (!h || !h.id) continue;
+    out[h.id] = Array.from(sub.querySelectorAll(":scope > .row"))
+      .filter((r) => r.checkVisibility())
+      .map((r) => ({
+        name: r.querySelector("h3") ? r.querySelector("h3").textContent : "",
+        country: r.dataset.country,
+        chips: Array.from(r.querySelectorAll("a[data-country]"))
+          .filter((a) => a.checkVisibility())
+          .map((a) => a.dataset.country),
+      }));
   }
   return out;
 })()"#;
@@ -318,12 +321,57 @@ fn compare_every_country_value_every_check() {
     let ccs = countries(&s);
     let apps = competitors(&s);
     let mut br = Browser::launch();
-    let page = br.open_book(dir.path(), "compare.html");
+    let page = br.page(&format!(
+        "file://{}#part=compare",
+        dir.path().join("book/design.html").display()
+    ));
+    let vis = br.eval(
+        &page,
+        r#"(() => ({
+      pc: document.querySelector(".pc").checkVisibility(),
+      loc: document.querySelector('[data-fb="loc"]').checkVisibility(),
+      type: document.querySelector('[data-fb="type"]').checkVisibility(),
+      part: document.querySelector('[data-fb="part"]').checkVisibility(),
+      researchOpen: document.getElementById("research").closest("details.c").open,
+    }))()"#,
+    );
+    assert_eq!(vis["pc"], json!(true), "compare pane visible: {vis}");
+    assert_eq!(
+        vis["loc"],
+        json!(false),
+        "locale filter hidden in compare: {vis}"
+    );
+    assert_eq!(
+        vis["type"],
+        json!(false),
+        "type filter hidden in compare: {vis}"
+    );
+    assert_eq!(
+        vis["part"],
+        json!(true),
+        "part switch visible in compare: {vis}"
+    );
+    assert_eq!(
+        vis["researchOpen"],
+        json!(false),
+        "research collapsed by default: {vis}"
+    );
     let mut values: Vec<String> = ccs.clone();
     values.push(String::new());
     for v in &values {
         br.pick(&page, "country", v);
-        let g = br.eval(&page, GENERIC_JS);
+        let g = br.eval(
+            &page,
+            r##"(() => {
+              const ids = new Set(Array.from(document.querySelectorAll("[id]")).map((x) => x.id));
+              const links = Array.from(document.querySelectorAll(".pc .nav a")).map((a) => a.getAttribute("href")).filter((h) => h.startsWith("#"));
+              const titles = Array.from(document.querySelectorAll(".pc h2")).map((h) => h.textContent);
+              return {
+                badLinks: links.filter((h) => !ids.has(h.slice(1))),
+                dupTitles: titles.filter((t, i) => titles.indexOf(t) !== i),
+              };
+            })()"##,
+        );
         assert_eq!(
             g,
             json!({ "badLinks": [], "dupTitles": [] }),
@@ -397,7 +445,7 @@ fn design_parts_kinds_locales_tagged_figures_and_collapse() {
     let facts = br.eval(&page, DESIGN_FACTS_JS);
     assert_eq!(
         facts["parts"],
-        json!(["landing", "mobile", "web", "store", "reference"])
+        json!(["landing", "mobile", "web", "store", "compare", "reference"])
     );
     assert_eq!(facts["locales"], json!(["en", "de", "all"]));
     assert_eq!(
@@ -434,7 +482,7 @@ fn design_parts_kinds_locales_tagged_figures_and_collapse() {
         "collapse count {}",
         facts["collapse"]
     );
-    assert_eq!(facts["expanders"], json!(10));
+    assert_eq!(facts["expanders"], json!(12));
 }
 
 #[test]
@@ -614,7 +662,15 @@ fn design_desktop_radio_shows_its_wide_pane() {
     let facts = br.eval(&page, DESIGN_FACTS_JS);
     assert_eq!(
         facts["parts"],
-        json!(["landing", "mobile", "web", "desktop", "store", "reference"])
+        json!([
+            "landing",
+            "mobile",
+            "web",
+            "desktop",
+            "store",
+            "compare",
+            "reference"
+        ])
     );
     assert_matches(
         &facts["panes"]["pd"],
@@ -894,7 +950,10 @@ fn skipped_part_renders_neither_radio_nor_pane() {
     let mut br = Browser::launch();
     let page = br.open_book(dir.path(), "design.html");
     let facts = br.eval(&page, DESIGN_FACTS_JS);
-    assert_eq!(facts["parts"], json!(["landing", "web", "reference"]));
+    assert_eq!(
+        facts["parts"],
+        json!(["landing", "web", "compare", "reference"])
+    );
     assert!(facts["panes"]["pm"].is_null(), "pm pane should be absent");
     assert!(facts["panes"]["pa"].is_null(), "pa pane should be absent");
 }
@@ -908,19 +967,18 @@ fn one_country_one_locale_no_compare_filter_design_still_filters() {
     set(&mut s, "market.locales", yaml("[en]\n"));
     build(&s, dir.path());
     let mut br = Browser::launch();
-    let page = br.open_book(dir.path(), "compare.html");
-    let flt = br.eval(&page, r#"document.querySelectorAll("[data-flt]").length"#);
+    let d = br.open_book(dir.path(), "design.html");
+    let flt = br.eval(&d, r#"document.querySelectorAll(".pc [data-flt]").length"#);
     assert_eq!(
         flt,
         json!(0),
         "compare filter should not render for one country"
     );
-    let d = br.open_book(dir.path(), "design.html");
     let parts = br.eval(
         &d,
         r#"document.querySelectorAll('input[name="part"]').length"#,
     );
-    assert_eq!(parts, json!(5), "part radio count");
+    assert_eq!(parts, json!(6), "part radio count");
     let types = br.eval(
         &d,
         r#"document.querySelectorAll('input[name="type"]').length"#,
@@ -981,9 +1039,12 @@ fn compare_board_plus_compare_adds_a_column_per_country_and_keeps_hash() {
     build(&s, dir.path());
 
     let mut br = Browser::launch();
-    let page = br.open_book(dir.path(), "compare.html");
+    let page = br.page(&format!(
+        "file://{}#part=compare",
+        dir.path().join("book/design.html").display()
+    ));
     let read = r#"(() => {
-      const box = document.querySelector('details[data-cc="us"]');
+      const box = document.querySelector('.pc .row2[data-cc="us"]');
       const cols = Array.from(box.querySelectorAll('.col')).filter((c) => !c.hidden).map((c) => ({
         set: c.dataset.col,
         rows: Array.from(c.querySelectorAll('.mk-search .mk-row')).map((r) => ({
@@ -993,14 +1054,14 @@ fn compare_board_plus_compare_adds_a_column_per_country_and_keeps_hash() {
         })),
         prod: Array.from(c.querySelectorAll('.mk-product .mk-strip img')).map((i) => i.getAttribute('src')),
       }));
-      const btn = document.querySelector('[data-cmp="draft-b"]').textContent;
+      const btn = document.querySelector('.pc [data-cmp="draft-b"]').textContent;
       return { cols, btn, hash: location.hash };
     })()"#;
 
     let before = br.eval(&page, read);
     let shown = br.eval(
         &page,
-        "Array.from(document.querySelectorAll('details.cc')).filter((d) => d.checkVisibility()).length",
+        "Array.from(document.querySelectorAll('.pc .row2[data-cc]')).filter((d) => d.checkVisibility()).length",
     );
     assert_eq!(
         shown,
@@ -1025,7 +1086,7 @@ fn compare_board_plus_compare_adds_a_column_per_country_and_keeps_hash() {
 
     br.eval(
         &page,
-        "document.querySelector('[data-cmp=\"draft-b\"]').click()",
+        "document.querySelector('.pc [data-cmp=\"draft-b\"]').click()",
     );
     let after = br.eval(&page, read);
     let cols_b = after["cols"].as_array().unwrap();
@@ -1052,4 +1113,59 @@ fn compare_board_plus_compare_adds_a_column_per_country_and_keeps_hash() {
         "hash keeps the compare set: {}",
         after["hash"]
     );
+    assert!(
+        after["hash"]
+            .as_str()
+            .unwrap_or("")
+            .contains("part=compare"),
+        "hash keeps part=compare: {}",
+        after["hash"]
+    );
+
+    // compare.html redirects to design.html#part=compare and preserves #cmp=
+    let redir = br.page(&format!(
+        "file://{}#cmp=draft-a,draft-b",
+        dir.path().join("book/compare.html").display()
+    ));
+    let landed = br.eval(&redir, "({ href: location.href, part: document.querySelector('input[name=\"part\"]:checked')?.value, cols: Array.from(document.querySelectorAll('.pc .row2[data-cc=\"us\"] .col')).filter((c) => !c.hidden).map((c) => c.dataset.col) })");
+    assert!(
+        landed["href"]
+            .as_str()
+            .unwrap_or("")
+            .contains("design.html#part=compare&cmp=draft-a,draft-b"),
+        "redirect href wrong: {landed}"
+    );
+    assert_eq!(landed["part"], json!("compare"));
+    assert_eq!(landed["cols"], json!(["draft-a", "draft-b"]));
+}
+
+#[test]
+fn book_without_competitors_redirects_compare_to_design_without_broken_part() {
+    let _guard = test_lock();
+    let dir = mk();
+    let mut s = load(&dir.path().join("appbook.yaml"));
+    set(&mut s, "competitors", yaml("[]\n"));
+    build(&s, dir.path());
+    let mut br = Browser::launch();
+    let page = br.open_book(dir.path(), "compare.html");
+    let facts = br.eval(
+        &page,
+        r#"({
+          href: location.href,
+          parts: Array.from(document.querySelectorAll('input[name="part"]')).map((i) => i.value),
+          hasComparePane: !!document.querySelector('.pane.pc'),
+        })"#,
+    );
+    assert!(
+        facts["href"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with("design.html"),
+        "should land on design.html without #part=compare: {facts}"
+    );
+    assert!(!facts["parts"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("compare")));
+    assert_eq!(facts["hasComparePane"], json!(false));
 }

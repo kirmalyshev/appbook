@@ -50,14 +50,17 @@ fn design_reference_renders_url_captures_beside_folder_captures() {
         "competitors:\n  - name: Rival\n    url: [https://rival.example, https://rival.example/pricing]\n    captures:\n      landing: cap/rival/landing\n  - name: Only\n    url: https://only.example\n    captures: {}\nparts:\n  reference: {}\n",
     );
     let d = design_book(&s, dir);
-    assert!(d.contains("<h2 class=\"g\" id=\"r-rival\">Rival</h2>"));
-    assert!(d.contains("<h2 class=\"g\" id=\"r-only\">Only</h2>"));
-    assert!(d.find("manual.jpg").unwrap() < d.find("home-390.jpg").unwrap());
-    assert!(d.contains("src=\"./shots/reference/rival/home-390.jpg\""));
-    assert!(d.contains("src=\"./shots/reference/rival/pricing-1280.jpg\""));
-    assert!(d.contains("Home · 390 px"));
-    assert!(d.contains("pricing · 1280 px"));
-    assert!(d.contains("<h3 class=\"rs\" id=\"r-only-landing\">Landing</h3>"));
+    let r = &d[d
+        .find("<div class=\"pane pr\">")
+        .expect("no reference pane")..];
+    assert!(r.contains("<h2 class=\"g\" id=\"r-rival\">Rival</h2>"));
+    assert!(r.contains("<h2 class=\"g\" id=\"r-only\">Only</h2>"));
+    assert!(r.find("manual.jpg").unwrap() < r.find("home-390.jpg").unwrap());
+    assert!(r.contains("src=\"./shots/reference/rival/home-390.jpg\""));
+    assert!(r.contains("src=\"./shots/reference/rival/pricing-1280.jpg\""));
+    assert!(r.contains("Home · 390 px"));
+    assert!(r.contains("pricing · 1280 px"));
+    assert!(r.contains("<h3 class=\"rs\" id=\"r-only-landing\">Landing</h3>"));
 }
 
 // "compare book: the app's own row renders from yaml without an App Store id"
@@ -86,7 +89,7 @@ fn compare_own_row_renders_from_yaml_without_store_id() {
             .collect::<Vec<_>>()
             .join(", ")
     ));
-    let c = compare_book(&s, dir);
+    let c = design_book(&s, dir);
     let glance = section(&c, "id=\"glance\"", "id=\"sources\"");
     let row_start = glance.find("<b>ForthTap").expect("no ForthTap row");
     let row = &glance[row_start..row_start + glance[row_start..].find("</tr>").unwrap()];
@@ -122,7 +125,7 @@ fn empty_app_store_id_means_not_on_the_app_store() {
     let failed = fetch_store(&s, dir, &http, false, &mut |_| {});
     assert!(failed.is_empty());
     assert_eq!(*hits.borrow(), 0);
-    let c = compare_book(&s, dir);
+    let c = design_book(&s, dir);
     let store = section(&c, "id=\"store\"", "id=\"reviews\"");
     let rev = section(&c, "id=\"reviews\"", "id=\"creatives\"");
     for sec in [store, rev] {
@@ -159,7 +162,7 @@ fn compare_reviews_counts_stars_lowest_and_five_star() {
     fs::write(dir.join("store/rival/gb/reviews.json"), "[]").unwrap();
     let s =
         yaml("market:\n  countries: [US, GB]\ncompetitors:\n  - name: Rival\n  - name: Quiet\n");
-    let c = compare_book(&s, dir);
+    let c = design_book(&s, dir);
     let sec = section(&c, "id=\"reviews\"", "id=\"creatives\"");
     assert!(sec.contains("5★ 7 · 4★ 1 · 3★ 1 · 2★ 2 · 1★ 2 of 13 recent"));
     // the five lowest below five stars, lowest first, newest first among equals; the 4★ is the sixth
@@ -208,8 +211,8 @@ fn compare_creatives_images_chips_meta_search() {
     let s = yaml(
         "market:\n  countries: [US, GB]\ncompetitors:\n  - name: Rival & Co\n    sources:\n      creatives: [https://ads.example/rival, 'Meta Ad Library: Rival', 'javascript:x']\n  - name: Rival\n    sources:\n      creatives: [https://ads.example/rival, 'Meta Ad Library: Rival', 'javascript:x']\n  - name: Empty\n",
     );
-    let c = compare_book(&s, dir);
-    let sec = section(&c, "id=\"creatives\"", "</div></body>");
+    let c = design_book(&s, dir);
+    let sec = section(&c, "id=\"creatives\"", "id=\"landing-desktop\"");
     let row = |n: &str| {
         let a = sec
             .find(&format!("<h3>{n}</h3>"))
@@ -590,13 +593,12 @@ fn filters_absent_with_one_present_with_two() {
     }
     let base = "app:\n  name: D\ncompetitors:\n  - name: Rival\nscreens:\n  - section: Paywall\n    boards: boards/*.html\n";
     let s = yaml(base);
-    assert!(!compare_book(&s, dir).contains("data-flt"));
-    assert!(!design_book(&s, dir).contains("data-flt"));
+    assert!(!design_book(&s, dir).contains("<form class=\"flt\" data-flt="));
     let one_loc = yaml(&format!("{base}market:\n  locales: [en]\n"));
-    assert!(!design_book(&one_loc, dir).contains("data-flt"));
+    assert!(!design_book(&one_loc, dir).contains("<form class=\"flt\" data-flt="));
     let two_c = yaml(&format!("{base}market:\n  countries: [US, GB]\n"));
-    let c = compare_book(&two_c, dir);
-    assert!(c.contains("data-flt=\"country\""));
+    let c = design_book(&two_c, dir);
+    assert!(c.contains("<form class=\"flt\" data-flt=\"country\">"));
     assert!(c.contains("<input type=\"radio\" name=\"country\" value=\"us\" checked>"));
     assert!(c.contains("<input type=\"radio\" name=\"country\" value=\"gb\">"));
     assert!(c.contains("<input type=\"radio\" name=\"country\" value=\"\">"));
@@ -619,13 +621,13 @@ fn compare_sources_flat_and_grouped_rendering() {
     let flat = yaml(
         "competitors:\n  - name: R\n    sources: [https://r.app/x, reviews]\n    prices:\n      - a: 1\n",
     );
-    assert!(compare_book(&flat, dir).contains(
+    assert!(design_book(&flat, dir).contains(
         "<li><a href=\"https://r.app/x\" target=\"_blank\">r.app/x</a></li><li>reviews</li>"
     ));
     let grouped = yaml(
         "competitors:\n  - name: R\n    sources:\n      store: [https://r.app/s]\n      creatives: ['Meta Ad Library: R', 'javascript:x']\n",
     );
-    let g = compare_book(&grouped, dir);
+    let g = design_book(&grouped, dir);
     assert!(g.contains("Where this comes from"));
     assert!(g.contains(
         "<b>creatives</b><ul class=\"t\"><li>Meta Ad Library: R</li><li>javascript:x</li></ul>"
@@ -663,7 +665,7 @@ fn design_book_never_inline_style_url() {
 fn compare_mealmark_landing_rows_show_app_first_then_every_competitor() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/mealmark/product/appbook");
     let s = load(&dir.join("appbook.yaml"));
-    let c = compare_book(&s, &dir);
+    let c = design_book(&s, &dir);
 
     let glance_at = c.find("id=\"glance\"").expect("no glance");
     let sets_at = c.find("id=\"sets\"").expect("no sets");
@@ -754,7 +756,7 @@ fn compare_url_captures_error_slots_and_store_screenshots_alignment() {
     let s = yaml(
         "app:\n  name: ForthTap\n  app_store_id: ''\nmarket:\n  countries: [US]\nparts:\n  landing:\n    url: https://forthtap.com\n  reference: {}\ncompetitors:\n  - name: Aftershoot\n    app_store_id: ''\n    url: https://aftershoot.com\n  - name: TourBox\n    app_store_id: '123456'\n    url: https://tourboxtech.com\n  - name: Imagen\n    app_store_id: ''\n    url: https://imagen-ai.com\n  - name: Rival <X>\n    app_store_id: ''\n",
     );
-    let c = compare_book(&s, dir);
+    let c = design_book(&s, dir);
     assert!(!c.contains("Rival <X>"));
 
     for (sec, w) in [
@@ -808,7 +810,7 @@ fn compare_store_screenshots_shows_own_app_first_when_on_app_store() {
     let s = yaml(
         "app:\n  name: My App\n  app_store_id: '111111'\nmarket:\n  countries: [US]\ncompetitors:\n  - name: Rival\n    app_store_id: '222222'\n",
     );
-    let c = compare_book(&s, dir);
+    let c = design_book(&s, dir);
     let store = section(&c, "id=\"store\"", "id=\"reviews\"");
     let you_pos = store
         .find("<h3>My App (you)</h3>")
@@ -923,12 +925,12 @@ fn compare_board_sets_then_country_columns_current_and_drafts() {
     let s = yaml(
         "app:\n  name: Mealmark\n  subtitle: Snap a plate, get macros\n  icon: assets/icon.png\n  app_store_id: '640000000'\n  keywords: [calorie counter, photo calorie]\n  store:\n    sets:\n      - name: Live\n      - name: Draft A\n        frames: creatives/store/a/*.png\n      - name: Panorama\n        frames: creatives/pano/banner.png\n        slices: 3\n        ad: true\nmarket:\n  category: Health & Fitness\n  countries: [US, DE]\ncompetitors:\n  - name: NutriFaux\n    app_store_id: '640000001'\n  - name: FitFable\n    app_store_id: '640000002'\n  - name: PlatePal\n    app_store_id: ''\n",
     );
-    let c = compare_book(&s, dir);
+    let c = design_book(&s, dir);
 
     // Board order: creative sets, one compare section per country, then collapsed research
     let sets = section(&c, "id=\"sets\"", "id=\"cc-us\"");
     assert!(c.find("id=\"cc-us\"").unwrap() < c.find("id=\"cc-de\"").unwrap());
-    assert!(c.contains("<details class=\"s\" id=\"research\"><summary>"));
+    assert!(c.contains("<h2 class=\"g\" id=\"research\" data-shut>Research</h2>"));
     assert!(c.find("id=\"cc-de\"").unwrap() < c.find("id=\"research\"").unwrap());
     assert!(!c.contains("data-flt=\"set\""));
 
@@ -944,8 +946,12 @@ fn compare_board_sets_then_country_columns_current_and_drafts() {
     );
 
     // Query from app.keywords[0], country name in the head
-    assert!(c.contains("<h2>US · United States — calorie counter</h2>"));
-    assert!(c.contains("<h2>DE · Germany — calorie counter</h2>"));
+    assert!(c.contains(
+        "<h2 class=\"g\" id=\"cc-us\" data-cc=\"us\">US · United States — calorie counter</h2>"
+    ));
+    assert!(c.contains(
+        "<h2 class=\"g\" id=\"cc-de\" data-cc=\"de\">DE · Germany — calorie counter</h2>"
+    ));
 
     let us = section(&c, "id=\"cc-us\"", "id=\"cc-de\"");
     let de = section(&c, "id=\"cc-de\"", "id=\"research\"");
@@ -954,7 +960,7 @@ fn compare_board_sets_then_country_columns_current_and_drafts() {
     assert!(us.contains("<div class=\"c col cur\">"));
     assert!(us.contains("<div class=\"c col\" data-col=\"draft-a\">"));
     assert!(us.contains("<div class=\"c col\" data-col=\"panorama\" hidden>"));
-    assert!(c.contains("var DEF=\"draft-a\""));
+    assert!(c.contains("data-default-cmp=\"draft-a\""));
 
     // Inside the current search phone: app row first, then NutriFaux, then FitFable, 3 shots each
     let cur = section(us, "c col cur", "data-col=\"draft-a\"");
@@ -1000,9 +1006,9 @@ fn compare_board_final_set_on_top_and_per_country_query_map() {
         fs::write(dir.join("creatives").join(d).join("01.png"), "").unwrap();
     }
     let s = yaml(
-        "app:\n  name: Mealmark\n  keywords: {US: calorie counter, DE: kalorienzähler}\n  store:\n    sets:\n      - name: First\n        frames: creatives/a/*.png\n      - name: Chosen\n        note: The <final> pick\n        final: true\n        frames: creatives/b/*.png\nmarket:\n  countries: [US, DE]\n",
+        "app:\n  name: Mealmark\n  keywords: {US: calorie counter, DE: kalorienzähler}\n  store:\n    sets:\n      - name: First\n        frames: creatives/a/*.png\n      - name: Chosen\n        note: The <final> pick\n        final: true\n        frames: creatives/b/*.png\nmarket:\n  countries: [US, DE]\ncompetitors:\n  - name: Rival\n    app_store_id: ''\n",
     );
-    let c = compare_book(&s, dir);
+    let c = design_book(&s, dir);
     let sets = section(&c, "id=\"sets\"", "id=\"cc-us\"");
     assert!(sets.find("data-set=\"chosen\"").unwrap() < sets.find("data-set=\"first\"").unwrap());
     assert!(sets.contains("<div class=\"c top\" data-set=\"chosen\">"));
@@ -1010,8 +1016,12 @@ fn compare_board_final_set_on_top_and_per_country_query_map() {
         sets.contains("<p class=\"n\">The &#60;final&#62; pick</p>"),
         "{sets}"
     );
-    assert!(c.contains("<h2>US · United States — calorie counter</h2>"));
-    assert!(c.contains("<h2>DE · Germany — kalorienzähler</h2>"));
+    assert!(c.contains(
+        "<h2 class=\"g\" id=\"cc-us\" data-cc=\"us\">US · United States — calorie counter</h2>"
+    ));
+    assert!(c.contains(
+        "<h2 class=\"g\" id=\"cc-de\" data-cc=\"de\">DE · Germany — kalorienzähler</h2>"
+    ));
     // no Live fetched: no CURRENT column, the first set is the default compare column
     assert!(!c.contains("c col cur"));
     assert!(c.contains("<div class=\"c col\" data-col=\"first\">"));
@@ -1040,7 +1050,7 @@ fn compare_search_phone_ranks_competitors_by_country_rating_count_unless_listed(
     }
     let comps = "competitors:\n  - {name: alpha, app_store_id: '1'}\n  - {name: beta, app_store_id: '2'}\n  - {name: gamma, app_store_id: '3'}\n  - {name: delta, app_store_id: '4'}\n  - {name: omega, app_store_id: '5'}\nmarket:\n  countries: [US]\n";
     let order = |extra: &str| {
-        let c = compare_book(&yaml(&format!("app:\n  name: Me\n{extra}{comps}")), dir);
+        let c = design_book(&yaml(&format!("app:\n  name: Me\n{extra}{comps}")), dir);
         let phone = section(&c, "dev mk-search", "dev mk-product").to_string();
         let mut hits: Vec<(usize, &str)> = ["omega", "beta", "gamma", "alpha", "delta"]
             .iter()
@@ -1377,4 +1387,44 @@ fn board_folders_relative_to_appbook_yaml_decide_phone_width() {
     }
     assert_eq!(plain_widths, nested_widths);
     assert_eq!(design_book(&s, &plain), design_book(&s, &nested));
+}
+
+#[test]
+fn book_without_competitors_has_no_compare_part_and_no_broken_link() {
+    let t = tmp();
+    let dir = t.path();
+    fs::create_dir_all(dir.join("boards")).unwrap();
+    fs::write(dir.join("boards/home.html"), "<title>Home</title>").unwrap();
+    let s = yaml(
+        "app:\n  name: Solo\nparts:\n  mobile:\n    sections:\n      - section: Main\n        boards: boards/*.html\n",
+    );
+    let d = design_book(&s, dir);
+    assert!(!d.contains("value=\"compare\""));
+    assert!(!d.contains("pane pc"));
+    let c = compare_book(&s, dir);
+    assert!(c.contains("design.html"));
+    assert!(!c.contains("#part=compare"));
+    assert!(
+        c.len() < 1000,
+        "compare stub should be short, got {} B",
+        c.len()
+    );
+}
+
+#[test]
+fn compare_html_is_short_redirect_stub_for_books_with_competitors() {
+    let t = tmp();
+    let dir = t.path();
+    let s = yaml("app:\n  name: Mealmark\ncompetitors:\n  - name: Rival\n    app_store_id: ''\n");
+    let c = compare_book(&s, dir);
+    assert!(c.contains("design.html#part=compare"));
+    assert!(c.contains("cmp"));
+    assert!(
+        c.len() < 1000,
+        "compare stub should be short, got {} B",
+        c.len()
+    );
+    let d = design_book(&s, dir);
+    assert!(d.contains("name=\"part\" value=\"compare\""));
+    assert!(d.contains("<div class=\"pane pc\""));
 }

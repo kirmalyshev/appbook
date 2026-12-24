@@ -431,11 +431,12 @@ parts:
     }
     assert!(d.contains("data-kinds=\"ref\""));
     assert!(d.contains("Rival &#60;X&#62; · 01 #2"));
+    assert!(d.contains("Rival &#60;X&#62;"));
+    assert!(!d.contains("Rival <X>"));
+    assert_eq!(d.matches("id=\"t-paywall\"").count(), 1);
+    assert!(!d.contains("href=\"javascript"));
     let c = compare_book(&s, dir);
-    assert!(c.contains("Rival &#60;X&#62;"));
-    assert!(!c.contains("Rival <X>"));
-    assert_eq!(c.matches("id=\"t-paywall\"").count(), 1);
-    assert!(!c.contains("href=\"javascript"));
+    assert!(c.contains("design.html#part=compare"));
     assert_eq!(build(&s, dir), dir.join("book"));
 }
 
@@ -499,9 +500,10 @@ fn fetch_store_search_listing_cache_reviews_and_failures() {
     let gone = store_meta(dir, "Gone", "de").expect("empty lookup is a cached market fact");
     assert_eq!(gone.id, "999999");
     assert_eq!(gone.not_sold, Some(true));
-    assert!(compare_book(&s, dir).contains("Not sold in DE: Gone."));
-    assert!(compare_book(&s, dir).contains("Best app"));
-    assert!(compare_book(&s, dir).contains("Lowest rated"));
+    let d = design_book(&s, dir);
+    assert!(d.contains("Not sold in DE: Gone."));
+    assert!(d.contains("Best app"));
+    assert!(d.contains("Lowest rated"));
 }
 
 #[test]

@@ -1,4 +1,4 @@
-use appbook::books::{compare_book, reviews, store_meta};
+use appbook::books::{design_book, reviews, store_meta};
 use appbook::detect::{lookup_path, HttpGet, HttpResponse};
 use appbook::interview::interview;
 use appbook::project::{locate, resolve_project, LocateOptions};
@@ -367,8 +367,8 @@ fn fetch_skip_refetch_failure_and_torn_meta() {
     assert_eq!(meta.screenshots, vec!["01.png", "02.jpg"]);
     assert_eq!(meta.icon.as_deref(), Some("icon.jpg"));
     assert_eq!(meta.price.as_deref(), Some("Free"));
-    assert!(appbook::books::compare_book(&s, dir).contains("src=\"../store/rival/de/02.jpg\""));
-    assert!(appbook::books::compare_book(&s, dir).contains("Best app"));
+    assert!(appbook::books::design_book(&s, dir).contains("src=\"../store/rival/de/02.jpg\""));
+    assert!(appbook::books::design_book(&s, dir).contains("Best app"));
 
     // same id, even unquoted in YAML (a number): skipped
     let mut s = yaml(
@@ -543,7 +543,7 @@ fn fetch_country_absence_is_a_cached_note_and_compare_fact() {
         .iter()
         .any(|u| u.contains("/gb/rss/customerreviews/")));
 
-    let compare = compare_book(&s, dir);
+    let compare = design_book(&s, dir);
     let gb_section = section(&compare, "id=\"cc-gb\"", "id=\"research\"");
     assert!(gb_section.contains("Not sold in GB: Rival."));
     assert!(!gb_section.contains("<b>Rival</b>"));
@@ -1347,7 +1347,7 @@ fn import_store_matches_live_fetch_meta_fields_and_imports_reviews_and_landings(
         .join("book/shots/reference/aftershoot/home-1280.png")
         .is_file());
 
-    let compare = appbook::books::compare_book(&s, imp_dir);
+    let compare = appbook::books::design_book(&s, imp_dir);
     assert!(compare.contains("4.8"));
     assert!(compare.contains("Edit photos anywhere."));
     assert!(compare.contains("$49.99"));
