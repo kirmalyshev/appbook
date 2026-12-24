@@ -28,7 +28,7 @@ body:has([name=part][value=compare]:checked) .fb [data-fb="loc"],body:has([name=
 .pc .cmp-head a{color:var(--accent);text-decoration:none;font-size:12px;flex:none}
 .pc .cmp-head a:hover{text-decoration:underline}
 .pc .cmp-shot{position:relative;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:var(--surface)}
-.pc .cmp-row.desktop .cmp-card{width:min(360px,calc(100vw - 48px))}
+.pc .cmp-row.desktop .cmp-card{width:min(360px,100%)}
 .pc .cmp-row.desktop .cmp-shot{width:100%;aspect-ratio:360/225}
 .pc .cmp-row.mobile .cmp-card{width:180px}
 .pc .cmp-row.mobile .cmp-shot{width:180px;height:390px}

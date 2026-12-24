@@ -1,6 +1,6 @@
 # ONBOARDING.md — make an appbook for this project
 
-You are a coding agent. The person gave you this repository's link and said what they want: an appbook for their project, their site URL, or an idea. Follow this file exactly. The result is a competitor compare-book and a design-book under `product/appbook/book/`.
+You are a coding agent. The person gave you this repository's link and said what they want: an appbook for their project, their site URL, or an idea. Follow this file exactly. The result is `product/appbook/book/design.html` (with the Compare part at `design.html#part=compare`, and `compare.html` as a short redirect).
 
 If the person gave a site URL, use it as the Q1 recommendation. If they gave a one-line idea, use the idea. If they gave neither, inspect the current project.
 
@@ -144,8 +144,7 @@ appbook build product/appbook/appbook.yaml
 
 When the build finishes, report:
 
-1. the path to `product/appbook/book/compare.html`,
-2. the path to `product/appbook/book/design.html`,
-3. three to five concise lines on what the compare-book shows: ratings, prices, claims, and notable missing data.
+1. the path to `product/appbook/book/design.html` (and `product/appbook/book/design.html#part=compare` for the competitor comparison),
+2. three to five concise lines on what the Compare part shows: ratings, prices, claims, and notable missing data.
 
-Open both pages when the environment supports opening a browser. The deeper grill is optional and outside this fast path: use `appbook skill` in Claude Code, or `appbook interview product/appbook/appbook.yaml` in any terminal, to develop visual direction, boards and app parts.
+Open `design.html` when the environment supports opening a browser. The deeper grill is optional and outside this fast path: use `appbook skill` in Claude Code, or `appbook interview product/appbook/appbook.yaml` in any terminal, to develop visual direction, boards and app parts.

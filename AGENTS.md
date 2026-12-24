@@ -3,8 +3,8 @@
 **Making an appbook for your own app? Read [`ONBOARDING.md`](ONBOARDING.md) instead.** This file is for working on appbook itself.
 
 A CLI (`src/`) and a Claude Code skill (`skill/`) that interview a person about an App Store app (competitors and
-where to find info on them, the market, the visual direction) into ONE file, `appbook.yaml`, and build two pages
-from it: `book/compare.html` (competitors side by side) and `book/design.html` (the six filterable app parts).
+where to find info on them, the market, the visual direction) into ONE file, `appbook.yaml`, and build `book/design.html`
+(the filterable app parts, including Compare with its side panel) plus a short `book/compare.html` redirect.
 
 - **Runtime:** one Rust binary. `cargo install --path .` installs `appbook`; `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` are the checks. `appbook thumbs` uses `APPBOOK_CHROME` or the pinned Chrome for Testing build, downloaded on first run on supported desktops. linux-arm64 has no Chrome for Testing build and uses a system `chromium`/`google-chrome` on PATH, or `APPBOOK_CHROME`.
 - **Explicit state machines:** three or more states live in one value with named states and one transition table; every writer checks the table and refuses a move it does not list; data of one state lives on that state; a transition has no side effects; a late event of an older attempt is refused; independent flags stay separate booleans. Applies when you add or change such state (a status column, a run, a multi-step flow). Falsified by an unlisted or late move that succeeds, or two fields that can contradict each other. See `tests/statemachine_example.rs`.

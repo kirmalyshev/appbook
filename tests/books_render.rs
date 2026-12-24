@@ -934,12 +934,12 @@ fn compare_board_sets_then_country_columns_current_and_drafts() {
     assert!(c.find("id=\"cc-de\"").unwrap() < c.find("id=\"research\"").unwrap());
     assert!(!c.contains("data-flt=\"set\""));
 
-    // One card per set; Live is current, the others carry + Compare
+    // One card per set; Live keeps current badge and every set carries + Compare
     assert!(sets.contains("<div class=\"c top\" data-set=\"live\">"));
     assert!(sets.contains("<span class=\"tag cur\">current</span>"));
-    assert!(sets.contains("data-cmp=\"draft-a\""));
-    assert!(sets.contains("data-cmp=\"panorama\""));
-    assert!(!sets.contains("data-cmp=\"live\""));
+    assert!(sets.contains("data-cmp=\"us-live\""));
+    assert!(sets.contains("data-cmp=\"us-draft-a\""));
+    assert!(sets.contains("data-cmp=\"us-panorama\""));
     assert_eq!(
         sets.matches("creatives/pano/banner.png\" loading").count(),
         1
@@ -956,14 +956,15 @@ fn compare_board_sets_then_country_columns_current_and_drafts() {
     let us = section(&c, "id=\"cc-us\"", "id=\"cc-de\"");
     let de = section(&c, "id=\"cc-de\"", "id=\"research\"");
 
-    // CURRENT column + Draft A shown by default, Panorama hidden until + Compare
-    assert!(us.contains("<div class=\"c col cur\">"));
-    assert!(us.contains("<div class=\"c col\" data-col=\"draft-a\">"));
-    assert!(us.contains("<div class=\"c col\" data-col=\"panorama\" hidden>"));
-    assert!(c.contains("data-default-cmp=\"draft-a\""));
+    // CURRENT column + all draft columns visible, each with + Compare into the side panel
+    assert!(us.contains("<div class=\"c col cur\" data-col=\"us-live\">"));
+    assert!(us.contains("<div class=\"c col\" data-col=\"us-draft-a\">"));
+    assert!(us.contains("<div class=\"c col\" data-col=\"us-panorama\">"));
+    assert!(de.contains("data-cmp=\"de-draft-a\""));
+    assert!(c.contains("id=\"cmp-data\""));
 
     // Inside the current search phone: app row first, then NutriFaux, then FitFable, 3 shots each
-    let cur = section(us, "c col cur", "data-col=\"draft-a\"");
+    let cur = section(us, "c col cur", "data-col=\"us-draft-a\"");
     let us_search = section(cur, "dev mk-search", "dev mk-product");
     let app_pos = us_search.find("mk-row mk-you").expect("no app row");
     let nf_pos = us_search.find("NutriFaux Tracker").expect("no NutriFaux");
@@ -977,14 +978,14 @@ fn compare_board_sets_then_country_columns_current_and_drafts() {
     assert!(!us_search.contains("../store/fitfable/us/04.jpg"));
 
     // Panorama column: 3 slices and an Ad-tinted row
-    let pano = &us[us.find("data-col=\"panorama\"").unwrap()..];
+    let pano = &us[us.find("data-col=\"us-panorama\"").unwrap()..];
     let pano_search = section(pano, "dev mk-search", "dev mk-product");
     assert!(pano_search.contains("mk-row mk-you ad"));
     assert!(pano_search.contains("<div class=\"mk-adt\">Ad</div>"));
     assert_eq!(pano_search.matches("class=\"mk-slice\"").count(), 3);
 
     // Draft A product phone has the full 4-frame strip
-    let draft = section(us, "data-col=\"draft-a\"", "data-col=\"panorama\"");
+    let draft = section(us, "data-col=\"us-draft-a\"", "data-col=\"us-panorama\"");
     let prod = &draft[draft.find("dev mk-product").expect("no product phone")..];
     assert!(prod.contains("../creatives/store/a/04.png"));
     assert!(prod.contains("src=\"../assets/icon.png\""));
@@ -1022,10 +1023,12 @@ fn compare_board_final_set_on_top_and_per_country_query_map() {
     assert!(c.contains(
         "<h2 class=\"g\" id=\"cc-de\" data-cc=\"de\">DE · Germany — kalorienzähler</h2>"
     ));
-    // no Live fetched: no CURRENT column, the first set is the default compare column
+    // no Live fetched: no CURRENT column, all sets visible with country-scoped + Compare
     assert!(!c.contains("c col cur"));
-    assert!(c.contains("<div class=\"c col\" data-col=\"first\">"));
-    assert!(c.contains("<div class=\"c col\" data-col=\"chosen\" hidden>"));
+    assert!(c.contains("<div class=\"c col\" data-col=\"us-first\">"));
+    assert!(c.contains("<div class=\"c col\" data-col=\"us-chosen\">"));
+    assert!(c.contains("<div class=\"c col\" data-col=\"de-first\">"));
+    assert!(c.contains("<div class=\"c col\" data-col=\"de-chosen\">"));
 }
 
 #[test]
