@@ -1557,6 +1557,9 @@ fn dev_clean_failed_ps_and_fetch_keep_merge_dependents() {
             wt.to_str().unwrap(),
         ],
     );
+    let ps_dead_lock = lock_dir.join("ps-dead.lock");
+    fs::create_dir_all(&ps_dead_lock).unwrap();
+    fs::write(ps_dead_lock.join("pid"), "99999999\n").unwrap();
     write_executable(&stub_bin.join("ps"), "#!/bin/sh\nexit 1\n");
     let out = run_dev(
         &main,
@@ -1577,8 +1580,15 @@ fn dev_clean_failed_ps_and_fetch_keep_merge_dependents() {
         "missing ps failure KEEP:\n{stdout}"
     );
     assert!(
-        stdout.contains("process table unreadable"),
-        "dead-lock cleanup acted while ps failed:\n{stdout}"
+        stdout.contains(&format!(
+            "KEEP {} process table unreadable",
+            ps_dead_lock.display()
+        )),
+        "missing dead-lock ps failure KEEP:\n{stdout}"
+    );
+    assert!(
+        ps_dead_lock.exists(),
+        "dead-looking lock removed while ps failed"
     );
     assert!(wt.exists(), "worktree removed while processes were unknown");
 

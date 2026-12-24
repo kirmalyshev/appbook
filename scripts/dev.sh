@@ -769,10 +769,6 @@ basic_entry_verdict() {
 any_process_hold_reason() {
   # Prints a reason and returns 0 when a path is held, or when that cannot be disproved.
   aph_path=$(phys_path "$1")
-  if [ "$OPEN_PATHS_OK" = "1" ] && path_list_has "$aph_path" "$OPEN_PATHS"; then
-    printf 'open file\n'
-    return 0
-  fi
   if [ "$PS_OK" != "1" ]; then
     printf 'process table unreadable\n'
     return 0
@@ -781,16 +777,20 @@ any_process_hold_reason() {
     printf 'process cwd table unreadable\n'
     return 0
   fi
-  if [ "$OPEN_PATHS_OK" != "1" ]; then
-    printf 'open files unreadable\n'
-    return 0
-  fi
   if aph_hit=$(proc_in_dir "$aph_path" "$CWDS_FILE") && [ -n "$aph_hit" ]; then
     printf '%s\n' "$aph_hit"
     return 0
   fi
   if aph_hit=$(proc_args_in_dir "$aph_path") && [ -n "$aph_hit" ]; then
     printf '%s\n' "$aph_hit"
+    return 0
+  fi
+  if [ "$OPEN_PATHS_OK" != "1" ]; then
+    printf 'open files unreadable\n'
+    return 0
+  fi
+  if path_list_has "$aph_path" "$OPEN_PATHS"; then
+    printf 'open file\n'
     return 0
   fi
   return 1
@@ -903,7 +903,11 @@ validate_worktree_still() {
     printf 'uncommitted work since plan\n'
     return 1
   fi
-  if vw_hit=$(proc_in_dir "$vw_phys" "$CWDS_FILE") && [ -n "$vw_hit" ]; then
+  if [ "$OPEN_PATHS_OK" != "1" ]; then
+    printf 'open files unreadable\n'
+    return 1
+  fi
+  if vw_hit=$(any_process_hold_reason "$vw_phys"); then
     printf 'active process %s\n' "$vw_hit"
     return 1
   fi
@@ -959,7 +963,11 @@ validate_husk_still() {
     printf 'live agent %s\n' "$vh_agent"
     return 1
   fi
-  if vh_hit=$(proc_in_dir "$(phys_path "$vh_path")" "$CWDS_FILE") && [ -n "$vh_hit" ]; then
+  if [ "$OPEN_PATHS_OK" != "1" ]; then
+    printf 'open files unreadable\n'
+    return 1
+  fi
+  if vh_hit=$(any_process_hold_reason "$(phys_path "$vh_path")"); then
     printf 'active process %s\n' "$vh_hit"
     return 1
   fi
@@ -1499,7 +1507,12 @@ cmd_clean() {
       [ -n "$branch" ] && printf '%s\n' "$branch" >> "$KEPT_WT_BRANCHES"
       continue
     fi
-    if proc_hit=$(proc_in_dir "$wt_phys" "$CWDS_FILE") && [ -n "$proc_hit" ]; then
+    if [ "$OPEN_PATHS_OK" != "1" ]; then
+      printf 'KEEP %s open files unreadable\n' "$wt"
+      [ -n "$branch" ] && printf '%s\n' "$branch" >> "$KEPT_WT_BRANCHES"
+      continue
+    fi
+    if proc_hit=$(any_process_hold_reason "$wt_phys"); then
       printf 'KEEP %s active process %s\n' "$wt" "$proc_hit"
       [ -n "$branch" ] && printf '%s\n' "$branch" >> "$KEPT_WT_BRANCHES"
       continue
@@ -1564,7 +1577,11 @@ cmd_clean() {
         printf 'KEEP %s process cwd table unreadable\n' "$d"
         continue
       fi
-      if proc_hit=$(proc_in_dir "$d_phys" "$CWDS_FILE") && [ -n "$proc_hit" ]; then
+      if [ "$OPEN_PATHS_OK" != "1" ]; then
+        printf 'KEEP %s open files unreadable\n' "$d"
+        continue
+      fi
+      if proc_hit=$(any_process_hold_reason "$d_phys"); then
         printf 'KEEP %s active process %s\n' "$d" "$proc_hit"
         continue
       fi
