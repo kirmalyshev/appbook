@@ -1,4 +1,4 @@
-use appbook::books::{build, thin_competitor_warning};
+use appbook::books::{build, store_card_warnings, thin_competitor_warning};
 use appbook::detect::{detect_now, ReqwestGet};
 use appbook::discover::{discover as discover_candidates, format_candidate};
 use appbook::interview::interview;
@@ -300,6 +300,9 @@ fn main() {
             detect_now(&spec, &dir, &http, &mut quiet);
             let out = build(&spec, &dir);
             if let Some(warning) = thin_competitor_warning(&spec, &dir) {
+                eprintln!("{warning}");
+            }
+            for warning in store_card_warnings(&spec, &dir) {
                 eprintln!("{warning}");
             }
             println!(

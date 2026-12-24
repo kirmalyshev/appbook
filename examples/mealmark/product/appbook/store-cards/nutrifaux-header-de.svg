@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360" width="640" height="360">
+  <rect width="640" height="360" fill="#1E293B"/>
+  <rect x="28" y="28" width="584" height="304" rx="20" fill="#29384D"/>
+  <rect x="56" y="64" width="128" height="28" rx="14" fill="#3B536E"/>
+  <text x="120" y="83" text-anchor="middle" font-family="system-ui, sans-serif" font-size="12" font-weight="700" fill="#E6EEF7">APP STORE · DE</text>
+  <text x="56" y="150" font-family="system-ui, sans-serif" font-size="34" font-weight="700" fill="#FFFFFF">NutriFaux</text>
+  <text x="56" y="188" font-family="system-ui, sans-serif" font-size="20" fill="#C4D4E5">Kalorien zählen per Foto</text>
+  <rect x="56" y="220" width="210" height="44" rx="12" fill="#38BDF8"/>
+  <text x="161" y="248" text-anchor="middle" font-family="system-ui, sans-serif" font-size="16" font-weight="700" fill="#0F172A">1.840 kcal heute</text>
+  <rect x="424" y="96" width="132" height="168" rx="18" fill="#1E293B" stroke="#38BDF8" stroke-width="4"/>
+  <circle cx="490" cy="164" r="34" fill="#38BDF8" opacity="0.25"/>
+  <text x="490" y="232" text-anchor="middle" font-family="system-ui, sans-serif" font-size="14" font-weight="700" fill="#E2E8F0">Tagesziel</text>
+</svg>

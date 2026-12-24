@@ -149,9 +149,13 @@ impl Browser {
         let sid = a["sessionId"].as_str().unwrap().to_string();
         self.rpc("Page.navigate", json!({ "url": url }), Some(&sid));
         let deadline = Instant::now() + Duration::from_secs(15);
+        let ready_expr = if url.contains("compare.html") {
+            r#"location.pathname.endsWith("design.html") && document.readyState === "complete""#
+        } else {
+            r#"location.href !== "about:blank" && document.readyState === "complete""#
+        };
         loop {
-            let state = self.eval(&sid, "document.readyState");
-            if state.as_str() == Some("complete") {
+            if self.eval(&sid, ready_expr) == json!(true) {
                 break;
             }
             assert!(
@@ -192,6 +196,92 @@ impl Browser {
                 "(() => {{ const i = document.querySelector('input[name=\"{name}\"][value=\"{value}\"]'); if (!i) throw new Error('no radio {name}={value}'); i.click(); return true; }})()"
             ),
         );
+    }
+
+    fn set_viewport(&mut self, sid: &str, width: u32, height: u32, mobile: bool) {
+        self.rpc(
+            "Emulation.setDeviceMetricsOverride",
+            json!({ "width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile }),
+            Some(sid),
+        );
+        if mobile {
+            self.rpc("Page.reload", json!({}), Some(sid));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if self.eval(
+                    sid,
+                    r#"location.href !== "about:blank" && document.readyState === "complete" && !!document.getElementById("cmpd")"#,
+                ) == json!(true)
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "page did not reload at {width}x{height} within 10s"
+                );
+                sleep(Duration::from_millis(30));
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if self.eval(sid, &format!("window.innerWidth === {width}")) == json!(true) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "viewport did not resize to {width}x{height} within 5s (got {})",
+                self.eval(sid, "window.innerWidth")
+            );
+            sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn wait_for_card_images(&mut self, sid: &str, label: &str) {
+        self.eval(
+            sid,
+            r##"(() => {
+              const panel = document.getElementById("cmpd");
+              const prevTop = panel ? panel.scrollTop : 0;
+              for (const img of document.querySelectorAll("#cmpd .card-media img")) {
+                img.loading = "eager";
+                if (!img.complete || img.naturalWidth === 0) {
+                  img.scrollIntoView({ block: "nearest" });
+                }
+              }
+              if (panel) panel.scrollTop = prevTop;
+              return true;
+            })()"##,
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let pending = self.eval(
+                sid,
+                r##"(() => {
+                  const stuck = [];
+                  for (const img of document.querySelectorAll("#cmpd .card-media img")) {
+                    const b = img.getBoundingClientRect();
+                    if (!img.complete || img.naturalWidth === 0 || b.width <= 0 || b.height <= 0) {
+                      stuck.push({
+                        src: img.getAttribute("src"),
+                        complete: img.complete,
+                        nw: img.naturalWidth,
+                        w: Math.round(b.width),
+                        h: Math.round(b.height),
+                      });
+                    }
+                  }
+                  return stuck;
+                })()"##,
+            );
+            if pending == json!([]) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "card images did not finish loading within 10s ({label}): {pending}"
+            );
+            sleep(Duration::from_millis(30));
+        }
     }
 }
 
@@ -1870,4 +1960,731 @@ fn book_without_competitors_redirects_compare_to_design_without_broken_part() {
         .unwrap()
         .contains(&json!("compare")));
     assert_eq!(facts["hasComparePane"], json!(false));
+}
+
+#[test]
+fn compare_side_panel_store_cards_switch_address_countries_order_hide_and_responsive() {
+    let _guard = test_lock();
+    let dir = mk();
+    let s = load(&dir.path().join("appbook.yaml"));
+    build(&s, dir.path());
+
+    let mut br = Browser::launch();
+    let design_url = format!("file://{}", dir.path().join("book/design.html").display());
+
+    // 1. Old address without view= opens Frames as today; switch is shown because mealmark has store_cards
+    let page = br.page(&format!(
+        "{design_url}#part=compare&cmp=us-plate-hero,de-coach-chat"
+    ));
+    br.set_viewport(&page, 1440, 900, false);
+
+    let frames_facts = br.eval(
+        &page,
+        r##"(() => ({
+          view: document.getElementById("cmpd").dataset.view,
+          buttons: [...document.querySelectorAll("#cmpd .view-sw button")].map(b => ({
+            view: b.dataset.view,
+            text: b.textContent,
+            pressed: b.getAttribute("aria-pressed"),
+          })),
+          hash: location.hash,
+          cols: document.querySelectorAll("#cmpd .cw[data-set]").length,
+        }))()"##,
+    );
+    assert_eq!(frames_facts["view"], json!("frames"));
+    assert_eq!(
+        frames_facts["buttons"],
+        json!([
+            { "view": "frames", "text": "Frames", "pressed": "true" },
+            { "view": "header", "text": "Header", "pressed": "false" },
+            { "view": "search", "text": "Search card", "pressed": "false" },
+        ])
+    );
+    assert!(!frames_facts["hash"]
+        .as_str()
+        .unwrap_or("")
+        .contains("view="));
+    assert_eq!(frames_facts["cols"], json!(2));
+
+    // 2. Click Header: address gets view=header; US & DE columns show own cards first, phone in Header,
+    //    exact country match vs country-less vs fallback with country tag in caption, http(s) links only
+    br.eval(
+        &page,
+        r#"document.querySelector('#cmpd .view-sw button[data-view="header"]').click()"#,
+    );
+    let header_facts = br.eval(
+        &page,
+        r##"(() => {
+          const cols = [...document.querySelectorAll("#cmpd .cw[data-cc]")].map(c => ({
+            cc: c.dataset.cc,
+            title: c.querySelector(".ch b")?.textContent,
+            rows: [...c.querySelectorAll(".srow[data-app]")].map(r => ({
+              app: r.dataset.app,
+              cards: [...r.querySelectorAll("figure.scard")].map(f => ({
+                kind: f.dataset.kind,
+                img: f.querySelector("img")?.getAttribute("src") ?? null,
+                empty: f.querySelector(".card-empty")?.textContent ?? null,
+                tags: [...f.querySelectorAll(".card-tag")].map(t => t.textContent),
+                medium: f.querySelector(".card-medium")?.textContent ?? null,
+                date: f.querySelector(".card-date")?.textContent ?? null,
+                srcLink: f.querySelector("a.card-src")?.getAttribute("href") ?? null,
+                srcText: f.querySelector(".card-src")?.textContent ?? null,
+                note: f.querySelector(".card-note")?.textContent ?? null,
+              })),
+              uncollected: r.querySelector(".card-empty.is-uncollected")?.textContent ?? null,
+            })),
+          }));
+          return {
+            view: document.getElementById("cmpd").dataset.view,
+            hash: location.hash,
+            cols,
+          };
+        })()"##,
+    );
+    assert_eq!(header_facts["view"], json!("header"));
+    assert!(header_facts["hash"]
+        .as_str()
+        .unwrap_or("")
+        .contains("view=header"));
+    let hcols = header_facts["cols"].as_array().unwrap();
+    assert_eq!(hcols.len(), 2);
+    assert_eq!(hcols[0]["cc"], json!("us"));
+    assert_eq!(hcols[1]["cc"], json!("de"));
+
+    let us_rows = hcols[0]["rows"].as_array().unwrap();
+    assert_eq!(
+        us_rows
+            .iter()
+            .map(|r| r["app"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["me", "nutrifaux", "fitfable", "platepal"]
+    );
+    // Mealmark (country-less): shown in US with no country badge
+    assert_eq!(
+        us_rows[0]["cards"][0]["img"],
+        json!("../store-cards/mealmark-header.svg")
+    );
+    assert_eq!(us_rows[0]["cards"][0]["tags"], json!([]));
+    assert_eq!(us_rows[0]["cards"][0]["medium"], json!("picture"));
+    assert_eq!(us_rows[0]["cards"][0]["date"], json!("2026-04-10"));
+    assert_eq!(us_rows[0]["cards"][0]["srcLink"], json!(null));
+    assert_eq!(
+        us_rows[0]["cards"][0]["srcText"],
+        json!("mock product page")
+    );
+    // NutriFaux US: exact US match, http(s) source is a link, no country badge
+    assert_eq!(
+        us_rows[1]["cards"][0]["img"],
+        json!("../store-cards/nutrifaux-header-us.svg")
+    );
+    assert_eq!(us_rows[1]["cards"][0]["tags"], json!([]));
+    assert_eq!(
+        us_rows[1]["cards"][0]["srcLink"],
+        json!("https://www.nutrifaux.example/store-us")
+    );
+    // FitFable US: kind=phone shown in Header view, no country badge in US
+    assert_eq!(us_rows[2]["cards"][0]["kind"], json!("phone"));
+    assert_eq!(
+        us_rows[2]["cards"][0]["img"],
+        json!("../store-cards/fitfable-phone.svg")
+    );
+    assert_eq!(us_rows[2]["cards"][0]["tags"], json!(["phone"]));
+    // PlatePal: no store_cards -> "not collected"
+    assert_eq!(us_rows[3]["uncollected"], json!("not collected"));
+
+    let de_rows = hcols[1]["rows"].as_array().unwrap();
+    // NutriFaux DE: exact DE match
+    assert_eq!(
+        de_rows[1]["cards"][0]["img"],
+        json!("../store-cards/nutrifaux-header-de.svg")
+    );
+    assert_eq!(de_rows[1]["cards"][0]["tags"], json!([]));
+    // FitFable in DE: no DE card, no country-less card -> falls back to US card WITH "US" in caption
+    assert_eq!(
+        de_rows[2]["cards"][0]["img"],
+        json!("../store-cards/fitfable-phone.svg")
+    );
+    assert_eq!(de_rows[2]["cards"][0]["tags"], json!(["phone", "US"]));
+
+    // 3. Click Search card: address gets view=search; FitFable reads "none" and PlatePal reads "not collected"
+    br.eval(
+        &page,
+        r#"document.querySelector('#cmpd .view-sw button[data-view="search"]').click()"#,
+    );
+    let search_facts = br.eval(
+        &page,
+        r##"(() => ({
+          view: document.getElementById("cmpd").dataset.view,
+          hash: location.hash,
+          usApps: [...document.querySelectorAll('#cmpd .cw[data-cc="us"] .srow[data-app]')].map(r => ({
+            app: r.dataset.app,
+            img: r.querySelector("figure.scard img")?.getAttribute("src") ?? null,
+            noneText: r.querySelector("figure.scard.is-none .card-empty")?.textContent ?? null,
+            uncollected: r.querySelector(".card-empty.is-uncollected")?.textContent ?? null,
+          })),
+        }))()"##,
+    );
+    assert_eq!(search_facts["view"], json!("search"));
+    assert!(search_facts["hash"]
+        .as_str()
+        .unwrap_or("")
+        .contains("view=search"));
+    assert_eq!(
+        search_facts["usApps"],
+        json!([
+            { "app": "me", "img": "../store-cards/mealmark-search.svg", "noneText": null, "uncollected": null },
+            { "app": "nutrifaux", "img": "../store-cards/nutrifaux-search.svg", "noneText": null, "uncollected": null },
+            { "app": "fitfable", "img": null, "noneText": "none", "uncollected": null },
+            { "app": "platepal", "img": null, "noneText": null, "uncollected": "not collected" },
+        ])
+    );
+
+    // 4. Order and hiding work in Search card and carry across to Header and Frames + reload
+    br.eval(
+        &page,
+        r#"document.querySelector('#cmpd .cw[data-cc="us"] .srow[data-app="me"] .mv-btn.dn').click()"#,
+    );
+    br.eval(
+        &page,
+        r#"document.querySelector('#cmpd details.apps input[value="platepal"]').click()"#,
+    );
+    let saved_href = br
+        .eval(&page, "location.href")
+        .as_str()
+        .unwrap()
+        .to_string();
+    let reloaded = br.page(&saved_href);
+    let rel_facts = br.eval(
+        &reloaded,
+        r##"({
+          view: document.getElementById("cmpd").dataset.view,
+          usApps: [...document.querySelectorAll('#cmpd .cw[data-cc="us"] .srow[data-app]')].map(r => r.dataset.app),
+          deApps: [...document.querySelectorAll('#cmpd .cw[data-cc="de"] .srow[data-app]')].map(r => r.dataset.app),
+        })"##,
+    );
+    assert_eq!(rel_facts["view"], json!("search"));
+    assert_eq!(rel_facts["usApps"], json!(["nutrifaux", "me", "fitfable"]));
+    assert_eq!(rel_facts["deApps"], json!(["nutrifaux", "me", "fitfable"]));
+
+    // 5. Unknown view in address falls back to Frames; compare.html redirect preserves view=header
+    let bogus = br.page(&format!(
+        "{design_url}#part=compare&cmp=us-plate-hero&view=unknown-mode"
+    ));
+    assert_eq!(
+        br.eval(&bogus, r#"document.getElementById("cmpd").dataset.view"#),
+        json!("frames")
+    );
+    let via_compare = br.page(&format!(
+        "file://{}#cmp=plate-hero&view=header",
+        dir.path().join("book/compare.html").display()
+    ));
+    assert_eq!(
+        br.eval(
+            &via_compare,
+            r#"document.getElementById("cmpd").dataset.view"#
+        ),
+        json!("header")
+    );
+
+    // 6. GB column falls back to all other countries' headers with their country tags in caption
+    let gb_page = br.page(&format!(
+        "{design_url}#part=compare&cmp=gb-plate-hero&view=header"
+    ));
+    let gb_nf_tags = br.eval(
+        &gb_page,
+        r##"[...document.querySelectorAll('#cmpd .cw[data-cc="gb"] .srow[data-app="nutrifaux"] .card-cc')].map(x => x.textContent)"##,
+    );
+    assert_eq!(gb_nf_tags, json!(["US", "DE"]));
+
+    // 7. 1440 and 390 px, light and dark: nothing cut, no sideways scrolling of the page
+    for scheme in ["light", "dark"] {
+        br.rpc(
+            "Emulation.setEmulatedMedia",
+            json!({ "features": [{ "name": "prefers-color-scheme", "value": scheme }] }),
+            Some(&page),
+        );
+        for (width, height, mobile) in [(1440, 900, false), (390, 844, true)] {
+            br.set_viewport(&page, width, height, mobile);
+            for view in ["header", "search", "frames"] {
+                br.eval(
+                    &page,
+                    &format!(
+                        r##"(() => {{
+                          const bar = document.getElementById("cmpbar");
+                          if (!bar.hidden) bar.click();
+                          document.querySelector('#cmpd .view-sw button[data-view="{view}"]')?.click();
+                        }})()"##
+                    ),
+                );
+                if view != "frames" {
+                    br.wait_for_card_images(&page, &format!("{width}px {scheme} {view}"));
+                }
+                let layout = br.eval(
+                    &page,
+                    r##"(() => {
+                      const panel = document.getElementById("cmpd");
+                      const pBox = panel.getBoundingClientRect();
+                      const pageOver = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+                      const cutCards = [];
+                      const narrowCaps = [];
+                      for (const col of panel.querySelectorAll(".cw[data-cc]")) {
+                        const dev = col.querySelector(".dev.cards");
+                        const cBox = dev.getBoundingClientRect();
+                        if (dev.scrollWidth > dev.clientWidth + 1) {
+                          cutCards.push({ kind: "dev-overflow", cc: col.dataset.cc, sw: dev.scrollWidth, cw: dev.clientWidth });
+                        }
+                        for (const card of col.querySelectorAll(".srow.card-row .scard")) {
+                          const b = card.getBoundingClientRect();
+                          if (b.width <= 0 || b.height <= 0 || b.left < cBox.left - 1 || b.right > cBox.right + 1) {
+                            cutCards.push({ kind: "card", w: b.width, h: b.height, l: b.left, r: b.right, cl: cBox.left, cr: cBox.right });
+                          }
+                          const img = card.querySelector(".card-media img");
+                          if (img) {
+                            const ib = img.getBoundingClientRect();
+                            if (ib.width <= 0 || ib.height <= 0 || ib.left < cBox.left - 1 || ib.right > cBox.right + 1) {
+                              cutCards.push({ kind: "img", w: ib.width, h: ib.height, l: ib.left, r: ib.right, cl: cBox.left, cr: cBox.right });
+                            }
+                          }
+                          const cap = card.querySelector(".card-cap");
+                          if (cap) {
+                            const cb = cap.getBoundingClientRect();
+                            if (cb.width <= 0 || cb.height <= 0 || cb.left < cBox.left - 1 || cb.right > cBox.right + 1 || cap.scrollWidth > cap.clientWidth + 1) {
+                              cutCards.push({ kind: "cap", w: cb.width, h: cb.height, l: cb.left, r: cb.right, cl: cBox.left, cr: cBox.right, sw: cap.scrollWidth, cw: cap.clientWidth });
+                            }
+                            if (cb.width < b.width - 2) {
+                              narrowCaps.push({ capW: Math.round(cb.width), cardW: Math.round(b.width) });
+                            }
+                          }
+                        }
+                      }
+                      return { pageOver, cutCards, narrowCaps, panelW: Math.round(pBox.width) };
+                    })()"##,
+                );
+                assert!(
+                    layout["pageOver"].as_i64().unwrap_or(1) <= 0,
+                    "page overflow at {width}px {scheme} {view}: {layout}"
+                );
+                assert_eq!(
+                    layout["cutCards"],
+                    json!([]),
+                    "cut/clipped card, image, or caption at {width}px {scheme} {view}: {layout}"
+                );
+                assert_eq!(
+                    layout["narrowCaps"],
+                    json!([]),
+                    "caption must use full card width at {width}px {scheme} {view}: {layout}"
+                );
+            }
+        }
+    }
+
+    // 8. Book with NO store_cards anywhere: switch is NOT shown, view=header still opens Frames
+    let dir_plain = mk();
+    let mut s_plain = load(&dir_plain.path().join("appbook.yaml"));
+    if let Some(store) = s_plain
+        .get_mut("app")
+        .and_then(Value::as_mapping_mut)
+        .and_then(|m| m.get_mut(Value::String("store".into())))
+        .and_then(Value::as_mapping_mut)
+    {
+        store.remove(Value::String("cards".into()));
+    }
+    if let Some(comps) = s_plain
+        .get_mut("competitors")
+        .and_then(Value::as_sequence_mut)
+    {
+        for c in comps {
+            if let Some(m) = c.as_mapping_mut() {
+                m.remove(Value::String("store_cards".into()));
+            }
+        }
+    }
+    build(&s_plain, dir_plain.path());
+    let plain_page = br.page(&format!(
+        "file://{}#part=compare&cmp=us-plate-hero&view=header",
+        dir_plain.path().join("book/design.html").display()
+    ));
+    let plain_facts = br.eval(
+        &plain_page,
+        r##"({
+          switchCount: document.querySelectorAll("#cmpd .view-sw").length,
+          frameCols: document.querySelectorAll("#cmpd .cw[data-set]").length,
+          cardCols: document.querySelectorAll("#cmpd .cw[data-cc]").length,
+        })"##,
+    );
+    assert_eq!(
+        plain_facts,
+        json!({ "switchCount": 0, "frameCols": 1, "cardCols": 0 }),
+        "no store_cards anywhere must hide switch and stay in Frames"
+    );
+
+    // 9. Missing file on disk renders a clean placeholder without broken <img> and without breaking the page
+    let dir_miss = mk();
+    let mut s_miss = load(&dir_miss.path().join("appbook.yaml"));
+    if let Some(comps) = s_miss
+        .get_mut("competitors")
+        .and_then(Value::as_sequence_mut)
+    {
+        if let Some(m) = comps[2].as_mapping_mut() {
+            m.insert(
+                Value::String("store_cards".into()),
+                yaml("- kind: header\n  file: store-cards/not-there.png\n  medium: picture\n  source: javascript:alert(1)\n"),
+            );
+        }
+    }
+    build(&s_miss, dir_miss.path());
+    let miss_page = br.page(&format!(
+        "file://{}#part=compare&cmp=us-plate-hero&view=header",
+        dir_miss.path().join("book/design.html").display()
+    ));
+    let miss_facts = br.eval(
+        &miss_page,
+        r##"(() => {
+          const row = document.querySelector('#cmpd .cw[data-cc="us"] .srow[data-app="platepal"]');
+          return {
+            imgs: row.querySelectorAll("figure.scard img").length,
+            missingText: row.querySelector("figure.scard.is-missing .card-empty")?.textContent ?? null,
+            srcLinks: row.querySelectorAll("a.card-src").length,
+            srcText: row.querySelector(".card-src")?.textContent ?? null,
+          };
+        })()"##,
+    );
+    assert_eq!(
+        miss_facts,
+        json!({
+            "imgs": 0,
+            "missingText": "missing file: store-cards/not-there.png",
+            "srcLinks": 0,
+            "srcText": "javascript:alert(1)",
+        })
+    );
+}
+
+#[test]
+fn compare_card_views_show_all_card_competitors_not_sold_fallback_and_country_close() {
+    let _guard = test_lock();
+    let dir = mk();
+    let root = dir.path();
+
+    // 8 store competitors (Rival marked not_sold in DE, plus C1..C7) all with a header card,
+    // plus an off-store card-only competitor (OffStore) with a search card.
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"320\" height=\"180\"><rect width=\"320\" height=\"180\" fill=\"#eee\"/></svg>";
+    fs::create_dir_all(root.join("cards")).unwrap();
+    fs::write(root.join("cards/rival-us.svg"), svg).unwrap();
+    fs::write(root.join("cards/generic.svg"), svg).unwrap();
+
+    let write_meta = |slug_name: &str,
+                      cc: &str,
+                      id: usize,
+                      name: &str,
+                      ratings: u64,
+                      not_sold: bool| {
+        let p = root.join(format!("store/{slug_name}/{cc}"));
+        fs::create_dir_all(&p).unwrap();
+        let body = if not_sold {
+            format!(r#"{{"id":"{id}","name":"{name}","screenshots":[],"not_sold":true}}"#)
+        } else {
+            format!(
+                r#"{{"id":"{id}","name":"{name}","seller":"{name} Co","price":"Free","rating":4.5,"ratings":{ratings},"genre":"Health","screenshots":[]}}"#
+            )
+        };
+        fs::write(p.join("meta.json"), body).unwrap();
+    };
+
+    write_meta("rival", "us", 100001, "Rival", 900, false);
+    write_meta("rival", "de", 100001, "Rival", 0, true);
+    let mut comps_yaml = String::from(
+        "  - name: Rival\n    app_store_id: '100001'\n    store_cards:\n      - kind: header\n        file: cards/rival-us.svg\n        medium: picture\n        country: US\n",
+    );
+    for i in 1..=7 {
+        let name = format!("C{i}");
+        let sl = format!("c{i}");
+        let ratings = (800 - i * 50) as u64;
+        write_meta(&sl, "us", 100001 + i, &name, ratings, false);
+        write_meta(&sl, "de", 100001 + i, &name, ratings, false);
+        comps_yaml.push_str(&format!(
+            "  - name: {name}\n    app_store_id: '{}'\n    store_cards:\n      - kind: header\n        file: cards/generic.svg\n        medium: picture\n",
+            100001 + i
+        ));
+    }
+    comps_yaml.push_str(
+        "  - name: OffStore\n    app_store_id: ''\n    store_cards:\n      - kind: search\n        file: null\n        medium: checked\n",
+    );
+
+    let mut s = load(&root.join("appbook.yaml"));
+    set(&mut s, "market.countries", yaml("[US, DE]\n"));
+    set(&mut s, "competitors", yaml(&comps_yaml));
+    build(&s, root);
+
+    let mut br = Browser::launch();
+    let design_url = format!("file://{}", root.join("book/design.html").display());
+    // Open two US sets + one DE set in Header view.
+    let page = br.page(&format!(
+        "{design_url}#part=compare&cmp=us-plate-hero,us-coach-chat,de-coach-chat&view=header"
+    ));
+    br.set_viewport(&page, 1440, 900, false);
+    br.wait_for_card_images(&page, "8-comp 1440 header");
+
+    let facts = br.eval(
+        &page,
+        r##"(() => ({
+          usApps: [...document.querySelectorAll('#cmpd .cw[data-cc="us"] .srow[data-app]')].map(r => r.dataset.app),
+          deApps: [...document.querySelectorAll('#cmpd .cw[data-cc="de"] .srow[data-app]')].map(r => r.dataset.app),
+          appsList: [...document.querySelectorAll('#cmpd details.apps input[type=checkbox]')].map(i => i.value),
+          deRivalImg: document.querySelector('#cmpd .cw[data-cc="de"] .srow[data-app="rival"] figure.scard img')?.getAttribute("src") ?? null,
+          deRivalCc: document.querySelector('#cmpd .cw[data-cc="de"] .srow[data-app="rival"] .card-cc')?.textContent ?? null,
+          usSetNames: document.querySelector('#cmpd .cw[data-cc="us"] .ch-sets')?.textContent ?? null,
+          deSetNames: document.querySelector('#cmpd .cw[data-cc="de"] .ch-sets')?.textContent ?? null,
+          offNote: document.querySelector('.pc .mk-off')?.textContent ?? "",
+        }))()"##,
+    );
+    let expected_all = json!(["me", "rival", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "offstore"]);
+    assert_eq!(
+        facts["usApps"], expected_all,
+        "US Header column must list own app + all 8 header competitors + OffStore"
+    );
+    assert_eq!(
+        facts["deApps"], expected_all,
+        "DE Header column must list own app + all 8 header competitors (including not_sold Rival) + OffStore"
+    );
+    assert_eq!(
+        facts["appsList"], expected_all,
+        "Apps checklist in Header view must offer the same apps"
+    );
+    assert_eq!(
+        facts["deRivalImg"],
+        json!("../cards/rival-us.svg"),
+        "not_sold Rival must show its US header card in DE"
+    );
+    assert_eq!(
+        facts["deRivalCc"],
+        json!("US"),
+        "Rival's fallback US card in DE must show US in caption"
+    );
+    assert_eq!(facts["usSetNames"], json!("Plate hero · Coach chat"));
+    assert_eq!(facts["deSetNames"], json!("Coach chat"));
+    assert!(
+        facts["offNote"].as_str().unwrap_or("").contains("OffStore"),
+        "OffStore must stay in Not on the App Store note: {}",
+        facts["offNote"]
+    );
+
+    // Hide c7 and move c6 up in Header -> switch to Frames -> reorder in Frames -> back to Header:
+    // Frames keeps only its 4 competitors per country, and returning to Header keeps c6/c7 order & hide!
+    br.eval(
+        &page,
+        r#"(() => {
+          document.querySelector('#cmpd details.apps input[value="c7"]').click();
+          document.querySelector('#cmpd .cw[data-cc="us"] .srow[data-app="c6"] .mv-btn.up').click();
+          document.querySelector('#cmpd .view-sw button[data-view="frames"]').click();
+        })()"#,
+    );
+    let frames_check = br.eval(
+        &page,
+        r##"({
+          usFramesApps: [...document.querySelectorAll('#cmpd .cw[data-set="us-plate-hero"] .srow[data-app]')].map(r => r.dataset.app),
+          deFramesApps: [...document.querySelectorAll('#cmpd .cw[data-set="de-coach-chat"] .srow[data-app]')].map(r => r.dataset.app),
+          appsList: [...document.querySelectorAll('#cmpd details.apps input[type=checkbox]')].map(i => i.value),
+        })"##,
+    );
+    assert_eq!(
+        frames_check["usFramesApps"],
+        json!(["me", "rival", "c1", "c2", "c3"])
+    );
+    assert_eq!(
+        frames_check["deFramesApps"],
+        json!(["me", "c1", "c2", "c3", "c4"])
+    );
+    assert_eq!(
+        frames_check["appsList"],
+        json!(["me", "rival", "c1", "c2", "c3", "c4"])
+    );
+
+    // Move me down in Frames, then return to Header: c6 must still precede c5, and c7 must stay hidden!
+    br.eval(
+        &page,
+        r#"(() => {
+          document.querySelector('#cmpd .cw[data-set="us-plate-hero"] .srow[data-app="me"] .mv-btn.dn').click();
+          document.querySelector('#cmpd .view-sw button[data-view="header"]').click();
+        })()"#,
+    );
+    let back_to_header = br.eval(
+        &page,
+        r##"({
+          usApps: [...document.querySelectorAll('#cmpd .cw[data-cc="us"] .srow[data-app]')].map(r => r.dataset.app),
+          c7Checked: document.querySelector('#cmpd details.apps input[value="c7"]')?.checked,
+        })"##,
+    );
+    assert_eq!(
+        back_to_header["usApps"],
+        json!(["rival", "me", "c1", "c2", "c3", "c4", "c6", "c5", "offstore"]),
+        "reordering in Frames must not lose card-only / 5th-8th apps or their order"
+    );
+    assert_eq!(back_to_header["c7Checked"], json!(false));
+
+    // Close button on US country column removes BOTH US sets (us-plate-hero and us-coach-chat), leaving DE open
+    br.eval(
+        &page,
+        r#"document.querySelector('#cmpd .cw[data-cc="us"] .cx').click()"#,
+    );
+    let after_us_close = br.eval(
+        &page,
+        r##"({
+          cols: [...document.querySelectorAll('#cmpd .cw[data-cc]')].map(c => c.dataset.cc),
+          hash: location.hash,
+          focusedCc: document.activeElement?.closest(".cw")?.dataset.cc ?? null,
+        })"##,
+    );
+    assert_eq!(after_us_close["cols"], json!(["de"]));
+    assert!(
+        after_us_close["hash"]
+            .as_str()
+            .unwrap_or("")
+            .contains("cmp=de-coach-chat")
+            && !after_us_close["hash"]
+                .as_str()
+                .unwrap_or("")
+                .contains("us-plate-hero")
+            && !after_us_close["hash"]
+                .as_str()
+                .unwrap_or("")
+                .contains("us-coach-chat"),
+        "closing US column must remove all US sets from hash: {after_us_close}"
+    );
+    assert_eq!(after_us_close["focusedCc"], json!("de"));
+
+    // Closing the last country column closes the panel and restores focus to its trigger button
+    br.eval(
+        &page,
+        r#"document.querySelector('#cmpd .cw[data-cc="de"] .cx').click()"#,
+    );
+    let after_last_close = br.eval(
+        &page,
+        r#"({
+          hidden: document.getElementById("cmpd").hidden,
+          activeTag: document.activeElement?.tagName,
+          activeCmp: document.activeElement?.dataset?.cmp ?? null,
+        })"#,
+    );
+    assert_eq!(
+        after_last_close,
+        json!({ "hidden": true, "activeTag": "BUTTON", "activeCmp": "de-coach-chat" })
+    );
+
+    // Card views size the panel by the number of country columns (3 US sets -> 1 country column = 340 px, not 760 px)
+    let sized = br.page(&format!(
+        "{design_url}#part=compare&cmp=us-plate-hero,us-coach-chat,store-en"
+    ));
+    br.set_viewport(&sized, 1440, 900, false);
+    let frames_w = br
+        .eval(
+            &sized,
+            r#"Math.round(document.getElementById("cmpd").getBoundingClientRect().width)"#,
+        )
+        .as_i64()
+        .unwrap();
+    assert_eq!(frames_w, 760, "3 sets in Frames size panel to 760 px");
+    br.eval(
+        &sized,
+        r#"document.querySelector('#cmpd .view-sw button[data-view="header"]').click()"#,
+    );
+    br.wait_for_card_images(&sized, "3-us-sets header width");
+    let header_w = br
+        .eval(
+            &sized,
+            r#"Math.round(document.getElementById("cmpd").getBoundingClientRect().width)"#,
+        )
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        header_w, 340,
+        "3 sets of one country in Header must size panel for 1 country column (340 px), not 3 sets"
+    );
+    br.eval(
+        &sized,
+        r#"document.querySelector('#cmpd .view-sw button[data-view="frames"]').click()"#,
+    );
+    let back_frames_w = br
+        .eval(
+            &sized,
+            r#"Math.round(document.getElementById("cmpd").getBoundingClientRect().width)"#,
+        )
+        .as_i64()
+        .unwrap();
+    assert_eq!(back_frames_w, 760, "returning to Frames restores 760 px");
+}
+
+#[test]
+fn compare_panel_default_order_follows_primary_country_without_store_cards() {
+    let _guard = test_lock();
+    let dir = mk();
+    let root = dir.path();
+
+    let write_meta = |slug_name: &str,
+                      cc: &str,
+                      id: usize,
+                      name: &str,
+                      ratings: u64,
+                      not_sold: bool| {
+        let p = root.join(format!("store/{slug_name}/{cc}"));
+        fs::create_dir_all(&p).unwrap();
+        let body = if not_sold {
+            format!(r#"{{"id":"{id}","name":"{name}","screenshots":[],"not_sold":true}}"#)
+        } else {
+            format!(
+                r#"{{"id":"{id}","name":"{name}","seller":"{name} Co","price":"Free","rating":4.5,"ratings":{ratings},"genre":"Health","screenshots":[]}}"#
+            )
+        };
+        fs::write(p.join("meta.json"), body).unwrap();
+    };
+
+    // No store_cards anywhere; US is primary, DE sorts alphabetically before US; Rival is top in US and not_sold in DE.
+    write_meta("rival", "us", 100001, "Rival", 900, false);
+    write_meta("rival", "de", 100001, "Rival", 0, true);
+    let mut comps_yaml = String::from("  - name: Rival\n    app_store_id: '100001'\n");
+    for i in 1..=4 {
+        let name = format!("C{i}");
+        let sl = format!("c{i}");
+        let ratings = (800 - i * 50) as u64;
+        write_meta(&sl, "us", 100001 + i, &name, ratings, false);
+        write_meta(&sl, "de", 100001 + i, &name, ratings, false);
+        comps_yaml.push_str(&format!(
+            "  - name: {name}\n    app_store_id: '{}'\n",
+            100001 + i
+        ));
+    }
+
+    let mut s = load(&root.join("appbook.yaml"));
+    if let Some(store) = s
+        .get_mut("app")
+        .and_then(Value::as_mapping_mut)
+        .and_then(|m| m.get_mut(Value::String("store".into())))
+        .and_then(Value::as_mapping_mut)
+    {
+        store.remove(Value::String("cards".into()));
+    }
+    set(&mut s, "market.countries", yaml("[US, DE]\n"));
+    set(&mut s, "competitors", yaml(&comps_yaml));
+    build(&s, root);
+
+    let mut br = Browser::launch();
+    let page = br.page(&format!(
+        "file://{}#part=compare&cmp=us-plate-hero",
+        root.join("book/design.html").display()
+    ));
+    br.set_viewport(&page, 1440, 900, false);
+
+    let facts = br.eval(
+        &page,
+        r##"({
+          switchCount: document.querySelectorAll("#cmpd .view-sw").length,
+          usApps: [...document.querySelectorAll('#cmpd .cw[data-set="us-plate-hero"] .srow[data-app]')].map(r => r.dataset.app),
+        })"##,
+    );
+    assert_eq!(facts["switchCount"], json!(0));
+    assert_eq!(
+        facts["usApps"],
+        json!(["me", "rival", "c1", "c2", "c3"]),
+        "primary country (US) decides default Frames app order even when DE sorts alphabetically first"
+    );
 }

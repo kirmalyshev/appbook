@@ -27,8 +27,8 @@ The agent installs appbook, asks you three questions, and builds both books.
 
 ## What you get
 
-- **design-book** (`book/design.html`): one page with the app parts behind one switch — Landing, Mobile app, Web application, Desktop app, App Store & Play, Compare, and Reference — with locale, design-type and part filters kept in the URL hash, collapsible sections, and a resizable Compare side panel for comparing several store sets side by side beside competitors.
-- **compare redirect** (`book/compare.html`): a short page that redirects to `book/design.html#part=compare` (or `book/design.html` when there are no competitors) and keeps `#cmp=` from old links.
+- **design-book** (`book/design.html`): one page with the app parts behind one switch — Landing, Mobile app, Web application, Desktop app, App Store & Play, Compare, and Reference — with locale, design-type and part filters kept in the URL hash, collapsible sections, and a resizable Compare side panel for comparing several store sets (and optional App Store headers and search cards) side by side beside competitors.
+- **compare redirect** (`book/compare.html`): a short page that redirects to `book/design.html#part=compare` (or `book/design.html` when there are no competitors) and keeps `#cmp=` (and `#view=` when store cards exist) from old links.
 
 ## Install details
 
@@ -94,6 +94,7 @@ A confirmed id missing from one market country's store is likewise a fact, not a
 A competitor with no id is searched by name; fetch prints the proposed match, its store URL and the other candidates, uses the
 match only for that run's gitignored store cache, and never writes it into `appbook.yaml`. Write the id there only after the person confirms it.
 Optional `app.keywords` are App Store search phrases used by `appbook discover`; when absent, discovery derives up to five phrases from the app's name and pitch. Discovery prints at most ten cache-only candidates and writes nothing. When fewer than three competitors have store or landing capture data, the build and `design.html#part=compare` warn to run discovery.
+To compare App Store product-page headers and search cards beside the screenshot frames in the Compare side panel, add `app.store.cards` (your own app) and `competitors[].store_cards` in `appbook.yaml`. Each entry takes `kind` (`header`, `search`, or `phone` for a real-phone product-page capture shown in Header), `file` (relative to `appbook.yaml`, or omitted/`null` for "looked, there is none"), `medium` (short free text such as `picture`, `still of a video`, or `first screenshots`), and optional `date`, `source` (an `http(s)` URL becomes a link), `country`, and `note`. appbook does not fetch these pictures; when any valid entry exists, the panel shows a **Frames / Header / Search card** switch (kept in `#view=`).
 Run it again any time: it redoes only what changed. `appbook path/to/appbook.yaml` still works with an explicit file.
 
 ## Try the demo

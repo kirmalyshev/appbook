@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360" width="640" height="360">
+  <rect width="640" height="360" fill="#1D2733"/>
+  <rect x="28" y="28" width="584" height="304" rx="20" fill="#263547"/>
+  <rect x="56" y="64" width="140" height="28" rx="14" fill="#3B536E"/>
+  <text x="126" y="83" text-anchor="middle" font-family="system-ui, sans-serif" font-size="12" font-weight="700" fill="#E6EEF7">VIDEO PREVIEW · US</text>
+  <text x="56" y="150" font-family="system-ui, sans-serif" font-size="34" font-weight="700" fill="#FFFFFF">NutriFaux</text>
+  <text x="56" y="188" font-family="system-ui, sans-serif" font-size="20" fill="#C4D4E5">Track every bite in 3 seconds</text>
+  <rect x="56" y="220" width="210" height="44" rx="12" fill="#4DA3FF"/>
+  <text x="161" y="248" text-anchor="middle" font-family="system-ui, sans-serif" font-size="16" font-weight="700" fill="#101820">1,840 kcal today</text>
+  <circle cx="486" cy="180" r="64" fill="#1D2733" stroke="#4DA3FF" stroke-width="5"/>
+  <polygon points="472,154 472,206 516,180" fill="#FFFFFF"/>
+</svg>

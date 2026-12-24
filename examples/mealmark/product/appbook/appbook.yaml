@@ -18,6 +18,18 @@ app:
       - name: Coach chat
         note: Leads with the AI coach reply before the meal log.
         frames: store-sets/coach/{locale}/*.jpg
+    cards:
+      - kind: header
+        file: store-cards/mealmark-header.svg
+        medium: picture
+        date: "2026-04-10"
+        source: mock product page
+        note: Draft header banner with plate photo and macro ring
+      - kind: search
+        file: store-cards/mealmark-search.svg
+        medium: first screenshots
+        date: "2026-04-10"
+        source: mock search result
 market:
   category: Health & Fitness
   countries: [US, GB, DE]
@@ -47,6 +59,26 @@ competitors:
       onboarding: ref/nutrifaux/onboarding
       product: ref/nutrifaux/product
     claims: ["NutriFaux - Calorie Tracker"]
+    store_cards:
+      - kind: header
+        file: store-cards/nutrifaux-header-us.svg
+        medium: still of a video
+        date: "2026-04-08"
+        country: US
+        source: https://www.nutrifaux.example/store-us
+        note: Auto-playing hero preview on US page
+      - kind: header
+        file: store-cards/nutrifaux-header-de.svg
+        medium: picture
+        date: "2026-04-08"
+        country: DE
+        source: https://www.nutrifaux.example/store-de
+        note: Localized German tagline in hero
+      - kind: search
+        file: store-cards/nutrifaux-search.svg
+        medium: first screenshots
+        date: "2026-04-08"
+        source: App Store search
   - name: FitFable
     app_store_id: ""  # fictional demo app: not on the App Store
     url: []  # none captured in the demo
@@ -62,6 +94,19 @@ competitors:
       store: ref/fitfable/appstore
       product: ref/fitfable/product
     claims: ["Eat better, train smarter, and hit your goals", "Calorie counter and nutrition tracker with a built-in AI Coach"]
+    store_cards:
+      - kind: phone
+        file: store-cards/fitfable-phone.svg
+        medium: photo of product page on phone
+        date: "2026-04-07"
+        country: US
+        source: iPhone capture
+        note: Real-device top of page above the fold
+      - kind: search
+        file: null
+        medium: checked, no promo card
+        date: "2026-04-07"
+        source: App Store US
   - name: PlatePal
     app_store_id: ""  # fictional demo app: not on the App Store
     url: []  # none captured in the demo
