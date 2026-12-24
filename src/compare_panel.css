@@ -25,6 +25,7 @@
 #cmpd .ch .of{display:none;font-size:11px;color:var(--muted);flex:none}
 #cmpd .ch .cx{padding:3px 8px;flex:none;line-height:1}
 #cmpd .dev{zoom:var(--z,1);width:300px;max-width:none;height:auto;border:1px solid var(--hair);border-radius:14px;box-shadow:none;padding:0 0 6px;overflow:hidden}
+#cmpd .dev .mk-top{padding:8px 12px}
 #cmpd .srow{padding:8px 8px 6px;border-bottom:1px solid #f0f0f3;cursor:grab;user-select:none;touch-action:pan-x pan-y;background:#fff;color:#111}
 #cmpd .srow:last-child{border-bottom:0}
 #cmpd .srow.ad{background:#eef4ff}

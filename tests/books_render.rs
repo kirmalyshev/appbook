@@ -1431,3 +1431,59 @@ fn compare_html_is_short_redirect_stub_for_books_with_competitors() {
     assert!(d.contains("name=\"part\" value=\"compare\""));
     assert!(d.contains("<div class=\"pane pc\""));
 }
+
+#[test]
+fn store_sets_map_languages_to_countries_and_name_fallback_in_title() {
+    let t = tmp();
+    let dir = t.path();
+    for loc in ["en", "sv", "da", "cs", "uk", "zh"] {
+        let p = dir.join("frames").join(loc);
+        fs::create_dir_all(&p).unwrap();
+        fs::write(p.join("01.jpg"), "").unwrap();
+    }
+    let parse_sets = |yaml_text: &str| -> Vec<serde_json::Value> {
+        let d = design_book(&yaml(yaml_text), dir);
+        let marker = "<script type=\"application/json\" id=\"cmp-data\">";
+        let start = d.find(marker).expect("missing cmp-data") + marker.len();
+        let end = d[start..].find("</script>").expect("unterminated cmp-data");
+        let v: serde_json::Value = serde_json::from_str(&d[start..start + end]).unwrap();
+        v["sets"].as_array().unwrap().clone()
+    };
+
+    // Matching countries present: each bare language maps to its own country without fallback note
+    let matched = parse_sets(
+        "app:\n  name: Demo\nmarket:\n  countries: [US, SE, DK, CZ, UA, CN]\n  locales: [en, sv, da, cs, uk, zh]\nparts:\n  store:\n    frames: frames/{locale}/*.jpg\ncompetitors:\n  - name: Rival\n    app_store_id: ''\n",
+    );
+    let find = |sets: &[serde_json::Value], id: &str| {
+        sets.iter()
+            .find(|x| x["id"].as_str() == Some(id))
+            .unwrap_or_else(|| panic!("missing set {id}"))
+            .clone()
+    };
+    for (id, want_cc) in [
+        ("store-en", "us"),
+        ("store-sv", "se"),
+        ("store-da", "dk"),
+        ("store-cs", "cz"),
+        ("store-uk", "ua"),
+        ("store-zh", "cn"),
+    ] {
+        let s = find(&matched, id);
+        assert_eq!(s["cc"], serde_json::json!(want_cc), "{id}: {s}");
+        assert!(
+            !s["label"].as_str().unwrap().contains("beside"),
+            "{id} should not carry fallback label: {s}"
+        );
+    }
+
+    // No matching country in the book: falls back to primary country and names it in the title
+    let fallback = parse_sets(
+        "app:\n  name: Demo\nmarket:\n  countries: [US, DE]\n  locales: [en, sv]\nparts:\n  store:\n    frames: frames/{locale}/*.jpg\ncompetitors:\n  - name: Rival\n    app_store_id: ''\n",
+    );
+    let sv = find(&fallback, "store-sv");
+    assert_eq!(sv["cc"], serde_json::json!("us"));
+    assert_eq!(
+        sv["label"],
+        serde_json::json!("Store · Svenska (sv) · beside US")
+    );
+}

@@ -84,8 +84,15 @@
     if (fromNavigation) phoneOpen = cmp.length > 0;
   };
 
+  const checkedVal = name =>
+    document.querySelector(`input[name="${name}"]:checked`)?.value ?? null;
+
   const writeState = () => {
     const p = hashParams();
+    for (const name of ["loc", "type", "part"]) {
+      const v = checkedVal(name);
+      if (v !== null) p.set(name, v);
+    }
     if (state.cmp.length) {
       p.set("cmp", state.cmp.join(","));
       if (state.order.length) p.set("order", state.order.join(","));
@@ -101,6 +108,26 @@
       ? "#" + p.toString().replace(/%2C/g, ",")
       : location.pathname + location.search;
     history.replaceState(null, "", next);
+  };
+
+  const reorderVisible = newVisibleOrder => {
+    const full = orderedApps(defaultApps);
+    const inView = new Set(newVisibleOrder);
+    const next = [...full];
+    let k = 0;
+    for (let i = 0; i < next.length; i++) {
+      if (inView.has(next[i])) next[i] = newVisibleOrder[k++];
+    }
+    state.order = next;
+  };
+
+  const focusTriggerFor = setId => {
+    const buttons = [...document.querySelectorAll("button.cmpb[data-cmp]")];
+    const target =
+      buttons.find(b => resolveSetId(b.dataset.cmp) === setId && b.offsetParent !== null) ||
+      buttons.find(b => b.offsetParent !== null) ||
+      document.querySelector('input[name="part"]:checked');
+    if (target) target.focus();
   };
 
   const rank = slug => {
@@ -217,8 +244,7 @@
     if (idx < 0 || to < 0 || to >= visible.length) return;
     const swapped = [...visible];
     [swapped[idx], swapped[to]] = [swapped[to], swapped[idx]];
-    const rest = orderedApps(defaultApps).filter(s => !swapped.includes(s));
-    state.order = [...swapped, ...rest];
+    reorderVisible(swapped);
     writeState();
     draw();
     const targetCol = panel.querySelector(`.cw[data-set="${CSS.escape(colId)}"]`);
@@ -265,7 +291,7 @@
     const rm = el("button", "cx", "✕");
     rm.type = "button";
     rm.setAttribute("aria-label", `Remove ${set.label} from compare`);
-    rm.onclick = () => toggleSet(set.id);
+    rm.onclick = () => removeColumn(set.id, at);
     head.append(title, of, rm);
 
     const dev = el("div", "dev");
@@ -392,10 +418,12 @@
     closeAll.type = "button";
     closeAll.setAttribute("aria-label", "Close compare panel");
     closeAll.onclick = () => {
+      const firstId = state.cmp[0];
       state.cmp = [];
       phoneOpen = false;
       writeState();
       draw();
+      focusTriggerFor(firstId);
     };
     bar.append(closeAll);
 
@@ -435,6 +463,20 @@
     panel.scrollTop = prevTop;
   };
 
+  const removeColumn = (id, at) => {
+    const remaining = state.cmp.filter(x => x !== id);
+    state.cmp = remaining;
+    if (!remaining.length) phoneOpen = false;
+    writeState();
+    draw();
+    if (remaining.length) {
+      const nextId = remaining[Math.min(at, remaining.length - 1)];
+      panel.querySelector(`.cw[data-set="${CSS.escape(nextId)}"] .cx`)?.focus();
+    } else {
+      focusTriggerFor(id);
+    }
+  };
+
   const toggleSet = rawId => {
     const id = resolveSetId(rawId);
     if (!id) return;
@@ -469,8 +511,7 @@
       removeEventListener("pointercancel", onUp);
       if (!dragged) return;
       const seen = [...dev.querySelectorAll(".srow[data-app]")].map(r => r.dataset.app);
-      const rest = orderedApps(defaultApps).filter(s => !seen.includes(s));
-      state.order = [...seen, ...rest];
+      reorderVisible(seen);
       writeState();
       draw();
     };

@@ -1396,6 +1396,210 @@ fn compare_side_panel_phone_width_bar_and_no_sideways_scroll() {
 }
 
 #[test]
+fn compare_side_panel_review_fixes_anchor_order_focus_fallback_and_top_padding() {
+    let _guard = test_lock();
+    let dir = mk();
+    let s = load(&dir.path().join("appbook.yaml"));
+    build(&s, dir.path());
+
+    let mut br = Browser::launch();
+    let design_url = format!("file://{}", dir.path().join("book/design.html").display());
+
+    // 1. Adding from an anchor hash (#cc-de) writes the checked part, loc and type; reload keeps Compare.
+    let anchored = br.page(&format!("{design_url}#cc-de"));
+    br.rpc(
+        "Emulation.setDeviceMetricsOverride",
+        json!({ "width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": false }),
+        Some(&anchored),
+    );
+    sleep(Duration::from_millis(150));
+    br.eval(
+        &anchored,
+        r#"document.querySelector('.pc button[data-cmp="de-coach-chat"]').click()"#,
+    );
+    let anchored_href = br
+        .eval(&anchored, "location.href")
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        anchored_href.contains("part=compare")
+            && anchored_href.contains("loc=")
+            && anchored_href.contains("type=")
+            && anchored_href.contains("cmp=de-coach-chat"),
+        "anchor hash add must keep part/loc/type: {anchored_href}"
+    );
+    let reloaded_anchor = br.page(&anchored_href);
+    let anchor_check = br.eval(
+        &reloaded_anchor,
+        r##"({ part: document.querySelector('input[name="part"]:checked')?.value, sets: [...document.querySelectorAll("#cmpd .cw")].map(c => c.dataset.set) })"##,
+    );
+    assert_eq!(
+        anchor_check,
+        json!({ "part": "compare", "sets": ["de-coach-chat"] })
+    );
+
+    // Also from empty hash (open design.html -> switch to Store -> add store-en -> reload keeps Store).
+    let plain = br.page(&design_url);
+    br.pick(&plain, "part", "store");
+    br.eval(
+        &plain,
+        r#"document.querySelector('.pa button[data-cmp="store-en"]').click()"#,
+    );
+    let store_href = br
+        .eval(&plain, "location.href")
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(store_href.contains("part=store") && store_href.contains("cmp=store-en"));
+
+    // 2. Reordering (buttons AND pointer drag) keeps hidden apps in their original places.
+    let order_page = br.page(&format!(
+        "{design_url}#part=compare&cmp=us-plate-hero&hide=nutrifaux"
+    ));
+    br.rpc(
+        "Emulation.setDeviceMetricsOverride",
+        json!({ "width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": false }),
+        Some(&order_page),
+    );
+    sleep(Duration::from_millis(150));
+    // Move FitFable down (past PlatePal), then show NutriFaux again -> NutriFaux must stay second.
+    br.eval(
+        &order_page,
+        r#"document.querySelector('#cmpd .srow[data-app="fitfable"] .mv-btn.dn').click()"#,
+    );
+    br.eval(
+        &order_page,
+        r#"document.querySelector('#cmpd details.apps input[value="nutrifaux"]').click()"#,
+    );
+    let after_btn = br.eval(
+        &order_page,
+        r##"[...document.querySelectorAll("#cmpd .srow[data-app]")].map(r => r.dataset.app)"##,
+    );
+    assert_eq!(
+        after_btn,
+        json!(["me", "nutrifaux", "platepal", "fitfable"]),
+        "button move must preserve hidden app's slot"
+    );
+
+    // Hide NutriFaux again, then pointer-drag FitFable above Me -> NutriFaux still keeps index 1.
+    br.eval(
+        &order_page,
+        r#"document.querySelector('#cmpd details.apps input[value="nutrifaux"]').click()"#,
+    );
+    br.eval(
+        &order_page,
+        r##"(() => {
+          const src = document.querySelector('#cmpd .srow[data-app="fitfable"]');
+          const dst = document.querySelector('#cmpd .srow[data-app="me"]');
+          const s = src.getBoundingClientRect();
+          const d = dst.getBoundingClientRect();
+          src.dispatchEvent(new PointerEvent("pointerdown", { clientX: s.left + 10, clientY: s.top + 10, bubbles: true }));
+          dispatchEvent(new PointerEvent("pointermove", { clientX: d.left + 10, clientY: d.top + 4, bubbles: true }));
+          dispatchEvent(new PointerEvent("pointerup", { clientX: d.left + 10, clientY: d.top + 4, bubbles: true }));
+        })()"##,
+    );
+    br.eval(
+        &order_page,
+        r#"document.querySelector('#cmpd details.apps input[value="nutrifaux"]').click()"#,
+    );
+    let after_drag = br.eval(
+        &order_page,
+        r##"[...document.querySelectorAll("#cmpd .srow[data-app]")].map(r => r.dataset.app)"##,
+    );
+    assert_eq!(
+        after_drag,
+        json!(["fitfable", "nutrifaux", "me", "platepal"]),
+        "pointer drag must preserve hidden app's slot"
+    );
+
+    // 4. Focus restored on ✕ (next column's ✕, or trigger button when closing) and on Close all;
+    // 5. "Search · ..." top line has equal padding above and below.
+    let focus_page = br.page(&format!(
+        "{design_url}#part=compare&cmp=us-plate-hero,us-coach-chat"
+    ));
+    br.rpc(
+        "Emulation.setDeviceMetricsOverride",
+        json!({ "width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": false }),
+        Some(&focus_page),
+    );
+    sleep(Duration::from_millis(150));
+
+    let pad = br.eval(
+        &focus_page,
+        r##"(() => { const st = getComputedStyle(document.querySelector("#cmpd .dev .mk-top")); return { top: st.paddingTop, bottom: st.paddingBottom }; })()"##,
+    );
+    assert_eq!(
+        pad["top"], pad["bottom"],
+        "Search header equal vertical padding: {pad}"
+    );
+    assert_ne!(
+        pad["top"],
+        json!("0px"),
+        "Search header must have top padding: {pad}"
+    );
+
+    // Click ✕ on first column -> focus moves to next column's ✕
+    br.eval(
+        &focus_page,
+        r#"document.querySelector('#cmpd .cw[data-set="us-plate-hero"] .cx').click()"#,
+    );
+    let f1 = br.eval(
+        &focus_page,
+        r#"({ cls: document.activeElement?.className, set: document.activeElement?.closest(".cw")?.dataset.set })"#,
+    );
+    assert_eq!(f1, json!({ "cls": "cx", "set": "us-coach-chat" }));
+
+    // Click ✕ on last column -> panel closes and focus returns to that set's + Compare button
+    br.eval(
+        &focus_page,
+        r#"document.querySelector('#cmpd .cw[data-set="us-coach-chat"] .cx').click()"#,
+    );
+    let f2 = br.eval(
+        &focus_page,
+        r#"({ tag: document.activeElement?.tagName, cmp: document.activeElement?.dataset?.cmp })"#,
+    );
+    assert_eq!(f2, json!({ "tag": "BUTTON", "cmp": "us-coach-chat" }));
+
+    // Re-open and click Close all -> focus returns to its + Compare button (never BODY)
+    br.eval(
+        &focus_page,
+        r#"document.querySelector('.pc button[data-cmp="us-plate-hero"]').click()"#,
+    );
+    br.eval(
+        &focus_page,
+        r#"document.querySelector('#cmpd .bar button[aria-label="Close compare panel"]').click()"#,
+    );
+    let f3 = br.eval(
+        &focus_page,
+        r#"({ tag: document.activeElement?.tagName, cmp: document.activeElement?.dataset?.cmp })"#,
+    );
+    assert_eq!(f3, json!({ "tag": "BUTTON", "cmp": "us-plate-hero" }));
+
+    // 3. Browser check for Store locale fallback title ("Store · Svenska (sv) · beside US")
+    let dir2 = mk();
+    let sv_dir = dir2.path().join("store-frames/sv");
+    fs::create_dir_all(&sv_dir).unwrap();
+    fs::copy(
+        dir2.path().join("store-frames/en-US/01-home.jpg"),
+        sv_dir.join("01-home.jpg"),
+    )
+    .unwrap();
+    let mut s2 = load(&dir2.path().join("appbook.yaml"));
+    set(&mut s2, "market.locales", yaml("[en, de, sv]\n"));
+    build(&s2, dir2.path());
+    let fb_page = br.page(&format!(
+        "file://{}#part=store&cmp=store-sv",
+        dir2.path().join("book/design.html").display()
+    ));
+    let fb_title = br.eval(
+        &fb_page,
+        r##"document.querySelector('#cmpd .cw[data-set="store-sv"] .ch b')?.textContent"##,
+    );
+    assert_eq!(fb_title, json!("Store · Svenska (sv) · beside US"));
+}
+
+#[test]
 fn book_without_competitors_redirects_compare_to_design_without_broken_part() {
     let _guard = test_lock();
     let dir = mk();

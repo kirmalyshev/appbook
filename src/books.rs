@@ -573,36 +573,73 @@ struct PanelSet {
     frames: Vec<MockFrame>,
 }
 
-fn country_for_locale(loc: &str, ccs: &[String]) -> String {
+fn country_for_locale(loc: &str, ccs: &[String]) -> (String, bool) {
     let low = loc.to_ascii_lowercase();
     let has = |code: &str| ccs.iter().find(|c| c.eq_ignore_ascii_case(code)).cloned();
-    if let Some((_, region)) = low.split_once('-') {
-        if let Some(hit) = has(region) {
-            return hit;
+    if let Some((_, sub)) = low.split_once('-') {
+        let region = sub.rsplit('-').next().unwrap_or(sub);
+        if region.len() == 2 {
+            if let Some(hit) = has(region) {
+                return (hit, true);
+            }
         }
     }
     let lang = low.split('-').next().unwrap_or(&low);
-    let preferred: &[&str] = match lang {
-        "en" => &["us", "gb", "au", "ca", "nz"],
-        "de" => &["de", "at", "ch"],
-        "fr" => &["fr", "ch", "ca"],
-        "es" => &["es", "mx"],
-        "pt" => &["br", "pt"],
-        "it" => &["it"],
-        "nl" => &["nl"],
-        "ja" => &["jp"],
-        "ko" => &["kr"],
-        "ru" => &["ru"],
-        "id" => &["id"],
-        "ms" => &["my"],
-        _ => &[lang],
+    let preferred: &[&str] = match low.as_str() {
+        "zh-hant" => &["tw", "hk", "cn", "sg"],
+        "zh-hans" => &["cn", "sg", "tw", "hk"],
+        _ => match lang {
+            "en" => &["us", "gb", "au", "ca", "nz", "ie", "sg", "za"],
+            "de" => &["de", "at", "ch"],
+            "fr" => &["fr", "be", "ch", "ca"],
+            "es" => &["es", "mx", "ar", "co", "cl", "pe"],
+            "pt" => &["br", "pt"],
+            "it" => &["it", "ch"],
+            "nl" => &["nl", "be"],
+            "sv" => &["se"],
+            "da" => &["dk"],
+            "nb" | "nn" | "no" => &["no"],
+            "fi" => &["fi"],
+            "is" => &["is"],
+            "cs" => &["cz"],
+            "sk" => &["sk"],
+            "pl" => &["pl"],
+            "hu" => &["hu"],
+            "ro" => &["ro"],
+            "bg" => &["bg"],
+            "hr" => &["hr"],
+            "sl" => &["si"],
+            "sr" => &["rs"],
+            "uk" => &["ua"],
+            "ru" => &["ru"],
+            "el" => &["gr"],
+            "tr" => &["tr"],
+            "he" | "iw" => &["il"],
+            "ar" => &["sa", "ae", "eg"],
+            "zh" => &["cn", "tw", "hk", "sg"],
+            "ja" => &["jp"],
+            "ko" => &["kr"],
+            "vi" => &["vn"],
+            "th" => &["th"],
+            "id" => &["id"],
+            "ms" => &["my"],
+            "tl" | "fil" => &["ph"],
+            "hi" => &["in"],
+            "ca" => &["es"],
+            "et" => &["ee"],
+            "lv" => &["lv"],
+            "lt" => &["lt"],
+            "be" => &["by"],
+            "kk" => &["kz"],
+            _ => &[lang],
+        },
     };
     for cand in preferred {
         if let Some(hit) = has(cand) {
-            return hit;
+            return (hit, true);
         }
     }
-    ccs.first().cloned().unwrap_or_else(|| "us".into())
+    (ccs.first().cloned().unwrap_or_else(|| "us".into()), false)
 }
 
 fn competitor_store_screenshots(
@@ -1469,17 +1506,36 @@ fn country_name(cc: &str) -> &'static str {
         "AT" => "Austria",
         "CH" => "Switzerland",
         "FR" => "France",
+        "BE" => "Belgium",
         "ES" => "Spain",
+        "PT" => "Portugal",
         "IT" => "Italy",
         "NL" => "Netherlands",
+        "SE" => "Sweden",
+        "DK" => "Denmark",
+        "NO" => "Norway",
+        "FI" => "Finland",
+        "CZ" => "Czechia",
+        "PL" => "Poland",
+        "UA" => "Ukraine",
+        "GR" => "Greece",
+        "TR" => "Turkey",
+        "IL" => "Israel",
+        "IE" => "Ireland",
         "CA" => "Canada",
         "AU" => "Australia",
         "NZ" => "New Zealand",
         "MY" => "Malaysia",
+        "SG" => "Singapore",
         "BR" => "Brazil",
         "MX" => "Mexico",
+        "CN" => "China",
+        "TW" => "Taiwan",
+        "HK" => "Hong Kong",
         "JP" => "Japan",
         "KR" => "South Korea",
+        "VN" => "Vietnam",
+        "TH" => "Thailand",
         "IN" => "India",
         "ID" => "Indonesia",
         "RU" => "Russia",
@@ -3481,7 +3537,23 @@ fn locale_label(loc: &str) -> String {
         "de" => "Deutsch".into(),
         "es" => "Español".into(),
         "fr" => "Français".into(),
+        "it" => "Italiano".into(),
+        "pt" => "Português".into(),
+        "nl" => "Nederlands".into(),
+        "sv" => "Svenska".into(),
+        "da" => "Dansk".into(),
+        "nb" | "nn" | "no" => "Norsk".into(),
+        "fi" => "Suomi".into(),
+        "cs" => "Čeština".into(),
+        "pl" => "Polski".into(),
+        "uk" => "Українська".into(),
         "ru" => "Русский".into(),
+        "tr" => "Türkçe".into(),
+        "zh" => "中文".into(),
+        "ja" => "日本語".into(),
+        "ko" => "한국어".into(),
+        "vi" => "Tiếng Việt".into(),
+        "th" => "ไทย".into(),
         "id" => "Bahasa Indonesia".into(),
         other => {
             let mut c = other.chars();
@@ -3599,12 +3671,17 @@ fn store_part(
             .join("");
         let cmp_btn = if allow_compare && !files.is_empty() {
             let set_id = format!("store-{}", slug(loc));
-            let label = format!("Store · {name}");
+            let (cc, matched) = country_for_locale(loc, &ccs);
+            let label = if matched {
+                format!("Store · {name}")
+            } else {
+                format!("Store · {name} · beside {}", cc.to_uppercase())
+            };
             panel_sets.push(PanelSet {
                 id: set_id.clone(),
                 alias: None,
                 label: label.clone(),
-                cc: country_for_locale(loc, &ccs),
+                cc,
                 ad: false,
                 frames: expand_slices(files, 1),
             });
