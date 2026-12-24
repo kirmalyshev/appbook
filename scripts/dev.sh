@@ -15,6 +15,13 @@
 set -eu
 export LC_ALL=C
 unset LANGUAGE
+UTF8_LOCALE=""
+for _loc in C.UTF-8 en_US.UTF-8; do
+  if [ "$(LC_ALL="$_loc" locale charmap 2>/dev/null || true)" = "UTF-8" ]; then
+    UTF8_LOCALE="$_loc"
+    break
+  fi
+done
 
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 US=$(printf '\037')
@@ -241,7 +248,8 @@ newest_mtime() {
 
 collect_ps() {
   out="$1"; raw="$out.raw"; PS_OK=0; : > "$out"
-  if bounded 10 ps -Ao pid=,ppid=,etime=,args= </dev/null > "$raw" 2>/dev/null; then
+  [ -n "$UTF8_LOCALE" ] || return 0
+  if bounded 10 env LC_ALL="$UTF8_LOCALE" ps -Ao pid=,ppid=,etime=,args= </dev/null > "$raw" 2>/dev/null; then
     awk '{
       sub(/^[ \t]+/, ""); if ($0 == "") next
       pid = $1; ppid = $2; etime = $3
@@ -261,8 +269,9 @@ collect_ps() {
 # so we NEVER pipe lsof and ALWAYS check its exit status directly before trusting its output.
 run_lsof_to_file() {
   rl_out="$1"; shift
+  [ -n "$UTF8_LOCALE" ] || return 1
   command -v lsof >/dev/null 2>&1 || return 1
-  bounded 20 lsof -w "$@" </dev/null > "$rl_out" 2>/dev/null
+  bounded 20 env LC_ALL="$UTF8_LOCALE" lsof -w "$@" </dev/null > "$rl_out" 2>/dev/null
 }
 
 collect_proc_cwds() {
@@ -320,7 +329,7 @@ collect_cargo_target_envs() {
       elif pid_alive "$cpid"; then ENV_SCAN_OK=0; return 0; fi
     else
       # Best-effort on macOS (no procfs); cwd, args, and lsof open files still guard targets.
-      if env_out=$(ps eww -p "$cpid" -o args= 2>/dev/null); then
+      if env_out=$(env LC_ALL="$UTF8_LOCALE" ps eww -p "$cpid" -o args= 2>/dev/null); then
         value=$(printf '%s\n' "$env_out" | tr ' \t' '\n' | sed -n 's/^CARGO_TARGET_DIR=//p' | head -n 1)
       fi
     fi
@@ -551,6 +560,11 @@ EOF
   jw_cd=$(git -C "$jw_wt" rev-parse --path-format=absolute --git-common-dir </dev/null 2>/dev/null || true)
   if [ -n "$jw_cd" ] && [ "$(phys_path "$jw_gd")" = "$(phys_path "$jw_cd")" ]; then set_keep "main checkout"; return 1; fi
   [ "$jw_locked" = "1" ] && { set_keep "worktree locked"; return 1; }
+  while IFS= read -r jw_other; do
+    if [ -n "$jw_other" ] && [ "$jw_other" != "$jw_phys" ] && path_contains "$jw_phys" "$jw_other"; then
+      set_keep "contains another registered worktree"; return 1
+    fi
+  done < "$SEEN_WTS"
   if [ -e "$jw_gd/rebase-merge" ] || [ -e "$jw_gd/rebase-apply" ] \
     || [ -e "$jw_gd/BISECT_LOG" ] || [ -e "$jw_gd/MERGE_HEAD" ] \
     || [ -e "$jw_gd/CHERRY_PICK_HEAD" ] || [ -e "$jw_gd/REVERT_HEAD" ]; then

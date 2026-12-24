@@ -69,7 +69,11 @@ struct CleanSandbox {
 
 impl CleanSandbox {
     fn new() -> Self {
-        let tmp = tempfile::tempdir().unwrap();
+        Self::with_prefix(".tmp")
+    }
+
+    fn with_prefix(prefix: &str) -> Self {
+        let tmp = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         Self::assert_outside_real_repo(&root);
 
@@ -3051,4 +3055,183 @@ fn dev_clean_origin_refusal_prints_slug_only_never_credentials() {
             );
         }
     }
+}
+
+#[test]
+fn dev_clean_keeps_worktree_containing_another_registered_worktree() {
+    let sb = CleanSandbox::new();
+
+    // Clean, merged outer worktree with an ignored target/ holding a locked inner worktree
+    // that has uncommitted work.
+    let outer = sb.root.join("outer");
+    run_git(
+        &sb.main,
+        &["worktree", "add", "-b", "wt-outer", outer.to_str().unwrap()],
+    );
+    make_cargo_target(&outer.join("target"), 8_192);
+
+    let inner = outer.join("target/fix");
+    run_git(
+        &sb.main,
+        &["worktree", "add", "-b", "wt-inner", inner.to_str().unwrap()],
+    );
+    run_git(&sb.main, &["worktree", "lock", inner.to_str().unwrap()]);
+    fs::write(inner.join("notes.txt"), "precious uncommitted work\n").unwrap();
+
+    let out = sb.run(&["clean", "--yes"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(
+        stdout.contains(&format!(
+            "KEEP {} contains another registered worktree",
+            outer.display()
+        )),
+        "outer worktree containing a registered worktree must be KEPT:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("KEEP {} worktree locked", inner.display())),
+        "inner locked worktree must be KEPT:\n{stdout}"
+    );
+    assert!(!stdout.contains("STALE worktree "));
+    assert!(!stdout.contains("STALE branch wt-outer"));
+    assert!(outer.exists());
+    assert!(inner.join("notes.txt").exists());
+    assert!(branch_exists(&sb.main, "wt-outer"));
+}
+
+#[test]
+fn dev_clean_keeps_active_processes_with_non_ascii_paths_and_unset_locale() {
+    let sb = CleanSandbox::with_prefix("appbook-ä-");
+
+    make_cargo_target(&sb.main.join("target"), 8_192);
+    let wt_busy = sb.root.join("wt-merged-ä");
+    run_git(
+        &sb.main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-merged-busy",
+            wt_busy.to_str().unwrap(),
+        ],
+    );
+
+    // Process with cwd inside the merged worktree (non-ASCII path).
+    let _cwd_guard = KillOnDrop(
+        Command::new("sleep")
+            .arg("60")
+            .current_dir(&wt_busy)
+            .spawn()
+            .expect("failed to spawn sleep in non-ASCII worktree"),
+    );
+
+    // Cargo process naming the main checkout (non-ASCII path) in its arguments;
+    // cwd is sb.root (outside sb.main), so only ps args protect main/target.
+    let _cargo_guard = KillOnDrop(
+        Command::new("/bin/sh")
+            .arg0("cargo")
+            .args([
+                "-c",
+                "sleep 60; :",
+                "cargo",
+                "--manifest-path",
+                sb.main.join("Cargo.toml").to_str().unwrap(),
+            ])
+            .current_dir(&sb.root)
+            .spawn()
+            .expect("failed to spawn cargo arg guard"),
+    );
+
+    let out = sb.run_in(
+        &sb.main,
+        &["clean", "--yes"],
+        &[],
+        &["LC_ALL", "LANG", "LANGUAGE"],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "clean failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains(&format!("KEEP {} active process ", wt_busy.display())),
+        "worktree with cwd process on non-ASCII path must stay:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "KEEP {}/target running cargo/rustc pid ",
+            sb.main.display()
+        )),
+        "main/target named in cargo args on non-ASCII path must stay:\n{stdout}"
+    );
+    assert!(wt_busy.exists(), "busy non-ASCII worktree was removed");
+    assert!(
+        sb.main.join("target").exists(),
+        "main/target on non-ASCII path was removed while cargo ran"
+    );
+
+    // On Linux, also verify the simulated Darwin/lsof path with LC_ALL and LANG unset.
+    #[cfg(target_os = "linux")]
+    {
+        sb.write_stub("uname", "#!/bin/sh\nprintf 'Darwin\\n'\n");
+        let out_darwin = sb.run_in(
+            &sb.main,
+            &["clean", "--yes"],
+            &[],
+            &["LC_ALL", "LANG", "LANGUAGE"],
+        );
+        let stdout_darwin = String::from_utf8_lossy(&out_darwin.stdout);
+        assert!(
+            out_darwin.status.success(),
+            "Darwin clean failed:\n{stdout_darwin}"
+        );
+        assert!(
+            stdout_darwin.contains(&format!("KEEP {} active process ", wt_busy.display())),
+            "Darwin/lsof must keep non-ASCII worktree with active cwd:\n{stdout_darwin}"
+        );
+        assert!(
+            stdout_darwin.contains(&format!(
+                "KEEP {}/target running cargo/rustc pid ",
+                sb.main.display()
+            )),
+            "Darwin/ps must keep non-ASCII main/target with cargo args:\n{stdout_darwin}"
+        );
+        assert!(wt_busy.exists() && sb.main.join("target").exists());
+        fs::remove_file(sb.stub_bin.join("uname")).unwrap();
+    }
+
+    // Fail-closed when no UTF-8 locale is available: PS_OK=0 and lsof is not OK.
+    let sb_noloc = CleanSandbox::new();
+    make_cargo_target(&sb_noloc.main.join("target"), 8_192);
+    let wt_idle = sb_noloc.root.join("wt-idle-noloc");
+    run_git(
+        &sb_noloc.main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-idle-noloc",
+            wt_idle.to_str().unwrap(),
+        ],
+    );
+    sb_noloc.write_stub("locale", "#!/bin/sh\nprintf 'ANSI_X3.4-1968\\n'\n");
+    let out_noloc = sb_noloc.run(&["clean", "--yes"]);
+    let stdout_noloc = String::from_utf8_lossy(&out_noloc.stdout);
+    assert!(out_noloc.status.success(), "clean failed:\n{stdout_noloc}");
+    assert!(
+        stdout_noloc.contains(&format!(
+            "KEEP {} process table unreadable",
+            wt_idle.display()
+        )),
+        "missing UTF-8 locale must fail closed with PS_OK=0:\n{stdout_noloc}"
+    );
+    assert!(
+        stdout_noloc.contains(&format!(
+            "KEEP {}/target process table unreadable",
+            sb_noloc.main.display()
+        )),
+        "missing UTF-8 locale must keep target/:\n{stdout_noloc}"
+    );
+    assert!(wt_idle.exists() && sb_noloc.main.join("target").exists());
 }
