@@ -293,6 +293,82 @@ fn design_steps_order_numbered_rows() {
     assert!(d.find("<h3>1 · Last step</h3>").unwrap() < d.find("<h3>2 · First step</h3>").unwrap());
 }
 
+#[test]
+fn a_row_says_what_the_board_or_the_config_says() {
+    let t = tmp();
+    let dir = t.path();
+    fs::create_dir_all(dir.join("boards")).unwrap();
+    let board = |name: &str, head: &str| {
+        let html = format!(
+            "<!doctype html><head>{head}</head><body><svg><title>Icon</title></svg></body>"
+        );
+        fs::write(dir.join(format!("boards/{name}.html")), html).unwrap();
+    };
+    board("day", "<title>Today &amp; tomorrow | Acme</title><meta content='What is left \"today\".' name=\"description\">");
+    board(
+        "day-de",
+        "<title>Heute</title><meta name=\"description\" content=\"Was heute bleibt.\">",
+    );
+    board("empty-state", "");
+    board("same-1", "<title>Board</title>");
+    board("same-2", "<title>Board</title>");
+    board("app-only", "<title>Acme</title>");
+    board(
+        "step",
+        "<title>From the board</title><meta name=\"description\" content=\"From the board.\">",
+    );
+    let s = yaml(
+        "app:\n  name: Acme\nmarket:\n  locales: [en, de]\nparts:\n  mobile:\n    sections:\n      - section: All\n        boards: boards/*.html\n        steps:\n          - title: Its step\n            note: From the step.\n            boards: boards/step.html\n",
+    );
+    let d = design_book(&s, dir);
+    for row in [
+        "<h3>Today &#38; tomorrow</h3><p>What is left &#34;today&#34;.</p><div",
+        "<h3>Empty State</h3><div",
+        "<h3>Same 1</h3><div",
+        "<h3>Same 2</h3><div",
+        "<h3>App Only</h3><div",
+        "<h3>1 · Its step</h3><p>From the step.</p><div",
+    ] {
+        assert!(d.contains(row), "{row}");
+    }
+    assert!(!d.contains("Heute"), "the row speaks the default language");
+}
+
+#[test]
+fn a_board_s_title_and_note_are_read_as_a_browser_reads_them() {
+    let t = tmp();
+    let dir = t.path();
+    fs::create_dir_all(dir.join("boards")).unwrap();
+    for (name, html) in [
+        ("dash", "<title>Goal &mdash; Meal</title><meta name=description content='It&rsquo;s one&nbsp;tap &#8212; &#x64;one &amp;lt; &unknown;'>"),
+        ("word", "<title>Pick a PreMeal</title>"),
+        ("sentence", "<title>Order a Meal</title>"),
+        ("hyphen", "<title>The Pre-Meal</title>"),
+        ("pipe", "<title>Plan|Meal</title>"),
+        ("icon-only", "<svg><title>Close icon</title></svg>"),
+        ("upper", "<HTML><HEAD></HEAD><BODY><svg><title>Upper icon</title></svg></BODY></HTML>"),
+        ("comment", "<!-- <title>Old</title> --><style>b{content:'<title>Css</title>'}</style><title>New one</title><p>"),
+        ("short", "<title>Two metas</title><meta name=\"description-short\" content=\"wrong\"><meta content=\"More > less\" name=\"Description\">"),
+    ] {
+        fs::write(dir.join(format!("boards/{name}.html")), html).unwrap();
+    }
+    let s = yaml("app:\n  name: Meal\nparts:\n  mobile:\n    sections:\n      - section: All\n        boards: boards/*.html\n");
+    let d = design_book(&s, dir);
+    for row in [
+        "<h3>Goal</h3><p>It’s one tap — done &#38;lt; &#38;unknown;</p><div",
+        "<h3>Pick a PreMeal</h3><div",
+        "<h3>Order a Meal</h3><div",
+        "<h3>The Pre-Meal</h3><div",
+        "<h3>Plan</h3><div",
+        "<h3>Icon Only</h3><div",
+        "<h3>Upper</h3><div",
+        "<h3>New one</h3><div",
+        "<h3>Two metas</h3><p>More &#62; less</p><div",
+    ] {
+        assert!(d.contains(row), "{row}");
+    }
+}
+
 // "design: an empty web section says it is not on the web"
 #[test]
 fn design_empty_web_section_not_on_web() {
