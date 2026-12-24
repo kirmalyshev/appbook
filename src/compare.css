@@ -1,5 +1,6 @@
 body:has([name=part][value=compare]:checked) .pc{display:block}
 body:has([name=part][value=compare]:checked) .fb [data-fb="loc"],body:has([name=part][value=compare]:checked) .fb [data-fb="type"]{display:none}
+.pc summary h2{min-width:0;overflow-wrap:anywhere}
 .pc p.n{color:var(--muted);max-width:75ch;margin:8px 0 0;overflow-wrap:anywhere}
 .pc .n code,.pc .note code{color:var(--ink)}
 .pc .none{color:var(--muted);font-size:13px;margin:6px 0 0;overflow-wrap:anywhere}

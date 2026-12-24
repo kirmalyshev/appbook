@@ -715,6 +715,11 @@ fn no_part_is_wider_than_the_window() {
         "parts.mobile.flows",
         yaml(&format!("- title: A long way\n  boards: [{flow}]\n")),
     );
+    set(
+        &mut s,
+        "app.keywords",
+        yaml("US: meal planner\nDE: Nahrungsmittelunverträglichkeit\n"),
+    );
     let long_url = format!("https://example.com/{}", "unbrokenpathsegment".repeat(6));
     if let Some(first_comp) = s
         .get_mut("competitors")
