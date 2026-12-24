@@ -3,14 +3,49 @@ use crate::spec::{
     countries, get, http_url, not_on_store, opt_string, slug, string_list, value_string, yaml_key,
     Spec,
 };
+use regex::Regex;
 use serde_norway::{Mapping, Value};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
+use std::sync::LazyLock;
 use url::Url;
+
+static SIZE_SUFFIX_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"-(?:390|1280|1440)$").unwrap());
+static WIDTH_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"-(\d+)\.[^.]+$").unwrap());
+static HTTP_PREFIX_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^https?://(www\.)?").unwrap());
+static HTML_ENTITY_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"&(?:#(\d+)|#[xX]([0-9a-fA-F]+)|(\w+));").unwrap());
+static BOARD_HEAD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?is)<!--.*?-->|<style\b.*?</style\s*>|<script\b.*?</script\s*>|<title\b[^>]*>(.*?)</title\s*>|(<meta\b(?:"[^"]*"|'[^']*'|[^'">])*>)|<([a-z][\w-]*)"#,
+    )
+    .unwrap()
+});
+static META_NAME_ATTR_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?is)\sname\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))"#).unwrap()
+});
+static META_CONTENT_ATTR_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?is)\scontent\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))"#).unwrap()
+});
+static HTML_EXT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\.html?$").unwrap());
+static LEADING_NUM_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d+[-_]").unwrap());
+static CAPTURE_LOCALE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([a-z]{2}(?:-[a-z]{2})?)-(.+)$").unwrap());
+static FLAT_GLOB_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:^|[\\/])\*\.(jpe?g|png|webp)$").unwrap());
+static FLAT_EXT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\*\.(jpe?g|png|webp)$").unwrap());
+static HEX_COLOR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^#[0-9a-fA-F]{3,8}$").unwrap());
+static DATA_L_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"data-l="([^"]+)""#).unwrap());
 
 trait JoinSep: Iterator<Item = String> + Sized {
     fn join(self, sep: &str) -> String {
@@ -67,17 +102,19 @@ pub const PHONE_SIZE: (u32, u32) = (390, 844);
 pub const WEB_SIZE: (u32, u32) = (1280, 800);
 
 pub fn e(s: impl AsRef<str>) -> String {
-    s.as_ref()
-        .chars()
-        .map(|c| match c {
-            '&' => "&#38;".to_string(),
-            '<' => "&#60;".to_string(),
-            '>' => "&#62;".to_string(),
-            '"' => "&#34;".to_string(),
-            '\'' => "&#39;".to_string(),
-            _ => c.to_string(),
-        })
-        .collect()
+    let s = s.as_ref();
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&#38;"),
+            '<' => out.push_str("&#60;"),
+            '>' => out.push_str("&#62;"),
+            '"' => out.push_str("&#34;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 pub fn book_dir(dir: &Path) -> PathBuf {
@@ -131,31 +168,360 @@ fn canonicalish(path: &Path) -> PathBuf {
     }
 }
 
-pub fn relative_path(from_dir: &Path, to: &Path) -> String {
-    let from = canonicalish(from_dir);
-    let to_c = canonicalish(to);
+fn relative_between(from: &Path, to: &Path) -> String {
     let a: Vec<_> = from.components().collect();
-    let b: Vec<_> = to_c.components().collect();
+    let b: Vec<_> = to.components().collect();
     let mut i = 0;
     while i < a.len() && i < b.len() && a[i] == b[i] {
         i += 1;
     }
-    let mut parts = Vec::new();
+    let mut parts: Vec<Cow<'_, str>> = Vec::with_capacity((a.len() - i) + (b.len() - i));
     for _ in i..a.len() {
-        parts.push("..".to_string());
+        parts.push(Cow::Borrowed(".."));
     }
     for c in &b[i..] {
         if let Component::Normal(x) = c {
-            parts.push(x.to_string_lossy().to_string());
+            parts.push(x.to_string_lossy());
         } else if i == 0 {
-            parts.push(c.as_os_str().to_string_lossy().to_string());
+            parts.push(c.as_os_str().to_string_lossy());
         }
     }
     parts.join("/")
 }
 
-fn rel(dir: &Path, file: &Path) -> String {
-    relative_path(dir, file)
+pub fn relative_path(from_dir: &Path, to: &Path) -> String {
+    let from = canonicalish(from_dir);
+    let to_c = canonicalish(to);
+    relative_between(&from, &to_c)
+}
+
+#[derive(Clone)]
+struct DirEntryInfo {
+    path: PathBuf,
+    is_dir: bool,
+    is_file: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct BuildStats {
+    canonicalized_dirs: usize,
+    canonicalized_symlinks: usize,
+    symlink_checks: usize,
+    dir_reads: usize,
+    glob_runs: usize,
+    meta_reads: usize,
+    reviews_reads: usize,
+    board_reads: usize,
+}
+
+type PathList = Rc<Vec<PathBuf>>;
+type StoreKey = (PathBuf, String, String);
+type BoardSays = (Option<String>, Option<String>);
+type BesideMap = HashMap<String, Vec<(PathBuf, String)>>;
+
+#[derive(Default)]
+struct BuildCache {
+    dir_cache: RefCell<HashMap<PathBuf, (PathBuf, bool)>>,
+    path_cache: RefCell<HashMap<PathBuf, PathBuf>>,
+    non_symlink_paths: RefCell<HashSet<PathBuf>>,
+    dir_entries: RefCell<HashMap<PathBuf, Option<Rc<Vec<DirEntryInfo>>>>>,
+    tree_cache: RefCell<HashMap<(PathBuf, bool), PathList>>,
+    images_cache: RefCell<HashMap<PathBuf, PathList>>,
+    scan_raw_cache: RefCell<HashMap<(PathBuf, bool), PathList>>,
+    meta_cache: RefCell<HashMap<StoreKey, Option<Rc<StoreMeta>>>>,
+    reviews_cache: RefCell<HashMap<StoreKey, Option<Rc<Vec<Review>>>>>,
+    board_says_cache: RefCell<HashMap<(PathBuf, String), BoardSays>>,
+    is_file_cache: RefCell<HashMap<PathBuf, bool>>,
+    names_cache: RefCell<Option<Rc<Names>>>,
+    beside_cache: RefCell<Option<Rc<BesideMap>>>,
+    stats: RefCell<BuildStats>,
+}
+
+impl BuildCache {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn canonicalish_dir(&self, path: &Path) -> (PathBuf, bool) {
+        if let Some(hit) = self.dir_cache.borrow().get(path) {
+            return hit.clone();
+        }
+        self.stats.borrow_mut().canonicalized_dirs += 1;
+        let result = match path.canonicalize() {
+            Ok(canon) => (canon, true),
+            Err(_) => match (path.parent(), path.file_name()) {
+                (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+                    let (canon_parent, _) = self.canonicalish_dir(parent);
+                    (canon_parent.join(name), false)
+                }
+                _ => (path.to_path_buf(), false),
+            },
+        };
+        self.dir_cache
+            .borrow_mut()
+            .insert(path.to_path_buf(), result.clone());
+        result
+    }
+
+    fn canonicalish_path(&self, path: &Path) -> PathBuf {
+        if let Some(hit) = self.path_cache.borrow().get(path) {
+            return hit.clone();
+        }
+        if let Some((hit, _)) = self.dir_cache.borrow().get(path) {
+            return hit.clone();
+        }
+        let resolved = match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+                let (canon_parent, parent_exists) = self.canonicalish_dir(parent);
+                let candidate = canon_parent.join(name);
+                if !parent_exists || self.non_symlink_paths.borrow().contains(path) {
+                    candidate
+                } else {
+                    self.stats.borrow_mut().symlink_checks += 1;
+                    match fs::symlink_metadata(&candidate) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            self.stats.borrow_mut().canonicalized_symlinks += 1;
+                            candidate.canonicalize().unwrap_or(candidate)
+                        }
+                        _ => candidate,
+                    }
+                }
+            }
+            _ => canonicalish(path),
+        };
+        self.path_cache
+            .borrow_mut()
+            .insert(path.to_path_buf(), resolved.clone());
+        resolved
+    }
+
+    fn relative_path(&self, from_dir: &Path, to: &Path) -> String {
+        let (from, _) = self.canonicalish_dir(from_dir);
+        let to_c = self.canonicalish_path(to);
+        relative_between(&from, &to_c)
+    }
+
+    fn rel(&self, dir: &Path, file: &Path) -> String {
+        self.relative_path(dir, file)
+    }
+
+    fn rel_media(&self, out: &Path, file: &Path) -> String {
+        url(&self.relative_path(out, file))
+    }
+
+    fn read_dir_cached(&self, abs: &Path) -> Option<Rc<Vec<DirEntryInfo>>> {
+        if let Some(hit) = self.dir_entries.borrow().get(abs) {
+            return hit.clone();
+        }
+        self.stats.borrow_mut().dir_reads += 1;
+        let rd = match fs::read_dir(abs) {
+            Ok(rd) => rd,
+            Err(_) => {
+                self.dir_entries
+                    .borrow_mut()
+                    .insert(abs.to_path_buf(), None);
+                return None;
+            }
+        };
+        let mut raw_entries: Vec<_> = rd.flatten().collect();
+        raw_entries.sort_by_key(|x| x.file_name());
+        let mut entries = Vec::with_capacity(raw_entries.len());
+        let mut non_symlinks = self.non_symlink_paths.borrow_mut();
+        for x in raw_entries {
+            let p = x.path();
+            let (is_dir, is_file) = match x.file_type() {
+                Ok(ft) if ft.is_dir() => {
+                    non_symlinks.insert(p.clone());
+                    (true, false)
+                }
+                Ok(ft) if ft.is_file() => {
+                    non_symlinks.insert(p.clone());
+                    (false, true)
+                }
+                Ok(ft) if ft.is_symlink() => match p.metadata() {
+                    Ok(m) => (m.is_dir(), m.is_file()),
+                    Err(_) => (false, false),
+                },
+                _ => match p.metadata() {
+                    Ok(m) => (m.is_dir(), m.is_file()),
+                    Err(_) => (false, false),
+                },
+            };
+            entries.push(DirEntryInfo {
+                path: p,
+                is_dir,
+                is_file,
+            });
+        }
+        drop(non_symlinks);
+        let rc = Rc::new(entries);
+        self.dir_entries
+            .borrow_mut()
+            .insert(abs.to_path_buf(), Some(rc.clone()));
+        Some(rc)
+    }
+
+    fn tree(&self, abs: &Path, images_only: bool) -> Rc<Vec<PathBuf>> {
+        let key = (abs.to_path_buf(), images_only);
+        if let Some(hit) = self.tree_cache.borrow().get(&key) {
+            return hit.clone();
+        }
+        let mut out = Vec::new();
+        fn walk(ctx: &BuildCache, d: &Path, images_only: bool, out: &mut Vec<PathBuf>) {
+            let Some(entries) = ctx.read_dir_cached(d) else {
+                return;
+            };
+            for x in entries.iter() {
+                if x.is_dir {
+                    walk(ctx, &x.path, images_only, out);
+                } else if !images_only || media_file(&x.path) {
+                    out.push(x.path.clone());
+                }
+            }
+        }
+        walk(self, abs, images_only, &mut out);
+        out.sort();
+        let rc = Rc::new(out);
+        self.tree_cache.borrow_mut().insert(key, rc.clone());
+        rc
+    }
+
+    fn images(&self, abs: &Path) -> Rc<Vec<PathBuf>> {
+        if let Some(hit) = self.images_cache.borrow().get(abs) {
+            return hit.clone();
+        }
+        let mut out = Vec::new();
+        if let Some(entries) = self.read_dir_cached(abs) {
+            for x in entries.iter() {
+                if x.is_file && image_file(&x.path) {
+                    out.push(x.path.clone());
+                }
+            }
+        }
+        out.sort();
+        let rc = Rc::new(out);
+        self.images_cache
+            .borrow_mut()
+            .insert(abs.to_path_buf(), rc.clone());
+        rc
+    }
+
+    fn scan_raw(&self, dir: &Path, raw: &str, images_only: bool) -> Rc<Vec<PathBuf>> {
+        let abs = dir.join(raw);
+        let key = (abs.clone(), images_only);
+        if let Some(hit) = self.scan_raw_cache.borrow().get(&key) {
+            return hit.clone();
+        }
+        let plain = !raw
+            .chars()
+            .any(|c| matches!(c, '*' | '?' | '{' | '}' | '[' | ']'));
+        let mut files = if plain && abs.is_dir() {
+            (*self.tree(&abs, images_only)).clone()
+        } else if plain && abs.exists() {
+            vec![abs.clone()]
+        } else {
+            self.stats.borrow_mut().glob_runs += 1;
+            let pat = abs.to_string_lossy().to_string();
+            glob::glob(&pat)
+                .map(|xs| xs.flatten().collect())
+                .unwrap_or_default()
+        };
+        if images_only {
+            files.retain(|f| media_file(f));
+        }
+        let rc = Rc::new(files);
+        self.scan_raw_cache.borrow_mut().insert(key, rc.clone());
+        rc
+    }
+
+    fn scan_files(&self, dir: &Path, input: Option<&Value>, images_only: bool) -> Vec<PathBuf> {
+        let mut out = Vec::<PathBuf>::new();
+        for raw in listify(input) {
+            if raw.trim().is_empty() || http_url(&raw) {
+                continue;
+            }
+            out.extend(self.scan_raw(dir, &raw, images_only).iter().cloned());
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    fn store_meta(&self, dir: &Path, name: &str, cc: &str) -> Option<Rc<StoreMeta>> {
+        let key = (store_dir(dir), slug(name), cc.to_string());
+        if let Some(hit) = self.meta_cache.borrow().get(&key) {
+            return hit.clone();
+        }
+        self.stats.borrow_mut().meta_reads += 1;
+        let path = key.0.join(&key.1).join(&key.2).join("meta.json");
+        let parsed = fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<StoreMeta>(&s).ok())
+            .map(Rc::new);
+        self.meta_cache.borrow_mut().insert(key, parsed.clone());
+        parsed
+    }
+
+    fn store_not_sold(&self, dir: &Path, name: &str, cc: &str) -> bool {
+        self.store_meta(dir, name, cc)
+            .map(|m| m.is_not_sold())
+            .unwrap_or(false)
+    }
+
+    fn reviews(&self, dir: &Path, name: &str, cc: &str) -> Option<Rc<Vec<Review>>> {
+        let key = (store_dir(dir), slug(name), cc.to_string());
+        if let Some(hit) = self.reviews_cache.borrow().get(&key) {
+            return hit.clone();
+        }
+        self.stats.borrow_mut().reviews_reads += 1;
+        let path = key.0.join(&key.1).join(&key.2).join("reviews.json");
+        let parsed = fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Vec<Review>>(&s).ok())
+            .map(Rc::new);
+        self.reviews_cache.borrow_mut().insert(key, parsed.clone());
+        parsed
+    }
+
+    fn board_says(&self, file: &Path, app: &str) -> (Option<String>, Option<String>) {
+        let key = (file.to_path_buf(), app.to_string());
+        if let Some(hit) = self.board_says_cache.borrow().get(&key) {
+            return hit.clone();
+        }
+        self.stats.borrow_mut().board_reads += 1;
+        let res = board_says(file, app);
+        self.board_says_cache.borrow_mut().insert(key, res.clone());
+        res
+    }
+
+    fn is_file(&self, path: &Path) -> bool {
+        if let Some(&hit) = self.is_file_cache.borrow().get(path) {
+            return hit;
+        }
+        let val = path.is_file();
+        self.is_file_cache
+            .borrow_mut()
+            .insert(path.to_path_buf(), val);
+        val
+    }
+
+    fn names(&self, s: &Spec, dir: &Path) -> Rc<Names> {
+        if let Some(hit) = self.names_cache.borrow().as_ref() {
+            return hit.clone();
+        }
+        let built = Names::new(self, s, dir);
+        *self.names_cache.borrow_mut() = Some(built.clone());
+        built
+    }
+
+    fn beside(&self, s: &Spec, dir: &Path) -> Rc<HashMap<String, Vec<(PathBuf, String)>>> {
+        if let Some(hit) = self.beside_cache.borrow().as_ref() {
+            return hit.clone();
+        }
+        let built = Rc::new(beside_index(self, s, dir));
+        *self.beside_cache.borrow_mut() = Some(built.clone());
+        built
+    }
 }
 
 fn prop<'a>(v: Option<&'a Value>, key: &str) -> Option<&'a Value> {
@@ -254,28 +620,10 @@ pub fn scan_files(dir: &Path, input: Option<&Value>, images_only: bool) -> Vec<P
         if images_only {
             files.retain(|f| media_file(f));
         }
-        for f in files {
-            if !out.contains(&f) {
-                out.push(f);
-            }
-        }
+        out.extend(files);
     }
     out.sort();
-    out
-}
-
-fn images(abs: &Path) -> Vec<PathBuf> {
-    if !abs.is_dir() {
-        return vec![];
-    }
-    let mut out: Vec<PathBuf> = fs::read_dir(abs)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|x| x.path())
-        .filter(|p| p.is_file() && image_file(p))
-        .collect();
-    out.sort();
+    out.dedup();
     out
 }
 
@@ -305,19 +653,19 @@ pub fn reviews(dir: &Path, name: &str, cc: &str) -> Option<Vec<Review>> {
     .ok()
 }
 
-fn reference_capture_data(dir: &Path, name: &str) -> bool {
+fn reference_capture_data(ctx: &BuildCache, dir: &Path, name: &str) -> bool {
     let folder = if slug(name).is_empty() {
         "competitor".into()
     } else {
         slug(name)
     };
     let base = book_dir(dir).join("shots").join("reference").join(folder);
-    tree(&base, true)
+    ctx.tree(&base, true)
         .iter()
         .any(|path| image_file(path) && path.metadata().map(|m| m.len() > 0).unwrap_or(false))
 }
 
-pub fn competitors_with_data(s: &Spec, dir: &Path) -> usize {
+fn competitors_with_data_with_ctx(ctx: &BuildCache, s: &Spec, dir: &Path) -> usize {
     let ccs = countries(s);
     get(s, "competitors")
         .and_then(Value::as_sequence)
@@ -327,18 +675,28 @@ pub fn competitors_with_data(s: &Spec, dir: &Path) -> usize {
         .filter(|c| {
             let name = opt_string(get(c, "name")).unwrap_or_default();
             ccs.iter().any(|cc| {
-                store_meta(dir, &name, cc)
+                ctx.store_meta(dir, &name, cc)
                     .map(|m| !m.is_not_sold())
                     .unwrap_or(false)
-            }) || reference_capture_data(dir, &name)
-                || !captures(c, "landing", dir).is_empty()
+            }) || reference_capture_data(ctx, dir, &name)
+                || !captures(ctx, c, "landing", dir).is_empty()
         })
         .count()
 }
 
-pub fn thin_competitor_warning(s: &Spec, dir: &Path) -> Option<String> {
-    let count = competitors_with_data(s, dir);
+pub fn competitors_with_data(s: &Spec, dir: &Path) -> usize {
+    let ctx = BuildCache::new();
+    competitors_with_data_with_ctx(&ctx, s, dir)
+}
+
+fn thin_competitor_warning_with_ctx(ctx: &BuildCache, s: &Spec, dir: &Path) -> Option<String> {
+    let count = competitors_with_data_with_ctx(ctx, s, dir);
     (count < 3).then(|| format!("thin set: {count} competitors with data; run appbook discover"))
+}
+
+pub fn thin_competitor_warning(s: &Spec, dir: &Path) -> Option<String> {
+    let ctx = BuildCache::new();
+    thin_competitor_warning_with_ctx(&ctx, s, dir)
 }
 
 fn norm_stem(f: &Path) -> String {
@@ -349,10 +707,18 @@ fn norm_stem(f: &Path) -> String {
 }
 
 fn strip_width(f: &Path) -> String {
-    regex::Regex::new(r"-(?:390|1280|1440)$")
-        .unwrap()
-        .replace(&norm_stem(f), "")
-        .to_string()
+    SIZE_SUFFIX_RE.replace(&norm_stem(f), "").to_string()
+}
+
+fn ends_with_locale(stem: &str, l: &str) -> bool {
+    if l.is_ascii() {
+        let Some(pos) = stem.len().checked_sub(l.len() + 1) else {
+            return false;
+        };
+        stem.as_bytes()[pos] == b'-' && stem[pos + 1..].eq_ignore_ascii_case(l)
+    } else {
+        stem.ends_with(&format!("-{}", l.to_lowercase()))
+    }
 }
 
 fn locale_variant(file: &Path, locales: &[String]) -> Option<String> {
@@ -360,15 +726,15 @@ fn locale_variant(file: &Path, locales: &[String]) -> Option<String> {
     let mut ls: Vec<&String> = locales.iter().collect();
     ls.sort_by_key(|x| std::cmp::Reverse(x.len()));
     for l in ls {
-        if stem.ends_with(&format!("-{}", l.to_lowercase())) {
+        if ends_with_locale(&stem, l) {
             return Some(l.clone());
         }
     }
     None
 }
 
-fn logical_key(dir: &Path, file: &Path, locales: &[String]) -> String {
-    let mut key = rel(dir, file);
+fn logical_key(ctx: &BuildCache, dir: &Path, file: &Path, locales: &[String]) -> String {
+    let mut key = ctx.rel(dir, file);
     if let Some(pos) = key.rfind('.') {
         key.truncate(pos);
     }
@@ -381,8 +747,9 @@ fn logical_key(dir: &Path, file: &Path, locales: &[String]) -> String {
     key
 }
 
-fn phone_board_file(dir: &Path, file: &Path) -> bool {
-    let foldered = relative_path(dir, file)
+fn phone_board_file(ctx: &BuildCache, dir: &Path, file: &Path) -> bool {
+    let foldered = ctx
+        .relative_path(dir, file)
         .split('/')
         .any(|part| part == "phone" || part == "ios");
     let stem = file
@@ -416,11 +783,13 @@ fn web_row_width(row: &serde_json::Value) -> u32 {
     row.get("width").and_then(|x| x.as_u64()).unwrap_or(named) as u32
 }
 
-pub fn boards(s: &Spec, dir: &Path) -> Vec<Board> {
+fn boards_with_ctx(ctx: &BuildCache, s: &Spec, dir: &Path) -> Vec<Board> {
     let out = book_dir(dir);
     let locales = string_list(get(s, "market.locales"));
     let mut all = Vec::new();
+    #[allow(clippy::too_many_arguments)]
     fn push_board(
+        ctx: &BuildCache,
         out: &Path,
         dir: &Path,
         locales: &[String],
@@ -429,12 +798,12 @@ pub fn boards(s: &Spec, dir: &Path) -> Vec<Board> {
         file: PathBuf,
         size: &str,
     ) {
-        let (w, h) = if size == "web" && !phone_board_file(dir, &file) {
+        let (w, h) = if size == "web" && !phone_board_file(ctx, dir, &file) {
             WEB_SIZE
         } else {
             PHONE_SIZE
         };
-        let relpath = rel(dir, &file).replace('\\', "/");
+        let relpath = ctx.rel(dir, &file).replace('\\', "/");
         let mut stem = relpath.clone();
         for ext in [".html", ".htm"] {
             if stem.to_lowercase().ends_with(ext) {
@@ -445,7 +814,7 @@ pub fn boards(s: &Spec, dir: &Path) -> Vec<Board> {
         let loc = locale_variant(&file, locales).or_else(|| locales.first().cloned());
         all.push(Board {
             section: section.into(),
-            href: url(&relative_path(out, &file)),
+            href: url(&ctx.relative_path(out, &file)),
             shot: format!("shots/{stem}-{w}.jpg"),
             file,
             w,
@@ -457,11 +826,12 @@ pub fn boards(s: &Spec, dir: &Path) -> Vec<Board> {
         for sc in screens {
             let section = opt_string(prop(Some(sc), "section")).unwrap_or_else(|| "Section".into());
             let size = opt_string(prop(Some(sc), "size")).unwrap_or_else(|| "phone".into());
-            for f in scan_files(dir, prop(Some(sc), "boards"), false)
+            for f in ctx
+                .scan_files(dir, prop(Some(sc), "boards"), false)
                 .into_iter()
                 .filter(|f| html_file(f))
             {
-                push_board(&out, dir, &locales, &mut all, &section, f, &size);
+                push_board(ctx, &out, dir, &locales, &mut all, &section, f, &size);
             }
         }
     }
@@ -477,10 +847,10 @@ pub fn boards(s: &Spec, dir: &Path) -> Vec<Board> {
                     let inputs = steps.into_iter().flatten().map(step_boards);
                     for f in std::iter::once(prop(Some(sc), "boards"))
                         .chain(inputs)
-                        .flat_map(|input| scan_files(dir, input, false))
+                        .flat_map(|input| ctx.scan_files(dir, input, false))
                         .filter(|f| html_file(f))
                     {
-                        push_board(&out, dir, &locales, all, &section, f, &size);
+                        push_board(ctx, &out, dir, &locales, all, &section, f, &size);
                     }
                 }
             }
@@ -489,7 +859,7 @@ pub fn boards(s: &Spec, dir: &Path) -> Vec<Board> {
                     for raw in listify(prop(Some(fl), "boards")) {
                         let file = dir.join(raw);
                         if file.exists() && html_file(&file) {
-                            push_board(&out, dir, &locales, all, "Flow", file, fallback);
+                            push_board(ctx, &out, dir, &locales, all, "Flow", file, fallback);
                         }
                     }
                 }
@@ -517,7 +887,7 @@ pub fn boards(s: &Spec, dir: &Path) -> Vec<Board> {
                             } else {
                                 "web"
                             };
-                            push_board(&out, dir, &locales, &mut all, "Web", file, size);
+                            push_board(ctx, &out, dir, &locales, &mut all, "Web", file, size);
                         }
                     }
                 }
@@ -528,6 +898,11 @@ pub fn boards(s: &Spec, dir: &Path) -> Vec<Board> {
     all.into_iter()
         .filter(|b| seen.insert(format!("{}\0{}", b.file.display(), b.w)))
         .collect()
+}
+
+pub fn boards(s: &Spec, dir: &Path) -> Vec<Board> {
+    let ctx = BuildCache::new();
+    boards_with_ctx(&ctx, s, dir)
 }
 
 fn filter(name: &str, label: &str, opts: &[(String, String)], on: &str) -> String {
@@ -729,21 +1104,22 @@ fn country_for_locale(folder: &str, loc: &str, ccs: &[String]) -> (String, bool)
 }
 
 fn competitor_store_screenshots(
+    ctx: &BuildCache,
     c: &Value,
     dir: &Path,
     cname: &str,
     cc: &str,
     primary: &str,
 ) -> Vec<PathBuf> {
-    let live = live_store_screenshots(dir, cname, cc, primary);
+    let live = live_store_screenshots(ctx, dir, cname, cc, primary);
     if !live.is_empty() {
         return live;
     }
-    captures(c, "store", dir)
+    captures(ctx, c, "store", dir)
 }
 
-fn competitor_on_search(c: &Value, dir: &Path) -> bool {
-    !not_on_store(c) || !captures(c, "store", dir).is_empty()
+fn competitor_on_search(ctx: &BuildCache, c: &Value, dir: &Path) -> bool {
+    !not_on_store(c) || !captures(ctx, c, "store", dir).is_empty()
 }
 
 fn first_letter(name: &str) -> String {
@@ -753,14 +1129,14 @@ fn first_letter(name: &str) -> String {
         .unwrap_or_else(|| "A".into())
 }
 
-fn strip(files: &[PathBuf], from: &Path, alt: &str) -> String {
+fn strip(ctx: &BuildCache, files: &[PathBuf], from: &Path, alt: &str) -> String {
     if files.is_empty() {
         return String::new();
     }
     let imgs = files
         .iter()
         .map(|f| {
-            let r = e(url(&relative_path(from, f)));
+            let r = e(url(&ctx.relative_path(from, f)));
             format!("<a href=\"{r}\" target=\"_blank\"><img src=\"{r}\" loading=\"lazy\" alt=\"{}\"></a>", e(alt))
         })
         .join("");
@@ -783,14 +1159,14 @@ fn topics(cs: &[Value]) -> Vec<String> {
     seen.into_values().collect()
 }
 
-fn captures(c: &Value, topic: &str, dir: &Path) -> Vec<PathBuf> {
+fn captures(ctx: &BuildCache, c: &Value, topic: &str, dir: &Path) -> Vec<PathBuf> {
     let Some(caps) = obj(prop(Some(c), "captures")) else {
         return vec![];
     };
     for (k, v) in caps {
         if value_string(k).trim().eq_ignore_ascii_case(topic.trim()) {
             if let Some(d) = v.as_str() {
-                return images(&dir.join(d));
+                return (*ctx.images(&dir.join(d))).clone();
             }
         }
     }
@@ -807,10 +1183,7 @@ fn ul(xs: Option<&Value>, linkify: bool) -> String {
         .map(|x| {
             let text = value_string(x);
             let inner = if linkify && http_url(&text) {
-                let label = regex::Regex::new(r"^https?://(www\.)?")
-                    .unwrap()
-                    .replace(&text, "")
-                    .to_string();
+                let label = HTTP_PREFIX_RE.replace(&text, "").to_string();
                 format!(
                     "<a href=\"{}\" target=\"_blank\">{}</a>",
                     e(&text),
@@ -881,7 +1254,7 @@ fn meta_ads(name: &str, cc: &str) -> String {
     format!("https://www.facebook.com/ads/library/?active_status=all&ad_type=all&country={}&q={}&search_type=keyword_unordered", cc.to_uppercase(), encode_segment(name))
 }
 
-fn creatives_row(c: &Value, ccs: &[String], dir: &Path, out: &Path) -> String {
+fn creatives_row(ctx: &BuildCache, c: &Value, ccs: &[String], dir: &Path, out: &Path) -> String {
     let name = opt_string(prop(Some(c), "name")).unwrap_or_default();
     let mine = match prop(Some(c), "sources") {
         Some(Value::Mapping(m)) => listify(m.get(yaml_key("creatives"))),
@@ -890,7 +1263,7 @@ fn creatives_row(c: &Value, ccs: &[String], dir: &Path, out: &Path) -> String {
     .into_iter()
     .filter(|u| http_url(u))
     .collect::<Vec<_>>();
-    let files = images(&dir.join("creatives").join(slug(&name)));
+    let files = ctx.images(&dir.join("creatives").join(slug(&name)));
     let chip = |u: &str, t: String, cc: Option<&str>| {
         format!(
             "<a href=\"{}\" target=\"_blank\"{}>{}</a>",
@@ -902,16 +1275,7 @@ fn creatives_row(c: &Value, ccs: &[String], dir: &Path, out: &Path) -> String {
     };
     let mut chips = mine
         .iter()
-        .map(|u| {
-            chip(
-                u,
-                regex::Regex::new(r"^https?://(www\.)?")
-                    .unwrap()
-                    .replace(u, "")
-                    .to_string(),
-                None,
-            )
-        })
+        .map(|u| chip(u, HTTP_PREFIX_RE.replace(u, "").to_string(), None))
         .collect::<Vec<_>>();
     chips.extend(ccs.iter().map(|cc| {
         chip(
@@ -928,7 +1292,7 @@ fn creatives_row(c: &Value, ccs: &[String], dir: &Path, out: &Path) -> String {
         )
     }));
     let body = if !files.is_empty() {
-        strip(&files, out, &format!("{name}: creatives"))
+        strip(ctx, &files, out, &format!("{name}: creatives"))
     } else if mine.is_empty() {
         "<p class=\"none\">None yet.</p>".into()
     } else {
@@ -960,8 +1324,7 @@ enum LandingSlot {
 }
 
 fn file_width(file: &Path) -> Option<u32> {
-    regex::Regex::new(r"-(\d+)\.[^.]+$")
-        .unwrap()
+    WIDTH_SUFFIX_RE
         .captures(
             file.file_name()
                 .and_then(|x| x.to_str())
@@ -1009,10 +1372,10 @@ fn pick_landing_file(
     None
 }
 
-fn resolve_app_landing(s: &Spec, dir: &Path, out: &Path, w: u32) -> LandingSlot {
+fn resolve_app_landing(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, w: u32) -> LandingSlot {
     let landing_dir = out.join("shots").join("landing");
     if let Some(landing) = part_obj(s, "landing") {
-        let manual = scan_files(dir, landing.get(yaml_key("shots")), true);
+        let manual = ctx.scan_files(dir, landing.get(yaml_key("shots")), true);
         if let Some(hit) = pick_landing_file(&manual, w, true) {
             return LandingSlot::Image(hit);
         }
@@ -1022,11 +1385,11 @@ fn resolve_app_landing(s: &Spec, dir: &Path, out: &Path, w: u32) -> LandingSlot 
             .collect();
         for u in &urls {
             let shot = landing_dir.join(format!("{}-{w}.jpg", crate::detect::page_name(u)));
-            if shot.is_file() {
+            if ctx.is_file(&shot) {
                 return LandingSlot::Image(shot);
             }
         }
-        let generated = tree(&landing_dir, true);
+        let generated = ctx.tree(&landing_dir, true);
         if let Some(hit) = pick_landing_file(&generated, w, false) {
             return LandingSlot::Image(hit);
         }
@@ -1042,14 +1405,20 @@ fn resolve_app_landing(s: &Spec, dir: &Path, out: &Path, w: u32) -> LandingSlot 
         }
         return LandingSlot::Missing("no landing captured: no URL".into());
     }
-    let generated = tree(&landing_dir, true);
+    let generated = ctx.tree(&landing_dir, true);
     if let Some(hit) = pick_landing_file(&generated, w, false) {
         return LandingSlot::Image(hit);
     }
     LandingSlot::Missing("no landing captured: no URL".into())
 }
 
-fn resolve_competitor_landing(c: &Value, dir: &Path, out: &Path, w: u32) -> LandingSlot {
+fn resolve_competitor_landing(
+    ctx: &BuildCache,
+    c: &Value,
+    dir: &Path,
+    out: &Path,
+    w: u32,
+) -> LandingSlot {
     let name = opt_string(prop(Some(c), "name")).unwrap_or_default();
     let comp_slug = if slug(&name).is_empty() {
         "competitor".to_string()
@@ -1063,15 +1432,15 @@ fn resolve_competitor_landing(c: &Value, dir: &Path, out: &Path, w: u32) -> Land
         .collect();
     for u in &urls {
         let shot = ref_dir.join(format!("{}-{w}.jpg", crate::detect::page_name(u)));
-        if shot.is_file() {
+        if ctx.is_file(&shot) {
             return LandingSlot::Image(shot);
         }
     }
-    let generated = tree(&ref_dir, true);
+    let generated = ctx.tree(&ref_dir, true);
     if let Some(hit) = pick_landing_file(&generated, w, false) {
         return LandingSlot::Image(hit);
     }
-    let manual = captures(c, "landing", dir);
+    let manual = captures(ctx, c, "landing", dir);
     if let Some(hit) = pick_landing_file(&manual, w, true) {
         return LandingSlot::Image(hit);
     }
@@ -1089,6 +1458,7 @@ fn resolve_competitor_landing(c: &Value, dir: &Path, out: &Path, w: u32) -> Land
 }
 
 fn landing_compare_row(
+    ctx: &BuildCache,
     s: &Spec,
     dir: &Path,
     out: &Path,
@@ -1107,7 +1477,7 @@ fn landing_compare_row(
         let card_cls = if is_you { "cmp-card you" } else { "cmp-card" };
         match slot {
             LandingSlot::Image(file) => {
-                let r = e(rel_media(out, &file));
+                let r = e(ctx.rel_media(out, &file));
                 cards.push_str(&format!(
                     "<figure class=\"{card_cls}\" data-product=\"{}\"><div class=\"cmp-head\"><span class=\"cmp-name\">{label}</span><a href=\"{r}\" target=\"_blank\">open</a></div><div class=\"cmp-shot\"><a href=\"{r}\" target=\"_blank\"><img src=\"{r}\" loading=\"lazy\" alt=\"{} landing ({w} px)\"></a></div></figure>",
                     e(name),
@@ -1125,7 +1495,12 @@ fn landing_compare_row(
     };
     if let Some(y) = you {
         let name = opt_string(prop(Some(y), "name")).unwrap_or_else(|| "Your app".into());
-        push_card(&mut cards, &name, true, resolve_app_landing(s, dir, out, w));
+        push_card(
+            &mut cards,
+            &name,
+            true,
+            resolve_app_landing(ctx, s, dir, out, w),
+        );
     }
     for c in cs {
         let name = opt_string(prop(Some(c), "name")).unwrap_or_default();
@@ -1133,7 +1508,7 @@ fn landing_compare_row(
             &mut cards,
             &name,
             false,
-            resolve_competitor_landing(c, dir, out, w),
+            resolve_competitor_landing(ctx, c, dir, out, w),
         );
     }
     if cards.is_empty() {
@@ -1208,7 +1583,13 @@ fn store_dir_for_locale(s: &Spec, loc: &str) -> Option<String> {
     None
 }
 
-fn resolve_pattern_for_country(s: &Spec, dir: &Path, raw: &str, cc: &str) -> Vec<PathBuf> {
+fn resolve_pattern_for_country(
+    ctx: &BuildCache,
+    s: &Spec,
+    dir: &Path,
+    raw: &str,
+    cc: &str,
+) -> Vec<PathBuf> {
     if raw.contains("{locale}") || raw.contains("{country}") {
         for cand in country_locale_candidates(s, cc) {
             let mut tries = Vec::new();
@@ -1224,7 +1605,7 @@ fn resolve_pattern_for_country(s: &Spec, dir: &Path, raw: &str, cc: &str) -> Vec
                     let expanded = raw
                         .replace("{locale}", &loc)
                         .replace("{country}", &country_val);
-                    let found = scan_files(dir, Some(&Value::String(expanded)), true);
+                    let found = ctx.scan_files(dir, Some(&Value::String(expanded)), true);
                     if !found.is_empty() {
                         return found;
                     }
@@ -1233,16 +1614,17 @@ fn resolve_pattern_for_country(s: &Spec, dir: &Path, raw: &str, cc: &str) -> Vec
         }
         return vec![];
     }
-    scan_files(dir, Some(&Value::String(raw.to_string())), true)
+    ctx.scan_files(dir, Some(&Value::String(raw.to_string())), true)
 }
 
 fn store_meta_with_fallback(
+    ctx: &BuildCache,
     dir: &Path,
     name: &str,
     cc: &str,
     primary: &str,
-) -> Option<(String, StoreMeta)> {
-    if store_not_sold(dir, name, cc) {
+) -> Option<(String, Rc<StoreMeta>)> {
+    if ctx.store_not_sold(dir, name, cc) {
         return None;
     }
     let mut tries = vec![cc.to_string()];
@@ -1253,14 +1635,14 @@ fn store_meta_with_fallback(
         tries.push(primary.to_string());
     }
     for try_cc in &tries {
-        if let Some(meta) = store_meta(dir, name, try_cc) {
+        if let Some(meta) = ctx.store_meta(dir, name, try_cc) {
             if !meta.screenshots.is_empty() || meta.icon.is_some() || !meta.name.is_empty() {
                 return Some((try_cc.clone(), meta));
             }
         }
     }
     for try_cc in tries {
-        if let Some(meta) = store_meta(dir, name, &try_cc) {
+        if let Some(meta) = ctx.store_meta(dir, name, &try_cc) {
             if !meta.is_not_sold() {
                 return Some((try_cc, meta));
             }
@@ -1269,8 +1651,14 @@ fn store_meta_with_fallback(
     None
 }
 
-fn live_store_screenshots(dir: &Path, name: &str, cc: &str, primary: &str) -> Vec<PathBuf> {
-    if store_not_sold(dir, name, cc) {
+fn live_store_screenshots(
+    ctx: &BuildCache,
+    dir: &Path,
+    name: &str,
+    cc: &str,
+    primary: &str,
+) -> Vec<PathBuf> {
+    if ctx.store_not_sold(dir, name, cc) {
         return vec![];
     }
     let mut tries = vec![cc.to_string()];
@@ -1281,7 +1669,7 @@ fn live_store_screenshots(dir: &Path, name: &str, cc: &str, primary: &str) -> Ve
         tries.push(primary.to_string());
     }
     for try_cc in tries {
-        if let Some(meta) = store_meta(dir, name, &try_cc) {
+        if let Some(meta) = ctx.store_meta(dir, name, &try_cc) {
             if !meta.screenshots.is_empty() {
                 return meta
                     .screenshots
@@ -1321,6 +1709,7 @@ fn expand_slices(files: Vec<PathBuf>, slices: usize) -> Vec<MockFrame> {
 }
 
 fn resolve_set_frames(
+    ctx: &BuildCache,
     s: &Spec,
     dir: &Path,
     app_name: &str,
@@ -1338,7 +1727,7 @@ fn resolve_set_frames(
             .map(|x| x.trim().eq_ignore_ascii_case("live"))
             .unwrap_or(false);
     let files = if is_live {
-        live_store_screenshots(dir, app_name, cc, primary)
+        live_store_screenshots(ctx, dir, app_name, cc, primary)
     } else if let Some(Value::Mapping(m)) = raw_frames {
         let mut picked: Option<&Value> = None;
         for cand in country_locale_candidates(s, cc) {
@@ -1355,7 +1744,7 @@ fn resolve_set_frames(
         }
         let mut out = Vec::new();
         for raw in listify(picked) {
-            for f in resolve_pattern_for_country(s, dir, &raw, cc) {
+            for f in resolve_pattern_for_country(ctx, s, dir, &raw, cc) {
                 if !out.contains(&f) {
                     out.push(f);
                 }
@@ -1365,7 +1754,7 @@ fn resolve_set_frames(
     } else {
         let mut out = Vec::new();
         for raw in listify(raw_frames) {
-            for f in resolve_pattern_for_country(s, dir, &raw, cc) {
+            for f in resolve_pattern_for_country(ctx, s, dir, &raw, cc) {
                 if !out.contains(&f) {
                     out.push(f);
                 }
@@ -1377,6 +1766,7 @@ fn resolve_set_frames(
 }
 
 fn resolve_store_sets(
+    ctx: &BuildCache,
     s: &Spec,
     dir: &Path,
     app_name: &str,
@@ -1385,7 +1775,7 @@ fn resolve_store_sets(
 ) -> Vec<CreativeSet> {
     let has_live = ccs
         .iter()
-        .any(|cc| !live_store_screenshots(dir, app_name, cc, primary).is_empty());
+        .any(|cc| !live_store_screenshots(ctx, dir, app_name, cc, primary).is_empty());
     let declared = get(s, "app.store.sets")
         .and_then(Value::as_sequence)
         .cloned()
@@ -1408,7 +1798,7 @@ fn resolve_store_sets(
         for cc in ccs {
             by_cc.insert(
                 cc.clone(),
-                expand_slices(live_store_screenshots(dir, app_name, cc, primary), 1),
+                expand_slices(live_store_screenshots(ctx, dir, app_name, cc, primary), 1),
             );
         }
         raw_sets.push(("Live".into(), false, by_cc));
@@ -1424,7 +1814,7 @@ fn resolve_store_sets(
             for cc in ccs {
                 by_cc.insert(
                     cc.clone(),
-                    resolve_set_frames(s, dir, app_name, st, cc, primary),
+                    resolve_set_frames(ctx, s, dir, app_name, st, cc, primary),
                 );
             }
             raw_sets.push((name, ad, by_cc));
@@ -1436,7 +1826,7 @@ fn resolve_store_sets(
             let mut by_cc = HashMap::new();
             let mut any = false;
             for cc in ccs {
-                let files = resolve_pattern_for_country(s, dir, &frames_pat, cc);
+                let files = resolve_pattern_for_country(ctx, s, dir, &frames_pat, cc);
                 if !files.is_empty() {
                     any = true;
                 }
@@ -1494,6 +1884,7 @@ fn resolve_store_sets(
 }
 
 fn resolve_app_icon(
+    ctx: &BuildCache,
     s: &Spec,
     dir: &Path,
     app_name: &str,
@@ -1502,7 +1893,7 @@ fn resolve_app_icon(
 ) -> Option<PathBuf> {
     if let Some(raw) = opt_string(get(s, "app.icon")) {
         let p = dir.join(raw);
-        if p.is_file() {
+        if ctx.is_file(&p) {
             return Some(p);
         }
     }
@@ -1515,7 +1906,8 @@ fn resolve_app_icon(
                     opt_string(prop(Some(input), "file"))
                 };
                 if let Some(f) = file {
-                    if let Some(hit) = scan_files(dir, Some(&Value::String(f)), true)
+                    if let Some(hit) = ctx
+                        .scan_files(dir, Some(&Value::String(f)), true)
                         .into_iter()
                         .next()
                     {
@@ -1525,13 +1917,13 @@ fn resolve_app_icon(
             }
         }
     }
-    if let Some((meta_cc, meta)) = store_meta_with_fallback(dir, app_name, cc, primary) {
-        if let Some(icon) = meta.icon {
+    if let Some((meta_cc, meta)) = store_meta_with_fallback(ctx, dir, app_name, cc, primary) {
+        if let Some(icon) = &meta.icon {
             let p = store_dir(dir)
                 .join(slug(app_name))
                 .join(&meta_cc)
                 .join(icon);
-            if p.is_file() {
+            if ctx.is_file(&p) {
                 return Some(p);
             }
         }
@@ -1539,10 +1931,16 @@ fn resolve_app_icon(
     None
 }
 
-fn mock_icon_html(out: &Path, icon: Option<&Path>, name: &str, big: bool) -> String {
+fn mock_icon_html(
+    ctx: &BuildCache,
+    out: &Path,
+    icon: Option<&Path>,
+    name: &str,
+    big: bool,
+) -> String {
     let cls = if big { "mk-ic big" } else { "mk-ic" };
     if let Some(file) = icon {
-        let r = e(rel_media(out, file));
+        let r = e(ctx.rel_media(out, file));
         format!("<div class=\"{cls}\"><img src=\"{r}\" loading=\"lazy\" alt=\"\"></div>")
     } else {
         let letter = name
@@ -1555,6 +1953,7 @@ fn mock_icon_html(out: &Path, icon: Option<&Path>, name: &str, big: bool) -> Str
 }
 
 fn mock_frames_html(
+    ctx: &BuildCache,
     out: &Path,
     frames: &[MockFrame],
     alt_prefix: &str,
@@ -1569,7 +1968,7 @@ fn mock_frames_html(
         .iter()
         .enumerate()
         .map(|(idx, f)| {
-            let r = e(rel_media(out, &f.file));
+            let r = e(ctx.rel_media(out, &f.file));
             let alt = e(format!("{alt_prefix} {}", idx + 1));
             if let Some((si, total)) = f.slice {
                 format!(
@@ -1654,14 +2053,20 @@ struct Mock<'a> {
     primary: String,
 }
 
-fn search_competitors<'a>(s: &Spec, dir: &Path, m: &Mock<'a>, cc: &str) -> Vec<&'a Value> {
+fn search_competitors<'a>(
+    ctx: &BuildCache,
+    s: &Spec,
+    dir: &Path,
+    m: &Mock<'a>,
+    cc: &str,
+) -> Vec<&'a Value> {
     let name = |c: &Value| opt_string(prop(Some(c), "name")).unwrap_or_default();
     let listed = string_list(get(s, "app.store.search"));
     let mut picked: Vec<&Value> = if listed.is_empty() {
         let mut v = m.comps.clone();
         v.sort_by_key(|c| {
             std::cmp::Reverse(
-                store_meta_with_fallback(dir, &name(c), cc, &m.primary)
+                store_meta_with_fallback(ctx, dir, &name(c), cc, &m.primary)
                     .and_then(|(_, x)| x.ratings)
                     .unwrap_or(0),
             )
@@ -1678,52 +2083,24 @@ fn search_competitors<'a>(s: &Spec, dir: &Path, m: &Mock<'a>, cc: &str) -> Vec<&
             })
             .collect()
     };
-    picked.retain(|c| !store_not_sold(dir, &name(c), cc));
+    picked.retain(|c| !ctx.store_not_sold(dir, &name(c), cc));
     picked.truncate(MAX_MOCK_COMPETITORS);
     picked
 }
 
-fn store_phones(
-    s: &Spec,
+fn comp_rows_html(
+    ctx: &BuildCache,
     dir: &Path,
     out: &Path,
-    m: &Mock,
+    search_comps: &[&Value],
     cc: &str,
-    st: &CreativeSet,
-    query: &str,
+    primary: &str,
 ) -> String {
-    let primary = m.primary.as_str();
-    let app_meta = store_meta_with_fallback(dir, &m.app_name, cc, primary);
-    let display_name = app_meta
-        .as_ref()
-        .map(|(_, x)| x.name.as_str())
-        .filter(|n| !n.is_empty())
-        .unwrap_or(m.app_name.as_str());
-    let genre = app_meta
-        .as_ref()
-        .and_then(|(_, x)| x.genre.as_deref())
-        .filter(|g| !g.is_empty())
-        .unwrap_or(m.category.as_str());
-    let app_icon = resolve_app_icon(s, dir, &m.app_name, cc, primary);
-    let frames = st.frames_by_cc.get(cc).map(Vec::as_slice).unwrap_or(&[]);
-    let own_row = if m.you {
-        format!(
-            "<div class=\"mk-row mk-you{}\"><div class=\"mk-app\">{}<div class=\"mk-tx\"><b>{}</b><span>{}</span></div><div><div class=\"mk-get\">GET</div>{}</div></div><div class=\"mk-shots\">{}</div></div>",
-            if st.ad { " ad" } else { "" },
-            mock_icon_html(out, app_icon.as_deref(), display_name, false),
-            e(display_name),
-            e(&m.subtitle),
-            if st.ad { "<div class=\"mk-adt\">Ad</div>" } else { "" },
-            mock_frames_html(out, frames, display_name, Some(3)),
-        )
-    } else {
-        String::new()
-    };
-    let comp_rows = search_competitors(s, dir, m, cc)
-        .into_iter()
+    search_comps
+        .iter()
         .map(|c| {
             let cname = opt_string(prop(Some(c), "name")).unwrap_or_default();
-            let meta_pair = store_meta_with_fallback(dir, &cname, cc, primary);
+            let meta_pair = store_meta_with_fallback(ctx, dir, &cname, cc, primary);
             let title = meta_pair
                 .as_ref()
                 .map(|(_, x)| x.name.as_str())
@@ -1737,28 +2114,57 @@ fn store_phones(
                 x.icon
                     .as_ref()
                     .map(|ic| store_dir(dir).join(slug(&cname)).join(mcc).join(ic))
-                    .filter(|p| p.is_file())
+                    .filter(|p| ctx.is_file(p))
             });
             let shots = expand_slices(
-                competitor_store_screenshots(c, dir, &cname, cc, primary),
+                competitor_store_screenshots(ctx, c, dir, &cname, cc, primary),
                 1,
             );
             format!(
                 "<div class=\"mk-row mk-comp\"><div class=\"mk-app\">{}<div class=\"mk-tx\"><b>{}</b><span>{}</span></div><div><div class=\"mk-get\">GET</div></div></div><div class=\"mk-shots\">{}</div></div>",
-                mock_icon_html(out, icon_path.as_deref(), title, false),
+                mock_icon_html(ctx, out, icon_path.as_deref(), title, false),
                 e(title),
                 e(sub),
-                mock_frames_html(out, &shots, title, Some(3)),
+                mock_frames_html(ctx, out, &shots, title, Some(3)),
             )
         })
-        .join("");
+        .join("")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn store_phones(
+    ctx: &BuildCache,
+    out: &Path,
+    m: &Mock,
+    cc: &str,
+    st: &CreativeSet,
+    query: &str,
+    display_name: &str,
+    genre: &str,
+    app_icon: Option<&Path>,
+    comp_rows: &str,
+) -> String {
+    let frames = st.frames_by_cc.get(cc).map(Vec::as_slice).unwrap_or(&[]);
+    let own_row = if m.you {
+        format!(
+            "<div class=\"mk-row mk-you{}\"><div class=\"mk-app\">{}<div class=\"mk-tx\"><b>{}</b><span>{}</span></div><div><div class=\"mk-get\">GET</div>{}</div></div><div class=\"mk-shots\">{}</div></div>",
+            if st.ad { " ad" } else { "" },
+            mock_icon_html(ctx, out, app_icon, display_name, false),
+            e(display_name),
+            e(&m.subtitle),
+            if st.ad { "<div class=\"mk-adt\">Ad</div>" } else { "" },
+            mock_frames_html(ctx, out, frames, display_name, Some(3)),
+        )
+    } else {
+        String::new()
+    };
     let product = if m.you {
         format!(
             "<div class=\"dev mk-product\"><div class=\"mk-notch\"></div><div class=\"mk-top\">Product page</div><div class=\"mk-body\"><div class=\"mk-pp\"><div class=\"mk-hd\">{}<div><b>{}</b><span>{}</span><div class=\"mk-get\">GET</div></div></div><div class=\"mk-pv\">Preview</div><div class=\"mk-strip\">{}</div><div class=\"mk-more\">{}</div></div></div></div>",
-            mock_icon_html(out, app_icon.as_deref(), display_name, true),
+            mock_icon_html(ctx, out, app_icon, display_name, true),
             e(display_name),
             e(&m.subtitle),
-            mock_frames_html(out, frames, display_name, None),
+            mock_frames_html(ctx, out, frames, display_name, None),
             e(genre),
         )
     } else {
@@ -1770,7 +2176,7 @@ fn store_phones(
     )
 }
 
-fn pano_html(out: &Path, frames: &[MockFrame], alt: &str) -> String {
+fn pano_html(ctx: &BuildCache, out: &Path, frames: &[MockFrame], alt: &str) -> String {
     let mut seen: Vec<&Path> = Vec::new();
     let imgs = frames
         .iter()
@@ -1782,7 +2188,7 @@ fn pano_html(out: &Path, frames: &[MockFrame], alt: &str) -> String {
             new
         })
         .map(|f| {
-            let r = e(rel_media(out, &f.file));
+            let r = e(ctx.rel_media(out, &f.file));
             format!("<a href=\"{r}\" target=\"_blank\"><img src=\"{r}\" loading=\"lazy\" alt=\"{}\"></a>", e(alt))
         })
         .join("");
@@ -1794,6 +2200,7 @@ fn pano_html(out: &Path, frames: &[MockFrame], alt: &str) -> String {
 }
 
 fn sets_board(
+    ctx: &BuildCache,
     out: &Path,
     sets: &[CreativeSet],
     top: usize,
@@ -1826,7 +2233,7 @@ fn sets_board(
             e(&st.name),
             if st.ad { "<span class=\"tag\">ad</span>" } else { "" },
             if st.note.is_empty() { String::new() } else { format!("<p class=\"n\">{}</p>", e(&st.note)) },
-            pano_html(out, frames, &st.name),
+            pano_html(ctx, out, frames, &st.name),
         )
     };
     let mut html = card(top, &sets[top]);
@@ -1836,7 +2243,13 @@ fn sets_board(
     format!("<div class=\"strip1\">{html}</div>")
 }
 
-fn compare_part(s: &Spec, dir: &Path, out: &Path, store_sets: &[PanelSet]) -> (String, String) {
+fn compare_part(
+    ctx: &BuildCache,
+    s: &Spec,
+    dir: &Path,
+    out: &Path,
+    store_sets: &[PanelSet],
+) -> (String, String) {
     let cs = get(s, "competitors")
         .and_then(Value::as_sequence)
         .cloned()
@@ -1879,7 +2292,7 @@ fn compare_part(s: &Spec, dir: &Path, out: &Path, store_sets: &[PanelSet]) -> (S
         .map(|(i, c)| {
             let is_you = i == 0 && you.is_some();
             let name = opt_string(prop(Some(c), "name")).unwrap_or_else(|| "Your app".into());
-            let st = if not_on_store(c) { None } else { store_meta(dir, &name, &primary) };
+            let st = if not_on_store(c) { None } else { ctx.store_meta(dir, &name, &primary) };
             let icon = st.as_ref().and_then(|x| x.icon.as_ref()).map(|icon| {
                 format!("<img class=\"icon\" src=\"{}\" loading=\"lazy\" alt=\"\">", e(url(&format!("../store/{}/{primary}/{icon}", slug(&name)))))
             }).unwrap_or_default();
@@ -1918,13 +2331,16 @@ fn compare_part(s: &Spec, dir: &Path, out: &Path, store_sets: &[PanelSet]) -> (S
             .unwrap_or_default(),
         category: opt_string(get(s, "market.category")).unwrap_or_default(),
         you: you.is_some(),
-        comps: cs.iter().filter(|c| competitor_on_search(c, dir)).collect(),
+        comps: cs
+            .iter()
+            .filter(|c| competitor_on_search(ctx, c, dir))
+            .collect(),
         primary: primary.clone(),
         app_name: app_name.clone(),
     };
     let off_store: Vec<String> = cs
         .iter()
-        .filter(|c| !competitor_on_search(c, dir))
+        .filter(|c| !competitor_on_search(ctx, c, dir))
         .filter_map(|c| opt_string(prop(Some(c), "name")))
         .filter(|n| !n.is_empty())
         .collect();
@@ -1936,12 +2352,12 @@ fn compare_part(s: &Spec, dir: &Path, out: &Path, store_sets: &[PanelSet]) -> (S
             e(off_store.join(", "))
         )
     };
-    let sets = resolve_store_sets(s, dir, &app_name, &ccs, &primary);
+    let sets = resolve_store_sets(ctx, s, dir, &app_name, &ccs, &primary);
     let current = sets.iter().position(|x| x.live);
     let top = sets.iter().position(|x| x.final_set).unwrap_or(0);
     sections.push_str(&format!(
         "<h2 class=\"g\" id=\"sets\">Creative sets</h2><p class=\"n\">Every set in <code>app.store.sets</code>, frames as one strip; <b>+ Compare</b> opens it in the side panel beside competitors.</p>{}",
-        sets_board(out, &sets, top, current, &primary)
+        sets_board(ctx, out, &sets, top, current, &primary)
     ));
     let mut panel_sets: Vec<PanelSet> = Vec::new();
     let mut panel_countries = serde_json::Map::new();
@@ -1976,6 +2392,20 @@ fn compare_part(s: &Spec, dir: &Path, out: &Path, store_sets: &[PanelSet]) -> (S
         } else {
             format!("{cc_upper} · {name} — {query}")
         };
+        let cc_search_comps = search_competitors(ctx, s, dir, &mk, cc);
+        let app_meta = store_meta_with_fallback(ctx, dir, &mk.app_name, cc, &primary);
+        let display_name = app_meta
+            .as_ref()
+            .map(|(_, x)| x.name.as_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or(mk.app_name.as_str());
+        let genre = app_meta
+            .as_ref()
+            .and_then(|(_, x)| x.genre.as_deref())
+            .filter(|g| !g.is_empty())
+            .unwrap_or(mk.category.as_str());
+        let app_icon = resolve_app_icon(ctx, s, dir, &mk.app_name, cc, &primary);
+        let comp_rows = comp_rows_html(ctx, dir, out, &cc_search_comps, cc, &primary);
         let mut cols = String::new();
         for (i, st) in sets.iter().enumerate() {
             let is_cur = Some(i) == current;
@@ -1999,14 +2429,25 @@ fn compare_part(s: &Spec, dir: &Path, out: &Path, store_sets: &[PanelSet]) -> (S
                 e(&st.name),
                 e(&cmp_id),
                 e(&label),
-                store_phones(s, dir, out, &mk, cc, st, &query),
+                store_phones(
+                    ctx,
+                    out,
+                    &mk,
+                    cc,
+                    st,
+                    &query,
+                    display_name,
+                    genre,
+                    app_icon.as_deref(),
+                    &comp_rows,
+                ),
             ));
         }
-        let cc_comps: Vec<serde_json::Value> = search_competitors(s, dir, &mk, cc)
+        let cc_comps: Vec<serde_json::Value> = cc_search_comps
             .into_iter()
             .map(|c| {
                 let cname = opt_string(prop(Some(c), "name")).unwrap_or_default();
-                let meta_pair = store_meta_with_fallback(dir, &cname, cc, &primary);
+                let meta_pair = store_meta_with_fallback(ctx, dir, &cname, cc, &primary);
                 let title = meta_pair
                     .as_ref()
                     .map(|(_, x)| x.name.as_str())
@@ -2022,14 +2463,15 @@ fn compare_part(s: &Spec, dir: &Path, out: &Path, store_sets: &[PanelSet]) -> (S
                         x.icon
                             .as_ref()
                             .map(|ic| store_dir(dir).join(slug(&cname)).join(mcc).join(ic))
-                            .filter(|p| p.is_file())
+                            .filter(|p| ctx.is_file(p))
                     })
-                    .map(|p| rel_media(out, &p));
-                let shots: Vec<String> = competitor_store_screenshots(c, dir, &cname, cc, &primary)
-                    .into_iter()
-                    .take(3)
-                    .map(|p| rel_media(out, &p))
-                    .collect();
+                    .map(|p| ctx.rel_media(out, &p));
+                let shots: Vec<String> =
+                    competitor_store_screenshots(ctx, c, dir, &cname, cc, &primary)
+                        .into_iter()
+                        .take(3)
+                        .map(|p| ctx.rel_media(out, &p))
+                        .collect();
                 let cslug = comp_slugs
                     .get(&cname.to_lowercase())
                     .cloned()
@@ -2055,7 +2497,7 @@ fn compare_part(s: &Spec, dir: &Path, out: &Path, store_sets: &[PanelSet]) -> (S
             .iter()
             .filter(|c| !not_on_store(c))
             .filter_map(|c| opt_string(prop(Some(c), "name")))
-            .filter(|n| !n.is_empty() && store_not_sold(dir, n, cc))
+            .filter(|n| !n.is_empty() && ctx.store_not_sold(dir, n, cc))
             .collect();
         let absence_note = if not_sold_here.is_empty() {
             String::new()
@@ -2104,7 +2546,7 @@ fn compare_part(s: &Spec, dir: &Path, out: &Path, store_sets: &[PanelSet]) -> (S
             ));
         } else {
             for cc in &ccs {
-                let meta = store_meta(dir, &name, cc);
+                let meta = ctx.store_meta(dir, &name, cc);
                 let files = meta
                     .as_ref()
                     .map(|m| {
@@ -2123,7 +2565,7 @@ fn compare_part(s: &Spec, dir: &Path, out: &Path, store_sets: &[PanelSet]) -> (S
                 } else if files.is_empty() {
                     "<p class=\"none\">None yet.</p>".into()
                 } else {
-                    strip(&files, out, &format!("{name}: store {cc}"))
+                    strip(ctx, &files, out, &format!("{name}: store {cc}"))
                 };
                 sections.push_str(&format!(
                     "<div class=\"row\" data-country=\"{}\"><h3>{}{}</h3>{}</div>",
@@ -2158,13 +2600,13 @@ fn compare_part(s: &Spec, dir: &Path, out: &Path, store_sets: &[PanelSet]) -> (S
                     } else {
                         String::new()
                     },
-                    if store_not_sold(dir, &name, cc) {
+                    if ctx.store_not_sold(dir, &name, cc) {
                         format!(
                             "<p class=\"none\">Not sold in {}.</p>",
                             e(cc.to_uppercase())
                         )
                     } else {
-                        review_block(reviews(dir, &name, cc).as_ref())
+                        review_block(ctx.reviews(dir, &name, cc).as_deref())
                     }
                 ));
             }
@@ -2172,25 +2614,41 @@ fn compare_part(s: &Spec, dir: &Path, out: &Path, store_sets: &[PanelSet]) -> (S
     }
     sections.push_str("<h3 class=\"rs\" id=\"creatives\">Creatives</h3><p class=\"note\">Ads you saved in <code>creatives/&lt;app&gt;/</code>, the ad libraries' own links from appbook.yaml, and a public Meta Ad Library search by name per country.</p>");
     for c in &cs {
-        sections.push_str(&creatives_row(c, &ccs, dir, out));
+        sections.push_str(&creatives_row(ctx, c, &ccs, dir, out));
     }
     sections.push_str("<h3 class=\"rs\" id=\"landing-desktop\">Landing, desktop (1280 px)</h3><p class=\"note\">Above-the-fold desktop landing heroes side by side, from <code>appbook thumbs</code>; click any card or <code>open</code> for the full capture.</p>");
-    sections.push_str(&landing_compare_row(s, dir, out, you.as_ref(), &cs, 1280));
+    sections.push_str(&landing_compare_row(
+        ctx,
+        s,
+        dir,
+        out,
+        you.as_ref(),
+        &cs,
+        1280,
+    ));
     sections.push_str("<h3 class=\"rs\" id=\"landing-mobile\">Landing, mobile (390 px)</h3><p class=\"note\">Above-the-fold mobile landing heroes side by side, from <code>appbook thumbs</code>; click any card or <code>open</code> for the full capture.</p>");
-    sections.push_str(&landing_compare_row(s, dir, out, you.as_ref(), &cs, 390));
+    sections.push_str(&landing_compare_row(
+        ctx,
+        s,
+        dir,
+        out,
+        you.as_ref(),
+        &cs,
+        390,
+    ));
     let ts = topics(&cs);
     for t in &ts {
         sections.push_str(&format!("<h3 class=\"rs\" id=\"t-{}\">{}</h3><p class=\"note\">Your own captures, from <code>captures</code> in appbook.yaml.</p>", e(slug(t)), e(t)));
         for c in &all {
             let name = opt_string(prop(Some(c), "name")).unwrap_or_default();
-            let files = captures(c, t, dir);
+            let files = captures(ctx, c, t, dir);
             sections.push_str(&format!(
                 "<div class=\"row\"><h3>{}</h3>{}</div>",
                 e(&name),
                 if files.is_empty() {
                     "<p class=\"none\">None yet.</p>".into()
                 } else {
-                    strip(&files, out, &format!("{name}: {t}"))
+                    strip(ctx, &files, out, &format!("{name}: {t}"))
                 }
             ));
         }
@@ -2227,18 +2685,18 @@ fn compare_part(s: &Spec, dir: &Path, out: &Path, store_sets: &[PanelSet]) -> (S
             e(summary_parts.join(" · "))
         ));
     }
-    if let Some(warning) = thin_competitor_warning(s, dir) {
+    if let Some(warning) = thin_competitor_warning_with_ctx(ctx, s, dir) {
         head_notes.push_str(&format!("<p class=\"note thin\">{}</p>", e(warning)));
     }
     let app_json = if mk.you {
-        let app_meta = store_meta_with_fallback(dir, &mk.app_name, &primary, &primary);
+        let app_meta = store_meta_with_fallback(ctx, dir, &mk.app_name, &primary, &primary);
         let display_name = app_meta
             .as_ref()
             .map(|(_, x)| x.name.as_str())
             .filter(|n| !n.is_empty())
             .unwrap_or(mk.app_name.as_str());
-        let app_icon =
-            resolve_app_icon(s, dir, &mk.app_name, &primary, &primary).map(|p| rel_media(out, &p));
+        let app_icon = resolve_app_icon(ctx, s, dir, &mk.app_name, &primary, &primary)
+            .map(|p| ctx.rel_media(out, &p));
         serde_json::json!({
             "slug": "me",
             "name": display_name,
@@ -2257,7 +2715,7 @@ fn compare_part(s: &Spec, dir: &Path, out: &Path, store_sets: &[PanelSet]) -> (S
                 .iter()
                 .take(3)
                 .map(|f| {
-                    let src = rel_media(out, &f.file);
+                    let src = ctx.rel_media(out, &f.file);
                     if let Some((si, total)) = f.slice {
                         serde_json::json!({ "src": src, "slice": [si, total] })
                     } else {
@@ -2313,8 +2771,7 @@ const ENTITIES: &str = "amp & lt < gt > quot \" apos ' middot · bull • ndash 
 
 /// The text of a piece of HTML that holds no tags: entities read once, white space as one space.
 fn html_text(raw: &str) -> Option<String> {
-    let text = regex::Regex::new(r"&(?:#(\d+)|#[xX]([0-9a-fA-F]+)|(\w+));")
-        .unwrap()
+    let text = HTML_ENTITY_RE
         .replace_all(raw, |m: &regex::Captures| {
             let code = match (m.get(1), m.get(2)) {
                 (Some(n), _) => n.as_str().parse().ok(),
@@ -2366,24 +2823,19 @@ fn without_app_name(title: &str, app: &str) -> Option<String> {
 /// has a `<title>` too.
 fn board_says(file: &Path, app: &str) -> (Option<String>, Option<String>) {
     let html = fs::read_to_string(file).unwrap_or_default();
-    let piece = regex::Regex::new(
-        r#"(?is)<!--.*?-->|<style\b.*?</style\s*>|<script\b.*?</script\s*>|<title\b[^>]*>(.*?)</title\s*>|(<meta\b(?:"[^"]*"|'[^']*'|[^'">])*>)|<([a-z][\w-]*)"#,
-    )
-    .unwrap();
-    let attr = |tag: &str, name: &str| {
-        let re = format!(r#"(?is)\s{name}\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))"#);
-        let found = regex::Regex::new(&re).unwrap().captures(tag)?;
+    let attr = |tag: &str, re: &Regex| {
+        let found = re.captures(tag)?;
         let value = found.iter().skip(1).flatten().next()?;
         html_text(value.as_str())
     };
     let (mut title, mut note) = (None, None);
-    for m in piece.captures_iter(&html) {
+    for m in BOARD_HEAD_RE.captures_iter(&html) {
         if let Some(t) = m.get(1) {
             title = title.or_else(|| html_text(t.as_str()));
         } else if let Some(tag) = m.get(2) {
-            let named = attr(tag.as_str(), "name");
+            let named = attr(tag.as_str(), &META_NAME_ATTR_RE);
             if note.is_none() && named.is_some_and(|n| n.eq_ignore_ascii_case("description")) {
-                note = attr(tag.as_str(), "content");
+                note = attr(tag.as_str(), &META_CONTENT_ATTR_RE);
             }
         } else if let Some(tag) = m.get(3) {
             let inside = ["html", "head", "link", "base", "noscript", "template"];
@@ -2396,14 +2848,8 @@ fn board_says(file: &Path, app: &str) -> (Option<String>, Option<String>) {
 }
 
 fn titleize(s: &str) -> String {
-    let mut x = regex::Regex::new(r"\.html?$")
-        .unwrap()
-        .replace(s, "")
-        .to_string();
-    x = regex::Regex::new(r"^\d+[-_]")
-        .unwrap()
-        .replace(&x, "")
-        .to_string();
+    let mut x = HTML_EXT_RE.replace(s, "").to_string();
+    x = LEADING_NUM_RE.replace(&x, "").to_string();
     x = x.replace(['-', '_'], " ");
     let x = x.trim();
     if x.eq_ignore_ascii_case("index") {
@@ -2456,7 +2902,7 @@ struct Names {
 }
 
 impl Names {
-    fn new(s: &Spec, dir: &Path) -> Rc<Self> {
+    fn new(ctx: &BuildCache, s: &Spec, dir: &Path) -> Rc<Self> {
         let mut names = Names {
             dir: dir.to_path_buf(),
             locales: string_list(get(s, "market.locales"))
@@ -2465,8 +2911,8 @@ impl Names {
                 .collect(),
             boards: HashMap::new(),
         };
-        for b in boards(s, dir) {
-            let at = names.folders(&b.file);
+        for b in boards_with_ctx(ctx, s, dir) {
+            let at = names.folders(ctx, &b.file);
             let known = names.boards.entry(norm_stem(&b.file)).or_default();
             known.push((at, b.file, b.w));
         }
@@ -2474,8 +2920,8 @@ impl Names {
     }
 
     /// The folders of a file as the project sees them: where the project itself lies says nothing.
-    fn folders(&self, file: &Path) -> Vec<String> {
-        let path = rel(&self.dir, file).replace('\\', "/").to_lowercase();
+    fn folders(&self, ctx: &BuildCache, file: &Path) -> Vec<String> {
+        let path = ctx.rel(&self.dir, file).replace('\\', "/").to_lowercase();
         let mut folders: Vec<_> = path
             .split('/')
             .filter(|f| !matches!(*f, "" | "." | ".."))
@@ -2540,12 +2986,12 @@ struct Captures {
 }
 
 impl Captures {
-    fn new(files: Vec<PathBuf>, names: &Rc<Names>) -> Self {
+    fn new(ctx: &BuildCache, files: Vec<PathBuf>, names: &Rc<Names>) -> Self {
         let mut by_name = HashMap::<String, Vec<_>>::new();
         for f in files {
             let name = f.file_name().unwrap_or_default().to_string_lossy();
             let entry = by_name.entry(name.to_lowercase()).or_default();
-            entry.push((names.folders(&f), f));
+            entry.push((names.folders(ctx, &f), f));
         }
         Captures {
             by_name,
@@ -2555,10 +3001,10 @@ impl Captures {
 
     /// The board's own capture: its folders fit this board, and no other board of that name as well or better. Of several,
     /// the best fit, then the shortest way; between two equals nobody guesses, and the tile says it is not rendered yet.
-    fn of(&self, board: &Path, w: u32) -> Option<&Path> {
+    fn of(&self, ctx: &BuildCache, board: &Path, w: u32) -> Option<&Path> {
         let base = board.file_name()?.to_string_lossy().to_lowercase();
         let stem = norm_stem(board);
-        let at = self.names.folders(board);
+        let at = self.names.folders(ctx, board);
         let rivals: Vec<_> = self
             .names
             .boards
@@ -2593,11 +3039,17 @@ impl Captures {
     }
 }
 
-fn render_for(file: &Path, w: u32, renders: &Captures, dir: &Path) -> (PathBuf, String, bool) {
-    if let Some(hit) = renders.of(file, w) {
+fn render_for(
+    ctx: &BuildCache,
+    file: &Path,
+    w: u32,
+    renders: &Captures,
+    dir: &Path,
+) -> (PathBuf, String, bool) {
+    if let Some(hit) = renders.of(ctx, file, w) {
         return (hit.to_path_buf(), String::new(), false);
     }
-    let mut rel = rel(dir, file).replace('\\', "/");
+    let mut rel = ctx.rel(dir, file).replace('\\', "/");
     for ext in [".html", ".htm"] {
         if rel.to_lowercase().ends_with(ext) {
             rel.truncate(rel.len() - ext.len());
@@ -2611,12 +3063,9 @@ fn render_for(file: &Path, w: u32, renders: &Captures, dir: &Path) -> (PathBuf, 
     )
 }
 
-fn rel_media(out: &Path, file: &Path) -> String {
-    url(&relative_path(out, file))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn frame_fig(
+    ctx: &BuildCache,
     file: &Path,
     title: &str,
     w: u32,
@@ -2631,21 +3080,21 @@ fn frame_fig(
     caption: Option<&str>,
     overlay: Option<&Path>,
 ) -> String {
-    let phone_target = phone_board_file(dir, file);
+    let phone_target = phone_board_file(ctx, dir, file);
     let rw = if phone_target { 390 } else { w };
     let rh = if phone_target { 844 } else { h };
-    let (rf, generated_rel, generated) = render_for(file, rw, renders, dir);
+    let (rf, generated_rel, generated) = render_for(ctx, file, rw, renders, dir);
     let src = if generated {
         url(&generated_rel)
     } else {
-        rel_media(out, &rf)
+        ctx.rel_media(out, &rf)
     };
     let phone = w < 500;
     let cls = if phone { "b" } else { "wb" };
     let name = e(title);
     let over = overlay
         .map(|ov| {
-            let r = e(rel_media(out, ov));
+            let r = e(ctx.rel_media(out, ov));
             format!("<a class=\"cap\" href=\"{r}\" target=\"_blank\"><img src=\"{r}\" loading=\"lazy\" alt=\"Now\" onerror=\"this.parentNode.remove()\"></a>")
         })
         .unwrap_or_default();
@@ -2666,7 +3115,7 @@ fn frame_fig(
     let inner = format!(
         "<div class=\"tn\"><span class=\"nc\" aria-hidden=\"true\">{name}<br>not rendered yet: appbook thumbs</span><img src=\"{}\" width=\"{rw}\" height=\"{rh}\" loading=\"lazy\" alt=\"{name}\"{img_cls} onerror=\"this.remove()\"><a href=\"{}\" target=\"_blank\" aria-label=\"Open {name}\"></a>{over}</div><figcaption>{cap}</figcaption>",
         e(src),
-        e(rel_media(out, file))
+        e(ctx.rel_media(out, file))
     );
     fig(
         cls,
@@ -2680,6 +3129,7 @@ fn frame_fig(
 
 #[allow(clippy::too_many_arguments)]
 fn shot_fig(
+    ctx: &BuildCache,
     out: &Path,
     file: &Path,
     locale: Option<&str>,
@@ -2690,7 +3140,7 @@ fn shot_fig(
     caption: Option<&str>,
     cls: Option<&str>,
 ) -> String {
-    let r = e(rel_media(out, file));
+    let r = e(ctx.rel_media(out, file));
     let class = cls
         .map(str::to_string)
         .unwrap_or_else(|| format!("s {}", if wide { "w" } else { "n" }));
@@ -2718,8 +3168,7 @@ fn capture_index(files: &[PathBuf], locales: &[String]) -> Vec<CaptureIdx> {
         .iter()
         .map(|f| {
             let stripped = strip_width(f);
-            let re = regex::Regex::new(r"^([a-z]{2}(?:-[a-z]{2})?)-(.+)$").unwrap();
-            let (raw, n) = re
+            let (raw, n) = CAPTURE_LOCALE_RE
                 .captures(&stripped)
                 .map(|c| {
                     (
@@ -2757,11 +3206,10 @@ fn capture_matches(idx: &[CaptureIdx], board: &Path) -> Vec<CaptureIdx> {
         .collect()
 }
 
-fn beside_index(s: &Spec, dir: &Path) -> HashMap<String, Vec<(PathBuf, String)>> {
+fn beside_index(ctx: &BuildCache, s: &Spec, dir: &Path) -> HashMap<String, Vec<(PathBuf, String)>> {
     let mut out = HashMap::<String, Vec<(PathBuf, String)>>::new();
     let norm = |x: &str| {
-        regex::Regex::new(r"\.html?$")
-            .unwrap()
+        HTML_EXT_RE
             .replace(&x.replace('\\', "/"), "")
             .to_lowercase()
     };
@@ -2782,7 +3230,7 @@ fn beside_index(s: &Spec, dir: &Path) -> HashMap<String, Vec<(PathBuf, String)>>
                 continue;
             };
             for (board, input) in pairs {
-                let files = scan_files(dir, Some(input), true);
+                let files = ctx.scan_files(dir, Some(input), true);
                 if files.is_empty() {
                     continue;
                 }
@@ -2853,17 +3301,27 @@ struct SectionPack {
     sc: Mapping,
     rows: BTreeMap<String, RowPack>,
     steps: Vec<StepPack>,
-    renders: Captures,
-    now: Vec<CaptureIdx>,
+    renders: Rc<Captures>,
+    now: Rc<Vec<CaptureIdx>>,
 }
 
-fn section_boards(s: &Spec, dir: &Path, book: &Mapping, names: &Rc<Names>) -> Vec<SectionPack> {
+fn section_boards(
+    ctx: &BuildCache,
+    s: &Spec,
+    dir: &Path,
+    book: &Mapping,
+    names: &Rc<Names>,
+    shared_renders: Option<&Rc<Captures>>,
+) -> Vec<SectionPack> {
     let locales = string_list(get(s, "market.locales"));
     let dflt = first_locale(s);
+    let app = opt_string(get(s, "app.name")).unwrap_or_default();
     let superseded: HashSet<String> = listify(book.get(yaml_key("superseded")))
         .into_iter()
         .map(|x| x.to_lowercase())
         .collect();
+    let mut default_renders: Option<Rc<Captures>> = shared_renders.cloned();
+    let mut default_now: Option<Rc<Vec<CaptureIdx>>> = None;
     let mut out = Vec::new();
     for scv in book
         .get(yaml_key("sections"))
@@ -2899,13 +3357,14 @@ fn section_boards(s: &Spec, dir: &Path, book: &Mapping, names: &Rc<Names>) -> Ve
             .into_iter()
             .enumerate()
         {
-            let files = scan_files(dir, step_boards(&st), false)
+            let files = ctx
+                .scan_files(dir, step_boards(&st), false)
                 .into_iter()
                 .filter(|f| html_file(f))
                 .collect::<Vec<_>>();
             let key = files
                 .first()
-                .map(|f| logical_key(dir, f, &locales))
+                .map(|f| logical_key(ctx, dir, f, &locales))
                 .unwrap_or_default();
             let say = |field| opt_string(st.is_mapping().then(|| prop(Some(&st), field)).flatten());
             steps.push(StepPack {
@@ -2916,7 +3375,7 @@ fn section_boards(s: &Spec, dir: &Path, book: &Mapping, names: &Rc<Names>) -> Ve
                 key,
             });
         }
-        let mut files = scan_files(dir, sc.get(yaml_key("boards")), false);
+        let mut files = ctx.scan_files(dir, sc.get(yaml_key("boards")), false);
         for st in &steps {
             files.extend(st.files.clone());
         }
@@ -2927,7 +3386,7 @@ fn section_boards(s: &Spec, dir: &Path, book: &Mapping, names: &Rc<Names>) -> Ve
             .into_iter()
             .filter(|f| html_file(f) && !flow_files.contains(f))
         {
-            let key = logical_key(dir, &f, &locales);
+            let key = logical_key(ctx, dir, &f, &locales);
             let base = key.rsplit('/').next().unwrap_or(&key).to_lowercase();
             if superseded.contains(&base) || superseded.contains(&key.to_lowercase()) {
                 continue;
@@ -2947,7 +3406,6 @@ fn section_boards(s: &Spec, dir: &Path, book: &Mapping, names: &Rc<Names>) -> Ve
                 });
         }
         // a title that several rows share names none of them: the file name does
-        let app = opt_string(get(s, "app.name")).unwrap_or_default();
         let mut used = HashMap::<String, usize>::new();
         let said: Vec<_> = rows
             .values()
@@ -2955,7 +3413,7 @@ fn section_boards(s: &Spec, dir: &Path, book: &Mapping, names: &Rc<Names>) -> Ve
                 let own = row.boards.iter().find(|b| b.locale == dflt);
                 let says = own
                     .or(row.boards.first())
-                    .map(|b| board_says(&b.file, &app))
+                    .map(|b| ctx.board_says(&b.file, &app))
                     .unwrap_or_default();
                 if let Some(t) = &says.0 {
                     *used.entry(t.to_lowercase()).or_default() += 1;
@@ -2969,27 +3427,40 @@ fn section_boards(s: &Spec, dir: &Path, book: &Mapping, names: &Rc<Names>) -> Ve
                 row.title = t;
             }
         }
-        let renders = Captures::new(
-            scan_files(
-                dir,
-                sc.get(yaml_key("shots"))
-                    .or_else(|| book.get(yaml_key("shots"))),
-                true,
-            ),
-            names,
-        );
-        let now_files = scan_files(
-            dir,
-            sc.get(yaml_key("now"))
-                .or_else(|| book.get(yaml_key("now"))),
-            true,
-        );
+        let renders = if let Some(sc_shots) = sc.get(yaml_key("shots")) {
+            Rc::new(Captures::new(
+                ctx,
+                ctx.scan_files(dir, Some(sc_shots), true),
+                names,
+            ))
+        } else {
+            default_renders
+                .get_or_insert_with(|| {
+                    Rc::new(Captures::new(
+                        ctx,
+                        ctx.scan_files(dir, book.get(yaml_key("shots")), true),
+                        names,
+                    ))
+                })
+                .clone()
+        };
+        let now = if let Some(sc_now) = sc.get(yaml_key("now")) {
+            let now_files = ctx.scan_files(dir, Some(sc_now), true);
+            Rc::new(capture_index(&now_files, &locales))
+        } else {
+            default_now
+                .get_or_insert_with(|| {
+                    let now_files = ctx.scan_files(dir, book.get(yaml_key("now")), true);
+                    Rc::new(capture_index(&now_files, &locales))
+                })
+                .clone()
+        };
         out.push(SectionPack {
             sc,
             rows,
             steps,
             renders,
-            now: capture_index(&now_files, &locales),
+            now,
         });
     }
     out
@@ -2997,6 +3468,7 @@ fn section_boards(s: &Spec, dir: &Path, book: &Mapping, names: &Rc<Names>) -> Ve
 
 #[allow(clippy::too_many_arguments)]
 fn render_section_rows(
+    ctx: &BuildCache,
     s: &Spec,
     dir: &Path,
     out: &Path,
@@ -3070,6 +3542,7 @@ fn render_section_rows(
                     None
                 };
                 fs.push_str(&frame_fig(
+                    ctx,
                     &b.file,
                     &titleize(key.rsplit('/').next().unwrap_or(key)),
                     w,
@@ -3088,6 +3561,7 @@ fn render_section_rows(
                     for x in caps.iter().filter(|x| Some(&x.f) != over.as_ref()) {
                         let loc = x.loc.clone().unwrap_or_else(|| dflt.clone());
                         fs.push_str(&shot_fig(
+                            ctx,
                             out,
                             &x.f,
                             Some(&loc),
@@ -3105,6 +3579,7 @@ fn render_section_rows(
                     }
                     for (file, caption) in beside_for(beside, key) {
                         fs.push_str(&shot_fig(
+                            ctx,
                             out,
                             &file,
                             None,
@@ -3143,20 +3618,30 @@ fn section_note(sc: &Mapping) -> String {
         .unwrap_or_default()
 }
 
-fn board_rows(s: &Spec, dir: &Path, out: &Path, book: &Mapping, prefix: &str) -> String {
+fn board_rows(
+    ctx: &BuildCache,
+    s: &Spec,
+    dir: &Path,
+    out: &Path,
+    book: &Mapping,
+    prefix: &str,
+) -> String {
+    let names = ctx.names(s, dir);
     // gathered once: a flow shows many boards of one folder of captures
     let flow_captures = if book.contains_key(yaml_key("flows")) {
-        scan_files(dir, book.get(yaml_key("shots")), true)
+        Some(Rc::new(Captures::new(
+            ctx,
+            ctx.scan_files(dir, book.get(yaml_key("shots")), true),
+            &names,
+        )))
     } else {
-        vec![]
+        None
     };
-    let names = Names::new(s, dir);
-    let flow_captures = Captures::new(flow_captures, &names);
     let dflt = first_locale(s);
-    let beside = beside_index(s, dir);
-    let secs = section_boards(s, dir, book, &names);
+    let beside = ctx.beside(s, dir);
+    let secs = section_boards(ctx, s, dir, book, &names, flow_captures.as_ref());
     let media = if prefix == "d" {
-        desktop_images(s, dir, Some(out))
+        desktop_images_with_ctx(ctx, s, dir, Some(out))
     } else {
         vec![]
     };
@@ -3165,14 +3650,14 @@ fn board_rows(s: &Spec, dir: &Path, out: &Path, book: &Mapping, prefix: &str) ->
         .map(|pack| {
             let section = opt_string(pack.sc.get(yaml_key("section"))).unwrap_or_else(|| "Section".into());
             let id = format!("{prefix}-{}", file_slug(&section));
-            let rs = render_section_rows(s, dir, out, &pack.sc, &pack.rows, &pack.steps, &pack.renders, &pack.now, &beside, prefix, false);
+            let rs = render_section_rows(ctx, s, dir, out, &pack.sc, &pack.rows, &pack.steps, &pack.renders, &pack.now, &beside, prefix, false);
             let mut images = String::new();
             for x in media.iter().filter(|x| x.section == section) {
                 let stem = x.name.rsplit_once('.').map(|x| x.0).unwrap_or(&x.name);
                 images.push_str(&format!(
                     "<div class=\"row\"><h3>{}</h3><div class=\"fs\">{}</div></div>",
                     e(titleize(stem)),
-                    shot_fig(out, &x.file, None, "board", None, &format!("desktop-image-{}", x.file.display()), true, Some(&x.name), None)
+                    shot_fig(ctx, out, &x.file, None, "board", None, &format!("desktop-image-{}", x.file.display()), true, Some(&x.name), None)
                 ));
             }
             let grid = if !rs.is_empty() || !images.is_empty() { format!("<div class=\"grp\">{rs}{images}</div>") } else { String::new() };
@@ -3210,7 +3695,7 @@ fn board_rows(s: &Spec, dir: &Path, out: &Path, book: &Mapping, prefix: &str) ->
                                 .filter(|f| f.exists())
                                 .map(|f| {
                                     let is_phone = prefix == "m";
-                                    frame_fig(&f, &titleize(f.file_stem().and_then(|x| x.to_str()).unwrap_or("")), if is_phone { 390 } else { 1280 }, if is_phone { 844 } else { 800 }, &flow_captures, dir, out, &dflt, &["board"], &logical_key(dir, &f, std::slice::from_ref(&dflt)), None, None, None)
+                                    frame_fig(ctx, &f, &titleize(f.file_stem().and_then(|x| x.to_str()).unwrap_or("")), if is_phone { 390 } else { 1280 }, if is_phone { 844 } else { 800 }, flow_captures.as_deref().unwrap(), dir, out, &dflt, &["board"], &logical_key(ctx, dir, &f, std::slice::from_ref(&dflt)), None, None, None)
                                 })
                                 .join("<span class=\"arr\">→</span>");
                             format!(
@@ -3247,7 +3732,12 @@ pub struct DesktopImage {
     pub remote: Option<String>,
 }
 
-pub fn desktop_images(s: &Spec, dir: &Path, out: Option<&Path>) -> Vec<DesktopImage> {
+fn desktop_images_with_ctx(
+    ctx: &BuildCache,
+    s: &Spec,
+    dir: &Path,
+    out: Option<&Path>,
+) -> Vec<DesktopImage> {
     let out = out.map(Path::to_path_buf).unwrap_or_else(|| book_dir(dir));
     let mut found = Vec::new();
     let mut remote_names = HashMap::<String, String>::new();
@@ -3311,7 +3801,8 @@ pub fn desktop_images(s: &Spec, dir: &Path, out: Option<&Path>) -> Vec<DesktopIm
                         name,
                     });
                 } else {
-                    for file in scan_files(dir, Some(&Value::String(raw)), true)
+                    for file in ctx
+                        .scan_files(dir, Some(&Value::String(raw)), true)
                         .into_iter()
                         .filter(|f| {
                             f.extension()
@@ -3348,6 +3839,11 @@ pub fn desktop_images(s: &Spec, dir: &Path, out: Option<&Path>) -> Vec<DesktopIm
         .collect()
 }
 
+pub fn desktop_images(s: &Spec, dir: &Path, out: Option<&Path>) -> Vec<DesktopImage> {
+    let ctx = BuildCache::new();
+    desktop_images_with_ctx(&ctx, s, dir, out)
+}
+
 fn urlencoding_decode(x: &str) -> String {
     let mut out = Vec::new();
     let bytes = x.as_bytes();
@@ -3366,12 +3862,12 @@ fn urlencoding_decode(x: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-fn landing_part(s: &Spec, dir: &Path, out: &Path, landing: &Mapping) -> String {
+fn landing_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, landing: &Mapping) -> String {
     let locales = string_list(get(s, "market.locales"));
     let dflt = first_locale(s);
-    let mut files = scan_files(dir, landing.get(yaml_key("shots")), true);
+    let mut files = ctx.scan_files(dir, landing.get(yaml_key("shots")), true);
     if files.is_empty() && landing.get(yaml_key("url")).is_some() {
-        files = tree(&out.join("shots").join("landing"), true);
+        files = (*ctx.tree(&out.join("shots").join("landing"), true)).clone();
     }
     #[derive(Default)]
     struct Group {
@@ -3379,14 +3875,12 @@ fn landing_part(s: &Spec, dir: &Path, out: &Path, landing: &Mapping) -> String {
         files: Vec<(PathBuf, u32, String)>,
     }
     let mut groups = BTreeMap::<String, Group>::new();
-    let width_re = regex::Regex::new(r"-(\d+)\.[^.]+$").unwrap();
-    let size_re = regex::Regex::new(r"-(?:390|1280|1440)$").unwrap();
     for f in files {
-        let w = width_re
+        let w = WIDTH_SUFFIX_RE
             .captures(f.file_name().and_then(|x| x.to_str()).unwrap_or_default())
             .and_then(|c| c.get(1).unwrap().as_str().parse::<u32>().ok())
             .unwrap_or(1280);
-        let relpath = rel(dir, &f).replace('\\', "/");
+        let relpath = ctx.rel(dir, &f).replace('\\', "/");
         let mut parts: Vec<&str> = relpath.split('/').collect();
         let at = parts
             .iter()
@@ -3407,7 +3901,7 @@ fn landing_part(s: &Spec, dir: &Path, out: &Path, landing: &Mapping) -> String {
         if let Some(pos) = logical.rfind('.') {
             logical.truncate(pos);
         }
-        logical = size_re.replace(&logical, "").to_string();
+        logical = SIZE_SUFFIX_RE.replace(&logical, "").to_string();
         let generated = logical.starts_with("book/shots/landing/");
         let label = if generated {
             logical
@@ -3438,7 +3932,7 @@ fn landing_part(s: &Spec, dir: &Path, out: &Path, landing: &Mapping) -> String {
                 .map(|(f, w, loc)| {
                     let wide = *w > 500;
                     let (bw, bh) = if wide { (448, 280) } else { (179, 388) };
-                    let r = e(rel_media(out, f));
+                    let r = e(ctx.rel_media(out, f));
                     let key = format!("{}#{}", strip_width(f), w);
                     fig(
                         "lv",
@@ -3453,10 +3947,11 @@ fn landing_part(s: &Spec, dir: &Path, out: &Path, landing: &Mapping) -> String {
             format!("<div class=\"row prow\"><h3>{}</h3><div class=\"fs\">{fs}</div></div>", e(&g.title))
         })
         .join("");
-    let assets = scan_files(dir, landing.get(yaml_key("assets")), true)
+    let assets = ctx
+        .scan_files(dir, landing.get(yaml_key("assets")), true)
         .iter()
         .map(|f| {
-            let r = e(rel_media(out, f));
+            let r = e(ctx.rel_media(out, f));
             let name = f.file_name().and_then(|x| x.to_str()).unwrap_or("");
             fig("lv", "*", "live", &["live"], &format!("landing-asset-{name}"), format!("<div class=\"tn\" style=\"padding:22px;display:flex;align-items:center;justify-content:center;min-width:120px;min-height:90px\"><img src=\"{r}\" style=\"max-width:180px;max-height:120px\" loading=\"lazy\" alt=\"{}\"><a href=\"{r}\" target=\"_blank\" aria-label=\"Open {}\"></a></div><figcaption>{}</figcaption>", e(name), e(name), e(name)))
         })
@@ -3468,7 +3963,7 @@ fn landing_part(s: &Spec, dir: &Path, out: &Path, landing: &Mapping) -> String {
     )
 }
 
-fn web_map_part(s: &Spec, dir: &Path, out: &Path, web: &Mapping) -> String {
+fn web_map_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, web: &Mapping) -> String {
     let maprel = opt_string(web.get(yaml_key("map"))).unwrap_or_default();
     let map_path = dir.join(&maprel);
     if !map_path.exists() {
@@ -3490,9 +3985,13 @@ fn web_map_part(s: &Spec, dir: &Path, out: &Path, web: &Mapping) -> String {
     let base = opt_string(web.get(yaml_key("base")))
         .map(|b| dir.join(b))
         .unwrap_or_else(|| map_path.parent().unwrap_or(dir).to_path_buf());
-    let names = Names::new(s, dir);
-    let renders = Captures::new(scan_files(dir, web.get(yaml_key("shots")), true), &names);
-    let now_files = scan_files(dir, web.get(yaml_key("now")), true);
+    let names = ctx.names(s, dir);
+    let renders = Rc::new(Captures::new(
+        ctx,
+        ctx.scan_files(dir, web.get(yaml_key("shots")), true),
+        &names,
+    ));
+    let now_files = ctx.scan_files(dir, web.get(yaml_key("now")), true);
     let now_by_name: HashMap<String, PathBuf> = now_files
         .iter()
         .map(|f| {
@@ -3552,7 +4051,12 @@ fn web_map_part(s: &Spec, dir: &Path, out: &Path, web: &Mapping) -> String {
         m.insert(yaml_key("section"), Value::String("Other".into()));
         sections.push(m);
     }
-    let beside = beside_index(s, dir);
+    let beside = ctx.beside(s, dir);
+    let lower_locales: Vec<String> = string_list(get(s, "market.locales"))
+        .iter()
+        .map(|x| x.to_lowercase())
+        .collect();
+    let dflt = first_locale(s);
     let body = sections
         .iter()
         .map(|sc| {
@@ -3569,8 +4073,8 @@ fn web_map_part(s: &Spec, dir: &Path, out: &Path, web: &Mapping) -> String {
             if sc.get(yaml_key("steps")).is_some() {
                 let mut onebook = web.clone();
                 onebook.insert(yaml_key("sections"), Value::Sequence(vec![Value::Mapping(sc.clone())]));
-                if let Some(pack) = section_boards(s, dir, &onebook, &names).into_iter().next() {
-                    step_rs = render_section_rows(s, dir, out, &pack.sc, &pack.rows, &pack.steps, &pack.renders, &pack.now, &beside, "w", true);
+                if let Some(pack) = section_boards(ctx, s, dir, &onebook, &names, Some(&renders)).into_iter().next() {
+                    step_rs = render_section_rows(ctx, s, dir, out, &pack.sc, &pack.rows, &pack.steps, &pack.renders, &pack.now, &beside, "w", true);
                 }
             }
             let rs = mine
@@ -3581,22 +4085,22 @@ fn web_map_part(s: &Spec, dir: &Path, out: &Path, web: &Mapping) -> String {
                     let narrow = width <= 500;
                     let target = m.get("target").and_then(|x| x.as_str()).map(|x| base.join(x));
                     let target_exists = target.as_ref().map(|x| x.exists()).unwrap_or(false);
-                    let key_base = target.as_ref().map(|t| logical_key(&base, t, &string_list(get(s, "market.locales")).iter().map(|x| x.to_lowercase()).collect::<Vec<_>>())).unwrap_or_else(|| if now.is_empty() { "missing".into() } else { now.to_string() });
+                    let key_base = target.as_ref().map(|t| logical_key(ctx, &base, t, &lower_locales)).unwrap_or_else(|| if now.is_empty() { "missing".into() } else { now.to_string() });
                     let nf = if now.is_empty() { None } else { now_by_name.get(&now.rsplit('/').next().unwrap_or(now).to_lowercase()).or_else(|| now_by_name.get(&now.rsplit('/').next().unwrap_or(now).replace(".png", ".jpg").to_lowercase())).cloned() };
                     let nowfig = if !now.is_empty() {
                         if target_exists {
-                            let html = frame_fig(target.as_ref().unwrap(), "Now", if narrow { 390 } else { 1280 }, if narrow { 844 } else { 800 }, &renders, dir, out, &first_locale(s), &["live", "board"], &format!("{key_base}#{width}#now"), Some("Now"), None, nf.as_deref());
+                            let html = frame_fig(ctx, target.as_ref().unwrap(), "Now", if narrow { 390 } else { 1280 }, if narrow { 844 } else { 800 }, &renders, dir, out, &dflt, &["live", "board"], &format!("{key_base}#{width}#now"), Some("Now"), None, nf.as_deref());
                             html.replacen("<figure class=\"", "<figure class=\"c ", 1)
                         } else if let Some(nf) = nf {
-                            shot_fig(out, &nf, Some(&first_locale(s)), "live", None, &format!("{key_base}#{width}#now"), !narrow, Some("Now"), Some(&format!("s {} pair", if narrow { "n" } else { "w" })))
+                            shot_fig(ctx, out, &nf, Some(&dflt), "live", None, &format!("{key_base}#{width}#now"), !narrow, Some("Now"), Some(&format!("s {} pair", if narrow { "n" } else { "w" })))
                         } else {
-                            fig(&format!("s {} pair", if narrow { "n" } else { "w" }), &first_locale(s), "live", &["live"], &format!("{key_base}#{width}#now"), "<div class=\"sh none\">Not captured here</div><figcaption><b>Now</b></figcaption>".into())
+                            fig(&format!("s {} pair", if narrow { "n" } else { "w" }), &dflt, "live", &["live"], &format!("{key_base}#{width}#now"), "<div class=\"sh none\">Not captured here</div><figcaption><b>Now</b></figcaption>".into())
                         }
                     } else {
-                        fig(&format!("s {} pair", if narrow { "n" } else { "w" }), &first_locale(s), "live", &["live"], &format!("{key_base}#{width}#now"), "<div class=\"sh none\">Not on the web yet</div><figcaption><b>Now</b></figcaption>".into())
+                        fig(&format!("s {} pair", if narrow { "n" } else { "w" }), &dflt, "live", &["live"], &format!("{key_base}#{width}#now"), "<div class=\"sh none\">Not on the web yet</div><figcaption><b>Now</b></figcaption>".into())
                     };
                     let targetfig = if target_exists {
-                        frame_fig(target.as_ref().unwrap(), "Target", if narrow { 390 } else { 1280 }, if narrow { 844 } else { 800 }, &renders, dir, out, &first_locale(s), &["board"], &format!("{key_base}#{width}#target"), Some("Target"), None, None)
+                        frame_fig(ctx, target.as_ref().unwrap(), "Target", if narrow { 390 } else { 1280 }, if narrow { 844 } else { 800 }, &renders, dir, out, &dflt, &["board"], &format!("{key_base}#{width}#target"), Some("Target"), None, None)
                     } else {
                         String::new()
                     };
@@ -3651,19 +4155,21 @@ fn locale_label(loc: &str) -> String {
 }
 
 fn store_part(
+    ctx: &BuildCache,
     s: &Spec,
     dir: &Path,
     out: &Path,
     store: &Mapping,
     allow_compare: bool,
 ) -> (String, Vec<PanelSet>) {
-    let play_files = scan_files(dir, store.get(yaml_key("play")), true);
+    let play_files = ctx.scan_files(dir, store.get(yaml_key("play")), true);
     let play = if !play_files.is_empty() {
         format!(
             "<h2 class=\"g\" id=\"as-play\">Google Play</h2><div class=\"asc\">{}</div>",
             play_files
                 .iter()
                 .map(|f| shot_fig(
+                    ctx,
                     out,
                     f,
                     None,
@@ -3713,8 +4219,6 @@ fn store_part(
     }
     let mut panel_sets = Vec::new();
     let mut secs = String::new();
-    let flat_glob_re = regex::Regex::new(r"(?:^|[\\/])\*\.(jpe?g|png|webp)$").unwrap();
-    let flat_ext_re = regex::Regex::new(r"\*\.(jpe?g|png|webp)$").unwrap();
     for loc in &locales {
         let d = dir_name(loc);
         let pattern = dir.join(
@@ -3722,15 +4226,15 @@ fn store_part(
                 .unwrap_or_default()
                 .replace("{locale}", &d),
         );
-        let mut files = scan_files(
+        let mut files = ctx.scan_files(
             dir,
             Some(&Value::String(pattern.to_string_lossy().to_string())),
             true,
         );
         let patstr = pattern.to_string_lossy().to_string();
-        if flat_glob_re.is_match(&patstr) {
-            let alt = flat_ext_re.replace(&patstr, "**/*.jpg").to_string();
-            files.extend(scan_files(dir, Some(&Value::String(alt)), true));
+        if FLAT_GLOB_RE.is_match(&patstr) {
+            let alt = FLAT_EXT_RE.replace(&patstr, "**/*.jpg").to_string();
+            files.extend(ctx.scan_files(dir, Some(&Value::String(alt)), true));
             files.sort();
             files.dedup();
         }
@@ -3746,7 +4250,7 @@ fn store_part(
         let tiles = files
             .iter()
             .map(|f| {
-                let r = e(rel_media(out, f));
+                let r = e(ctx.rel_media(out, f));
                 let fs = f.to_string_lossy().replace('\\', "/");
                 let key = if fs.starts_with(&base) {
                     fs[base.len()..].to_string()
@@ -3823,12 +4327,12 @@ fn store_part(
     (nav + &play + &secs, panel_sets)
 }
 
-fn reference_part(s: &Spec, dir: &Path, out: &Path) -> String {
+fn reference_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path) -> String {
     let keys = ["landing", "store", "onboarding", "product"];
     struct Comp {
         c: Value,
-        groups: HashMap<&'static str, Vec<PathBuf>>,
-        generated: Vec<PathBuf>,
+        groups: HashMap<&'static str, Rc<Vec<PathBuf>>>,
+        generated: Rc<Vec<PathBuf>>,
         count: usize,
     }
     let mut comps = Vec::new();
@@ -3850,11 +4354,13 @@ fn reference_part(s: &Spec, dir: &Path, out: &Path) -> String {
             }
             groups.insert(
                 key,
-                folder.map(|d| tree(&dir.join(d), true)).unwrap_or_default(),
+                folder
+                    .map(|d| ctx.tree(&dir.join(d), true))
+                    .unwrap_or_else(|| Rc::new(vec![])),
             );
         }
         let name = opt_string(prop(Some(&c), "name")).unwrap_or_default();
-        let generated = tree(
+        let generated = ctx.tree(
             &out.join("shots")
                 .join("reference")
                 .join(if slug(&name).is_empty() {
@@ -3887,31 +4393,31 @@ fn reference_part(s: &Spec, dir: &Path, out: &Path) -> String {
             let name = opt_string(prop(Some(c), "name")).unwrap_or_default();
             let cid = format!("r-{}", file_slug(&name));
             let strip_html = |files: &[PathBuf], wide: bool| {
-                format!("<div class=\"fs\">{}</div>", files.iter().map(|f| shot_fig(out, f, None, "ref", None, &format!("{cid}-{}", rel(dir, f)), wide, Some(&name), None)).join(""))
+                format!("<div class=\"fs\">{}</div>", files.iter().map(|f| shot_fig(ctx, out, f, None, "ref", None, &format!("{cid}-{}", ctx.rel(dir, f)), wide, Some(&name), None)).join(""))
             };
             let base = out.join("shots").join("reference").join(if slug(&name).is_empty() { "competitor".into() } else { slug(&name) });
             let urlstrip = format!("<div class=\"fs\">{}</div>", comp.generated
                 .iter()
                 .map(|f| {
-                    let w = regex::Regex::new(r"-(\d+)\.[^.]+$").ok().and_then(|re| re.captures(f.file_name().and_then(|x| x.to_str()).unwrap_or_default())).and_then(|c| c.get(1).unwrap().as_str().parse::<u32>().ok()).unwrap_or(0);
-                    let mut page = relative_path(&base, f);
+                    let w = WIDTH_SUFFIX_RE.captures(f.file_name().and_then(|x| x.to_str()).unwrap_or_default()).and_then(|c| c.get(1).unwrap().as_str().parse::<u32>().ok()).unwrap_or(0);
+                    let mut page = ctx.relative_path(&base, f);
                     if let Some(pos) = page.rfind('.') { page.truncate(pos); }
-                    page = regex::Regex::new(r"-(?:390|1280|1440)$").unwrap().replace(&page, "").to_string();
+                    page = SIZE_SUFFIX_RE.replace(&page, "").to_string();
                     let decoded = urlencoding_decode(&page);
                     let page = if decoded == "home" { "Home".into() } else { decoded };
                     let caption = format!("{}{}", page, if w > 0 { format!(" · {w} px") } else { String::new() });
-                    shot_fig(out, f, None, "ref", None, &format!("{cid}-{}", rel(dir, f)), true, Some(&caption), None)
+                    shot_fig(ctx, out, f, None, "ref", None, &format!("{cid}-{}", ctx.rel(dir, f)), true, Some(&caption), None)
                 })
                 .join(""));
-            let landing_files = comp.groups.get("landing").cloned().unwrap_or_default();
+            let landing_files = comp.groups.get("landing").map(|x| x.as_slice()).unwrap_or(&[]);
             let landing = if !landing_files.is_empty() || !comp.generated.is_empty() {
-                format!("<h3 class=\"rs\" id=\"{cid}-landing\">Landing</h3>{}{}", if landing_files.is_empty() { String::new() } else { strip_html(&landing_files, true) }, if comp.generated.is_empty() { String::new() } else { urlstrip })
+                format!("<h3 class=\"rs\" id=\"{cid}-landing\">Landing</h3>{}{}", if landing_files.is_empty() { String::new() } else { strip_html(landing_files, true) }, if comp.generated.is_empty() { String::new() } else { urlstrip })
             } else { String::new() };
-            let store_files = comp.groups.get("store").cloned().unwrap_or_default();
-            let store = if store_files.is_empty() { String::new() } else { format!("<h3 class=\"rs\" id=\"{cid}-store\">App Store</h3><div class=\"row\"><h4>Listing screenshots</h4>{}</div>", strip_html(&store_files, false)) };
-            let onboarding = comp.groups.get("onboarding").cloned().unwrap_or_default();
-            let product = comp.groups.get("product").cloned().unwrap_or_default();
-            let app = format!("{}{}", if onboarding.is_empty() { String::new() } else { format!("<h4 class=\"sub\">Onboarding</h4><div class=\"row\">{}</div>", strip_html(&onboarding, false)) }, if product.is_empty() { String::new() } else { format!("<h4 class=\"sub\">In the app</h4><div class=\"row\">{}</div>", strip_html(&product, false)) });
+            let store_files = comp.groups.get("store").map(|x| x.as_slice()).unwrap_or(&[]);
+            let store = if store_files.is_empty() { String::new() } else { format!("<h3 class=\"rs\" id=\"{cid}-store\">App Store</h3><div class=\"row\"><h4>Listing screenshots</h4>{}</div>", strip_html(store_files, false)) };
+            let onboarding = comp.groups.get("onboarding").map(|x| x.as_slice()).unwrap_or(&[]);
+            let product = comp.groups.get("product").map(|x| x.as_slice()).unwrap_or(&[]);
+            let app = format!("{}{}", if onboarding.is_empty() { String::new() } else { format!("<h4 class=\"sub\">Onboarding</h4><div class=\"row\">{}</div>", strip_html(onboarding, false)) }, if product.is_empty() { String::new() } else { format!("<h4 class=\"sub\">In the app</h4><div class=\"row\">{}</div>", strip_html(product, false)) });
             format!("<h2 class=\"g\" id=\"{cid}\">{}</h2>{landing}{store}{}", e(name), if app.is_empty() { String::new() } else { format!("<h3 class=\"rs\" id=\"{cid}-app\">Application</h3>{app}") })
         })
         .join("");
@@ -4059,11 +4565,7 @@ details.c>summary{list-style:none;cursor:pointer;display:flex;align-items:baseli
 fn design_css(s: &Spec) -> String {
     let colors: Vec<String> = string_list(get(s, "direction.colours"))
         .into_iter()
-        .filter(|x| {
-            regex::Regex::new(r"^#[0-9a-fA-F]{3,8}$")
-                .unwrap()
-                .is_match(x.trim())
-        })
+        .filter(|x| HEX_COLOR_RE.is_match(x.trim()))
         .map(|x| x.trim().to_string())
         .collect();
     let bg = colors.first().map(String::as_str).unwrap_or("#FFFFFF");
@@ -4099,15 +4601,19 @@ fn design_filters(panes: &[String], s: &Spec) -> String {
         )
     };
     let declared = string_list(get(s, "market.locales"));
-    let re = regex::Regex::new(r#"data-l="([^"]+)""#).unwrap();
+    let mut found_order = Vec::<String>::new();
+    let mut found_set = HashSet::<String>::new();
+    for c in DATA_L_RE.captures_iter(&all) {
+        if let Some(m) = c.get(1) {
+            let v = m.as_str();
+            if found_set.insert(v.to_string()) {
+                found_order.push(v.to_string());
+            }
+        }
+    }
     let mut locs = Vec::<String>::new();
-    for x in declared.iter().chain(
-        re.captures_iter(&all)
-            .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
-            .collect::<Vec<_>>()
-            .iter(),
-    ) {
-        if x != "*" && !locs.contains(x) && has("l", x) {
+    for x in declared.iter().chain(found_order.iter()) {
+        if x != "*" && !locs.contains(x) && found_set.contains(x) {
             locs.push(x.clone());
         }
     }
@@ -4131,7 +4637,7 @@ fn design_filters(panes: &[String], s: &Spec) -> String {
     format!("<div class=\"f\" data-fb=\"loc\"><span>Locale</span>{lhtml}</div><div class=\"f\" data-fb=\"type\"><span>Design type</span>{khtml}</div>")
 }
 
-pub fn design_book(s: &Spec, dir: &Path) -> String {
+fn design_book_with_cache(s: &Spec, dir: &Path, ctx: &BuildCache) -> String {
     let out = book_dir(dir);
     let detection = detect(s, dir);
     let picked: HashSet<&str> = detection.parts.iter().map(String::as_str).collect();
@@ -4216,7 +4722,7 @@ pub fn design_book(s: &Spec, dir: &Path) -> String {
         panes.insert(
             "landing",
             if has_landing_content {
-                landing_part(s, dir, &out, landing.unwrap())
+                landing_part(ctx, s, dir, &out, landing.unwrap())
             } else {
                 empty_part("landing", "Landing")
             },
@@ -4226,7 +4732,7 @@ pub fn design_book(s: &Spec, dir: &Path) -> String {
         panes.insert(
             "mobile",
             if has_mobile_content {
-                board_rows(s, dir, &out, mobile_book.as_ref().unwrap(), "m")
+                board_rows(ctx, s, dir, &out, mobile_book.as_ref().unwrap(), "m")
             } else {
                 empty_part("mobile", "Mobile app")
             },
@@ -4237,9 +4743,9 @@ pub fn design_book(s: &Spec, dir: &Path) -> String {
             "web",
             if has_web_content {
                 if web.unwrap().get(yaml_key("map")).is_some() {
-                    web_map_part(s, dir, &out, web.unwrap())
+                    web_map_part(ctx, s, dir, &out, web.unwrap())
                 } else {
-                    board_rows(s, dir, &out, web.unwrap(), "w")
+                    board_rows(ctx, s, dir, &out, web.unwrap(), "w")
                 }
             } else {
                 empty_part("web", "Web application")
@@ -4250,7 +4756,7 @@ pub fn design_book(s: &Spec, dir: &Path) -> String {
         panes.insert(
             "desktop",
             if has_desktop_content {
-                board_rows(s, dir, &out, desktop.unwrap(), "d")
+                board_rows(ctx, s, dir, &out, desktop.unwrap(), "d")
             } else {
                 empty_part("desktop", "Desktop app")
             },
@@ -4260,7 +4766,7 @@ pub fn design_book(s: &Spec, dir: &Path) -> String {
     let mut store_panel_sets = Vec::new();
     if has_store {
         let store_html = if has_store_content {
-            let (html, sets) = store_part(s, dir, &out, store.unwrap(), has_compare);
+            let (html, sets) = store_part(ctx, s, dir, &out, store.unwrap(), has_compare);
             store_panel_sets = sets;
             html
         } else {
@@ -4270,7 +4776,7 @@ pub fn design_book(s: &Spec, dir: &Path) -> String {
     }
     let mut cmp_data_json = String::new();
     if has_compare {
-        let (compare_html, json) = compare_part(s, dir, &out, &store_panel_sets);
+        let (compare_html, json) = compare_part(ctx, s, dir, &out, &store_panel_sets);
         panes.insert("compare", compare_html);
         cmp_data_json = json;
     }
@@ -4278,7 +4784,7 @@ pub fn design_book(s: &Spec, dir: &Path) -> String {
         panes.insert(
             "reference",
             if reference.is_some() {
-                reference_part(s, dir, &out)
+                reference_part(ctx, s, dir, &out)
             } else {
                 empty_part("reference", "Reference")
             },
@@ -4323,7 +4829,7 @@ pub fn design_book(s: &Spec, dir: &Path) -> String {
         if http_url(x) {
             x.to_string()
         } else {
-            href(&relative_path(&out, &dir.join(x)))
+            href(&ctx.relative_path(&out, &dir.join(x)))
         }
     };
     let links = match links_in {
@@ -4365,7 +4871,7 @@ pub fn design_book(s: &Spec, dir: &Path) -> String {
                     opt_string(prop(Some(&input), "file"))
                 };
                 file.into_iter()
-                    .flat_map(|f| scan_files(dir, Some(&Value::String(f)), true))
+                    .flat_map(|f| ctx.scan_files(dir, Some(&Value::String(f)), true))
                     .map(|f| {
                         let label = opt_string(prop(Some(&input), "label")).unwrap_or_else(|| {
                             let base = f.file_name().and_then(|x| x.to_str()).unwrap_or("");
@@ -4375,7 +4881,7 @@ pub fn design_book(s: &Spec, dir: &Path) -> String {
                                 titleize(f.file_stem().and_then(|x| x.to_str()).unwrap_or(base))
                             }
                         });
-                        let r = e(rel_media(&out, &f));
+                        let r = e(ctx.rel_media(&out, &f));
                         format!(
                             "<figure><img src=\"{r}\" alt=\"{}\">{}</figure>",
                             e(&label),
@@ -4442,10 +4948,239 @@ pub fn design_book(s: &Spec, dir: &Path) -> String {
     )
 }
 
+pub fn design_book(s: &Spec, dir: &Path) -> String {
+    let ctx = BuildCache::new();
+    design_book_with_cache(s, dir, &ctx)
+}
+
 pub fn build(s: &Spec, dir: &Path) -> PathBuf {
     let out = book_dir(dir);
     let _ = fs::create_dir_all(&out);
     let _ = fs::write(out.join("compare.html"), compare_book(s, dir));
     let _ = fs::write(out.join("design.html"), design_book(s, dir));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(path: &Path, content: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, content).unwrap();
+    }
+
+    #[test]
+    fn build_cache_does_not_repeat_folder_or_file_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        // Populate 1 own app + 5 competitors across 2 countries with meta.json, reviews.json, and captures
+        let countries = ["us", "de"];
+        let competitors = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon"];
+        for cc in countries {
+            write(
+                &root.join(format!("store/demo/{cc}/meta.json")),
+                r#"{"id":"100001","name":"Demo","seller":"Demo Inc","icon":"icon.jpg","price":"Free","rating":4.8,"ratings":500,"genre":"Utilities","screenshots":["01.jpg","02.jpg"]}"#,
+            );
+            write(&root.join(format!("store/demo/{cc}/icon.jpg")), "ic");
+            write(&root.join(format!("store/demo/{cc}/01.jpg")), "s1");
+            write(&root.join(format!("store/demo/{cc}/02.jpg")), "s2");
+            write(&root.join(format!("store/demo/{cc}/reviews.json")), "[]");
+            for (i, comp) in competitors.iter().enumerate() {
+                let sl = slug(comp);
+                write(
+                    &root.join(format!("store/{sl}/{cc}/meta.json")),
+                    &format!(
+                        r#"{{"id":"{}","name":"{comp}","seller":"{comp} Co","icon":"icon.jpg","price":"Free","rating":4.5,"ratings":{},"genre":"Utilities","screenshots":["01.jpg","02.jpg"]}}"#,
+                        200000 + i,
+                        100 + i * 50
+                    ),
+                );
+                write(&root.join(format!("store/{sl}/{cc}/icon.jpg")), "ic");
+                write(&root.join(format!("store/{sl}/{cc}/01.jpg")), "s1");
+                write(&root.join(format!("store/{sl}/{cc}/02.jpg")), "s2");
+                write(&root.join(format!("store/{sl}/{cc}/reviews.json")), "[]");
+                write(&root.join(format!("captures/{sl}/01.jpg")), "c1");
+            }
+        }
+
+        // Creative sets & store frames
+        for set in ["set-a", "set-b", "set-c"] {
+            write(&root.join(format!("sets/{set}/01.jpg")), "f1");
+            write(&root.join(format!("sets/{set}/02.jpg")), "f2");
+        }
+
+        // 4 mobile sections sharing one shots folder and one now folder
+        let sections = ["sec1", "sec2", "sec3", "sec4"];
+        let add_boards = |range: std::ops::Range<usize>| {
+            for sec in &sections {
+                for i in range.clone() {
+                    write(
+                        &root.join(format!("boards/{sec}/screen-{i:02}.html")),
+                        &format!(
+                            "<!doctype html><html><head><title>Screen {sec} {i} | Demo</title><meta name=\"description\" content=\"Desc {sec} {i}\"></head><body></body></html>"
+                        ),
+                    );
+                    write(
+                        &root.join(format!("boards/{sec}/screen-{i:02}-de.html")),
+                        &format!(
+                            "<!doctype html><html><head><title>Bild {sec} {i}</title></head><body></body></html>"
+                        ),
+                    );
+                    write(
+                        &root.join(format!("shots/{sec}/screen-{i:02}-390.jpg")),
+                        "shot",
+                    );
+                    write(
+                        &root.join(format!("shots/{sec}/screen-{i:02}-de-390.jpg")),
+                        "shot",
+                    );
+                }
+            }
+        };
+        add_boards(0..2);
+
+        let yaml = r#"
+app:
+  name: Demo
+  app_store_id: "100001"
+  store:
+    sets:
+      - name: Set A
+        frames: sets/set-a/*.jpg
+      - name: Set B
+        frames: sets/set-b/*.jpg
+      - name: Set C
+        frames: sets/set-c/*.jpg
+market:
+  countries: [US, DE]
+  locales: [en, de]
+competitors:
+  - name: Alpha
+    app_store_id: "200000"
+    captures: { store: captures/alpha }
+  - name: Beta
+    app_store_id: "200001"
+    captures: { store: captures/beta }
+  - name: Gamma
+    app_store_id: "200002"
+    captures: { store: captures/gamma }
+  - name: Delta
+    app_store_id: "200003"
+    captures: { store: captures/delta }
+  - name: Epsilon
+    app_store_id: "200004"
+    captures: { store: captures/epsilon }
+parts:
+  mobile:
+    shots: shots
+    sections:
+      - section: Sec 1
+        boards: boards/sec1/*.html
+      - section: Sec 2
+        boards: boards/sec2/*.html
+      - section: Sec 3
+        boards: boards/sec3/*.html
+      - section: Sec 4
+        boards: boards/sec4/*.html
+  reference: {}
+"#;
+        let spec: Spec = serde_norway::from_str(yaml).unwrap();
+
+        let ctx_small = BuildCache::new();
+        let html_small = design_book_with_cache(&spec, root, &ctx_small);
+        assert!(html_small.contains("Screen sec1 0"));
+        let stats_small = ctx_small.stats.borrow().clone();
+
+        // Each (app/competitor, country) meta.json and reviews.json is read at most once
+        let max_pairs = (1 + competitors.len()) * countries.len();
+        assert_eq!(
+            stats_small.meta_reads, max_pairs,
+            "expected each meta.json read once, got {stats_small:?}"
+        );
+        assert_eq!(
+            stats_small.reviews_reads, max_pairs,
+            "expected each reviews.json read once, got {stats_small:?}"
+        );
+        assert_eq!(stats_small.canonicalized_symlinks, 0);
+        assert_eq!(stats_small.board_reads, sections.len() * 2);
+
+        // Now add 10x more boards, shots, and competitor captures into the SAME folders.
+        add_boards(2..22);
+        for comp in &competitors {
+            let sl = slug(comp);
+            for i in 2..12 {
+                write(&root.join(format!("captures/{sl}/{i:02}.jpg")), "cap");
+            }
+        }
+
+        let ctx_large = BuildCache::new();
+        let html_large = design_book_with_cache(&spec, root, &ctx_large);
+        assert!(html_large.contains("Screen sec4 21"));
+        let stats_large = ctx_large.stats.borrow().clone();
+
+        // Adding hundreds of files to existing folders must resolve ZERO extra folders,
+        // read ZERO extra directories, canonicalize ZERO non-symlink files, and keep
+        // meta/reviews reads unchanged.
+        assert_eq!(
+            stats_large.canonicalized_dirs, stats_small.canonicalized_dirs,
+            "folder resolution grew with file count: small={stats_small:?} large={stats_large:?}"
+        );
+        assert_eq!(
+            stats_large.dir_reads, stats_small.dir_reads,
+            "directory listings grew with file count: small={stats_small:?} large={stats_large:?}"
+        );
+        assert_eq!(stats_large.canonicalized_symlinks, 0);
+        assert_eq!(stats_large.meta_reads, stats_small.meta_reads);
+        assert_eq!(stats_large.reviews_reads, stats_small.reviews_reads);
+        assert_eq!(stats_large.board_reads, sections.len() * 22);
+    }
+
+    #[test]
+    fn build_cache_relative_path_matches_public_for_regular_missing_and_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let from = root.join("book");
+        fs::create_dir_all(&from).unwrap();
+
+        let regular = root.join("assets/a.jpg");
+        let regular2 = root.join("assets/b.jpg");
+        write(&regular, "a");
+        write(&regular2, "b");
+
+        let missing_in_existing = root.join("assets/missing.jpg");
+        let missing_nested = root.join("no-such/deep/file.jpg");
+
+        let ctx = BuildCache::new();
+        for p in [&regular, &regular2, &missing_in_existing, &missing_nested] {
+            assert_eq!(ctx.relative_path(&from, p), relative_path(&from, p));
+        }
+
+        // Regular files must not trigger file canonicalization
+        assert_eq!(ctx.stats.borrow().canonicalized_symlinks, 0);
+
+        #[cfg(unix)]
+        {
+            let target_file = root.join("real/pic.jpg");
+            write(&target_file, "pic");
+            let file_link = root.join("assets/link.jpg");
+            std::os::unix::fs::symlink(&target_file, &file_link).unwrap();
+
+            let target_dir = root.join("real-dir");
+            write(&target_dir.join("inside.jpg"), "in");
+            let dir_link = root.join("dir-link");
+            std::os::unix::fs::symlink(&target_dir, &dir_link).unwrap();
+
+            let dangling = root.join("assets/dangling.jpg");
+            std::os::unix::fs::symlink(root.join("does-not-exist"), &dangling).unwrap();
+
+            for p in [&file_link, &dir_link.join("inside.jpg"), &dangling] {
+                assert_eq!(ctx.relative_path(&from, p), relative_path(&from, p));
+            }
+            assert!(ctx.stats.borrow().canonicalized_symlinks >= 2);
+        }
+    }
 }
