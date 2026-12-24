@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360" width="640" height="360">
+  <rect width="640" height="360" fill="#F7F6F2"/>
+  <rect x="24" y="24" width="592" height="312" rx="22" fill="#FFFFFF" stroke="#E7E5E0" stroke-width="2"/>
+  <circle cx="190" cy="180" r="96" fill="#F7F6F2" stroke="#1E6B3C" stroke-width="8"/>
+  <circle cx="190" cy="180" r="64" fill="#E9F2EC"/>
+  <circle cx="170" cy="166" r="24" fill="#1E6B3C" opacity="0.85"/>
+  <circle cx="212" cy="196" r="18" fill="#5A9A72"/>
+  <circle cx="198" cy="154" r="12" fill="#C7DFCE"/>
+  <text x="328" y="128" font-family="system-ui, sans-serif" font-size="14" font-weight="700" fill="#1E6B3C" letter-spacing="1.5">MEALMARK</text>
+  <text x="328" y="168" font-family="system-ui, sans-serif" font-size="30" font-weight="700" fill="#17191C">Snap a plate,</text>
+  <text x="328" y="204" font-family="system-ui, sans-serif" font-size="30" font-weight="700" fill="#17191C">get macros.</text>
+  <rect x="328" y="228" width="84" height="34" rx="10" fill="#F7F6F2" stroke="#E7E5E0"/>
+  <text x="370" y="250" text-anchor="middle" font-family="system-ui, sans-serif" font-size="13" font-weight="600" fill="#17191C">520 kcal</text>
+  <rect x="422" y="228" width="76" height="34" rx="10" fill="#F7F6F2" stroke="#E7E5E0"/>
+  <text x="460" y="250" text-anchor="middle" font-family="system-ui, sans-serif" font-size="13" font-weight="600" fill="#1E6B3C">38 g P</text>
+  <rect x="508" y="228" width="76" height="34" rx="10" fill="#F7F6F2" stroke="#E7E5E0"/>
+  <text x="546" y="250" text-anchor="middle" font-family="system-ui, sans-serif" font-size="13" font-weight="600" fill="#6A6F76">44 g C</text>
+</svg>

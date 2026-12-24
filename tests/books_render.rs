@@ -2,7 +2,9 @@
 //! (src/appbook.test.ts). Thumbs/CDP/server and book-structure browser cases are
 //! intentionally not here.
 
-use appbook::books::{boards, capture_error_path, compare_book, design_book, desktop_images};
+use appbook::books::{
+    boards, capture_error_path, compare_book, design_book, desktop_images, store_card_warnings,
+};
 use appbook::detect::{HttpGet, HttpResponse};
 use appbook::spec::{load, Spec};
 use appbook::store::fetch_store;
@@ -1809,4 +1811,162 @@ fn typed_paths_preserve_on_disk_case_on_case_insensitive_disk() {
         !html.contains("Home.HTML"),
         "web map target kept typed case instead of on-disk case"
     );
+}
+
+fn parse_cmp_data(html: &str) -> serde_json::Value {
+    let marker = "<script type=\"application/json\" id=\"cmp-data\">";
+    let start = html.find(marker).expect("missing cmp-data") + marker.len();
+    let end = html[start..]
+        .find("</script>")
+        .expect("unterminated cmp-data");
+    serde_json::from_str(&html[start..start + end]).unwrap()
+}
+
+#[test]
+fn store_cards_absent_leaves_cmp_data_and_compare_redirect_unchanged() {
+    let t = tmp();
+    let dir = t.path();
+    let s = yaml(
+        "app:\n  name: Plain\nmarket:\n  countries: [US, DE]\ncompetitors:\n  - name: Rival\n    app_store_id: ''\n",
+    );
+    let html = design_book(&s, dir);
+    let data = parse_cmp_data(&html);
+    assert!(
+        data.get("cards").is_none(),
+        "no store_cards anywhere must omit cards from cmp-data: {data}"
+    );
+    assert!(
+        data.get("country_names").is_none(),
+        "no store_cards anywhere must omit country_names from cmp-data: {data}"
+    );
+    assert!(store_card_warnings(&s, dir).is_empty());
+    let cmp = compare_book(&s, dir);
+    assert!(
+        !cmp.contains("\"view\""),
+        "compare.html should stay identical when no store_cards exist: {cmp}"
+    );
+}
+
+#[test]
+fn store_cards_json_warnings_escaping_and_http_only_links() {
+    let t = tmp();
+    let dir = t.path();
+    fs::create_dir_all(dir.join("cards")).unwrap();
+    fs::write(dir.join("cards/own.svg"), "<svg/>").unwrap();
+    fs::write(dir.join("cards/rival.svg"), "<svg/>").unwrap();
+
+    let s = yaml(
+        r#"app:
+  name: Demo
+  store:
+    cards:
+      - kind: header
+        file: cards/own.svg
+        medium: "picture <script>x</script>"
+        date: "2026-04-10"
+        source: https://example.com/store/demo?a=1&b=2
+        note: "Own <b>note</b>"
+      - kind: banner
+        file: cards/own.svg
+market:
+  countries: [US, DE]
+competitors:
+  - name: Rival
+    app_store_id: ""
+    store_cards:
+      - kind: phone
+        file: cards/rival.svg
+        medium: photo on phone
+        date: "2026-04-09"
+        country: US
+        source: "javascript:alert(1)"
+      - kind: search
+        file: null
+        medium: checked
+        date: "2026-04-09"
+        source: App Store US
+      - kind: header
+        file: cards/does-not-exist.png
+        medium: picture
+        country: DE
+"#,
+    );
+
+    let warnings = store_card_warnings(&s, dir);
+    assert_eq!(warnings.len(), 2, "expected 2 warnings, got {warnings:?}");
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("app.store.cards[1]") && w.contains("banner")),
+        "unknown kind warning missing: {warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("Rival store_cards[2]") && w.contains("cards/does-not-exist.png")),
+        "missing file warning missing: {warnings:?}"
+    );
+
+    let html = design_book(&s, dir);
+    assert!(
+        !html.contains("<script>x</script>"),
+        "raw script tag must never appear in HTML"
+    );
+    assert!(html.contains("class=\"note warn\""));
+    assert!(html.contains("unknown store card kind"));
+    assert!(html.contains("cards/does-not-exist.png"));
+
+    let data = parse_cmp_data(&html);
+    let me_cards = data["cards"]["me"].as_array().expect("me cards");
+    assert_eq!(me_cards.len(), 1, "unknown kind must be skipped");
+    assert_eq!(me_cards[0]["kind"], "header");
+    assert_eq!(me_cards[0]["state"], "found");
+    assert_eq!(me_cards[0]["src"], "../cards/own.svg");
+    assert_eq!(
+        me_cards[0]["source_href"],
+        "https://example.com/store/demo?a=1&b=2"
+    );
+    assert_eq!(
+        me_cards[0]["source_label"],
+        "example.com/store/demo?a=1&b=2"
+    );
+
+    let rival_cards = data["cards"]["rival"].as_array().expect("rival cards");
+    assert_eq!(rival_cards.len(), 3);
+    assert_eq!(rival_cards[0]["kind"], "phone");
+    assert_eq!(rival_cards[0]["state"], "found");
+    assert_eq!(rival_cards[0]["country"], "us");
+    assert_eq!(rival_cards[0]["source"], "javascript:alert(1)");
+    assert!(
+        rival_cards[0].get("source_href").is_none(),
+        "javascript: source must never become a link"
+    );
+    assert_eq!(rival_cards[1]["kind"], "search");
+    assert_eq!(rival_cards[1]["state"], "none");
+    assert!(rival_cards[1].get("source_href").is_none());
+    assert_eq!(rival_cards[2]["kind"], "header");
+    assert_eq!(rival_cards[2]["state"], "missing");
+    assert_eq!(rival_cards[2]["missing"], "cards/does-not-exist.png");
+
+    let cmp = compare_book(&s, dir);
+    assert!(cmp.contains("\"view\""));
+
+    // CLI `appbook build` names both warnings on stderr and still succeeds without breaking output
+    let yaml_path = dir.join("appbook.yaml");
+    appbook::spec::save(&yaml_path, &s);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_appbook"))
+        .args(["build", yaml_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "build should succeed: {out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("banner"),
+        "stderr missing kind warning: {stderr}"
+    );
+    assert!(
+        stderr.contains("cards/does-not-exist.png"),
+        "stderr missing file warning: {stderr}"
+    );
+    assert!(dir.join("book/design.html").is_file());
 }

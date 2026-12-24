@@ -1871,3 +1871,376 @@ fn book_without_competitors_redirects_compare_to_design_without_broken_part() {
         .contains(&json!("compare")));
     assert_eq!(facts["hasComparePane"], json!(false));
 }
+
+#[test]
+fn compare_side_panel_store_cards_switch_address_countries_order_hide_and_responsive() {
+    let _guard = test_lock();
+    let dir = mk();
+    let s = load(&dir.path().join("appbook.yaml"));
+    build(&s, dir.path());
+
+    let mut br = Browser::launch();
+    let design_url = format!("file://{}", dir.path().join("book/design.html").display());
+
+    // 1. Old address without view= opens Frames as today; switch is shown because mealmark has store_cards
+    let page = br.page(&format!(
+        "{design_url}#part=compare&cmp=us-plate-hero,de-coach-chat"
+    ));
+    br.rpc(
+        "Emulation.setDeviceMetricsOverride",
+        json!({ "width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": false }),
+        Some(&page),
+    );
+    sleep(Duration::from_millis(150));
+
+    let frames_facts = br.eval(
+        &page,
+        r##"(() => ({
+          view: document.getElementById("cmpd").dataset.view,
+          buttons: [...document.querySelectorAll("#cmpd .view-sw button")].map(b => ({
+            view: b.dataset.view,
+            text: b.textContent,
+            pressed: b.getAttribute("aria-pressed"),
+          })),
+          hash: location.hash,
+          cols: document.querySelectorAll("#cmpd .cw[data-set]").length,
+        }))()"##,
+    );
+    assert_eq!(frames_facts["view"], json!("frames"));
+    assert_eq!(
+        frames_facts["buttons"],
+        json!([
+            { "view": "frames", "text": "Frames", "pressed": "true" },
+            { "view": "header", "text": "Header", "pressed": "false" },
+            { "view": "search", "text": "Search card", "pressed": "false" },
+        ])
+    );
+    assert!(!frames_facts["hash"]
+        .as_str()
+        .unwrap_or("")
+        .contains("view="));
+    assert_eq!(frames_facts["cols"], json!(2));
+
+    // 2. Click Header: address gets view=header; US & DE columns show own cards first, phone in Header,
+    //    exact country match vs country-less vs fallback with country tag in caption, http(s) links only
+    br.eval(
+        &page,
+        r#"document.querySelector('#cmpd .view-sw button[data-view="header"]').click()"#,
+    );
+    let header_facts = br.eval(
+        &page,
+        r##"(() => {
+          const cols = [...document.querySelectorAll("#cmpd .cw[data-cc]")].map(c => ({
+            cc: c.dataset.cc,
+            title: c.querySelector(".ch b")?.textContent,
+            rows: [...c.querySelectorAll(".srow[data-app]")].map(r => ({
+              app: r.dataset.app,
+              cards: [...r.querySelectorAll("figure.scard")].map(f => ({
+                kind: f.dataset.kind,
+                img: f.querySelector("img")?.getAttribute("src") ?? null,
+                empty: f.querySelector(".card-empty")?.textContent ?? null,
+                tags: [...f.querySelectorAll(".card-tag")].map(t => t.textContent),
+                medium: f.querySelector(".card-medium")?.textContent ?? null,
+                date: f.querySelector(".card-date")?.textContent ?? null,
+                srcLink: f.querySelector("a.card-src")?.getAttribute("href") ?? null,
+                srcText: f.querySelector(".card-src")?.textContent ?? null,
+                note: f.querySelector(".card-note")?.textContent ?? null,
+              })),
+              uncollected: r.querySelector(".card-empty.is-uncollected")?.textContent ?? null,
+            })),
+          }));
+          return {
+            view: document.getElementById("cmpd").dataset.view,
+            hash: location.hash,
+            cols,
+          };
+        })()"##,
+    );
+    assert_eq!(header_facts["view"], json!("header"));
+    assert!(header_facts["hash"]
+        .as_str()
+        .unwrap_or("")
+        .contains("view=header"));
+    let hcols = header_facts["cols"].as_array().unwrap();
+    assert_eq!(hcols.len(), 2);
+    assert_eq!(hcols[0]["cc"], json!("us"));
+    assert_eq!(hcols[1]["cc"], json!("de"));
+
+    let us_rows = hcols[0]["rows"].as_array().unwrap();
+    assert_eq!(
+        us_rows
+            .iter()
+            .map(|r| r["app"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["me", "nutrifaux", "fitfable", "platepal"]
+    );
+    // Mealmark (country-less): shown in US with no country badge
+    assert_eq!(
+        us_rows[0]["cards"][0]["img"],
+        json!("../store-cards/mealmark-header.svg")
+    );
+    assert_eq!(us_rows[0]["cards"][0]["tags"], json!([]));
+    assert_eq!(us_rows[0]["cards"][0]["medium"], json!("picture"));
+    assert_eq!(us_rows[0]["cards"][0]["date"], json!("2026-04-10"));
+    assert_eq!(us_rows[0]["cards"][0]["srcLink"], json!(null));
+    assert_eq!(
+        us_rows[0]["cards"][0]["srcText"],
+        json!("mock product page")
+    );
+    // NutriFaux US: exact US match, http(s) source is a link, no country badge
+    assert_eq!(
+        us_rows[1]["cards"][0]["img"],
+        json!("../store-cards/nutrifaux-header-us.svg")
+    );
+    assert_eq!(us_rows[1]["cards"][0]["tags"], json!([]));
+    assert_eq!(
+        us_rows[1]["cards"][0]["srcLink"],
+        json!("https://www.nutrifaux.example/store-us")
+    );
+    // FitFable US: kind=phone shown in Header view, no country badge in US
+    assert_eq!(us_rows[2]["cards"][0]["kind"], json!("phone"));
+    assert_eq!(
+        us_rows[2]["cards"][0]["img"],
+        json!("../store-cards/fitfable-phone.svg")
+    );
+    assert_eq!(us_rows[2]["cards"][0]["tags"], json!(["phone"]));
+    // PlatePal: no store_cards -> "not collected"
+    assert_eq!(us_rows[3]["uncollected"], json!("not collected"));
+
+    let de_rows = hcols[1]["rows"].as_array().unwrap();
+    // NutriFaux DE: exact DE match
+    assert_eq!(
+        de_rows[1]["cards"][0]["img"],
+        json!("../store-cards/nutrifaux-header-de.svg")
+    );
+    assert_eq!(de_rows[1]["cards"][0]["tags"], json!([]));
+    // FitFable in DE: no DE card, no country-less card -> falls back to US card WITH "US" in caption
+    assert_eq!(
+        de_rows[2]["cards"][0]["img"],
+        json!("../store-cards/fitfable-phone.svg")
+    );
+    assert_eq!(de_rows[2]["cards"][0]["tags"], json!(["phone", "US"]));
+
+    // 3. Click Search card: address gets view=search; FitFable reads "none" and PlatePal reads "not collected"
+    br.eval(
+        &page,
+        r#"document.querySelector('#cmpd .view-sw button[data-view="search"]').click()"#,
+    );
+    let search_facts = br.eval(
+        &page,
+        r##"(() => ({
+          view: document.getElementById("cmpd").dataset.view,
+          hash: location.hash,
+          usApps: [...document.querySelectorAll('#cmpd .cw[data-cc="us"] .srow[data-app]')].map(r => ({
+            app: r.dataset.app,
+            img: r.querySelector("figure.scard img")?.getAttribute("src") ?? null,
+            noneText: r.querySelector("figure.scard.is-none .card-empty")?.textContent ?? null,
+            uncollected: r.querySelector(".card-empty.is-uncollected")?.textContent ?? null,
+          })),
+        }))()"##,
+    );
+    assert_eq!(search_facts["view"], json!("search"));
+    assert!(search_facts["hash"]
+        .as_str()
+        .unwrap_or("")
+        .contains("view=search"));
+    assert_eq!(
+        search_facts["usApps"],
+        json!([
+            { "app": "me", "img": "../store-cards/mealmark-search.svg", "noneText": null, "uncollected": null },
+            { "app": "nutrifaux", "img": "../store-cards/nutrifaux-search.svg", "noneText": null, "uncollected": null },
+            { "app": "fitfable", "img": null, "noneText": "none", "uncollected": null },
+            { "app": "platepal", "img": null, "noneText": null, "uncollected": "not collected" },
+        ])
+    );
+
+    // 4. Order and hiding work in Search card and carry across to Header and Frames + reload
+    br.eval(
+        &page,
+        r#"document.querySelector('#cmpd .cw[data-cc="us"] .srow[data-app="me"] .mv-btn.dn').click()"#,
+    );
+    br.eval(
+        &page,
+        r#"document.querySelector('#cmpd details.apps input[value="platepal"]').click()"#,
+    );
+    let saved_href = br
+        .eval(&page, "location.href")
+        .as_str()
+        .unwrap()
+        .to_string();
+    let reloaded = br.page(&saved_href);
+    let rel_facts = br.eval(
+        &reloaded,
+        r##"({
+          view: document.getElementById("cmpd").dataset.view,
+          usApps: [...document.querySelectorAll('#cmpd .cw[data-cc="us"] .srow[data-app]')].map(r => r.dataset.app),
+          deApps: [...document.querySelectorAll('#cmpd .cw[data-cc="de"] .srow[data-app]')].map(r => r.dataset.app),
+        })"##,
+    );
+    assert_eq!(rel_facts["view"], json!("search"));
+    assert_eq!(rel_facts["usApps"], json!(["nutrifaux", "me", "fitfable"]));
+    assert_eq!(rel_facts["deApps"], json!(["nutrifaux", "me", "fitfable"]));
+
+    // 5. Unknown view in address falls back to Frames; compare.html redirect preserves view=header
+    let bogus = br.page(&format!(
+        "{design_url}#part=compare&cmp=us-plate-hero&view=unknown-mode"
+    ));
+    assert_eq!(
+        br.eval(&bogus, r#"document.getElementById("cmpd").dataset.view"#),
+        json!("frames")
+    );
+    let via_compare = br.page(&format!(
+        "file://{}#cmp=plate-hero&view=header",
+        dir.path().join("book/compare.html").display()
+    ));
+    assert_eq!(
+        br.eval(
+            &via_compare,
+            r#"document.getElementById("cmpd").dataset.view"#
+        ),
+        json!("header")
+    );
+
+    // 6. GB column falls back to all other countries' headers with their country tags in caption
+    let gb_page = br.page(&format!(
+        "{design_url}#part=compare&cmp=gb-plate-hero&view=header"
+    ));
+    let gb_nf_tags = br.eval(
+        &gb_page,
+        r##"[...document.querySelectorAll('#cmpd .cw[data-cc="gb"] .srow[data-app="nutrifaux"] .card-cc')].map(x => x.textContent)"##,
+    );
+    assert_eq!(gb_nf_tags, json!(["US", "DE"]));
+
+    // 7. 1440 and 390 px, light and dark: nothing cut, no sideways scrolling of the page
+    for scheme in ["light", "dark"] {
+        br.rpc(
+            "Emulation.setEmulatedMedia",
+            json!({ "features": [{ "name": "prefers-color-scheme", "value": scheme }] }),
+            Some(&page),
+        );
+        for (width, height, mobile) in [(1440, 900, false), (390, 844, true)] {
+            br.rpc(
+                "Emulation.setDeviceMetricsOverride",
+                json!({ "width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile }),
+                Some(&page),
+            );
+            sleep(Duration::from_millis(120));
+            for view in ["header", "search", "frames"] {
+                br.eval(
+                    &page,
+                    &format!(
+                        r##"(() => {{
+                          const bar = document.getElementById("cmpbar");
+                          if (!bar.hidden) bar.click();
+                          document.querySelector('#cmpd .view-sw button[data-view="{view}"]')?.click();
+                        }})()"##
+                    ),
+                );
+                sleep(Duration::from_millis(80));
+                let layout = br.eval(
+                    &page,
+                    r##"(() => {
+                      const panel = document.getElementById("cmpd");
+                      const pBox = panel.getBoundingClientRect();
+                      const pageOver = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+                      const cutCards = [...panel.querySelectorAll(".srow.card-row .scard")].filter(el => {
+                        const b = el.getBoundingClientRect();
+                        return b.width === 0 || b.height === 0;
+                      }).length;
+                      return { pageOver, cutCards, panelW: Math.round(pBox.width) };
+                    })()"##,
+                );
+                assert!(
+                    layout["pageOver"].as_i64().unwrap_or(1) <= 0,
+                    "page overflow at {width}px {scheme} {view}: {layout}"
+                );
+                assert_eq!(
+                    layout["cutCards"],
+                    json!(0),
+                    "cut/collapsed card at {width}px {scheme} {view}: {layout}"
+                );
+            }
+        }
+    }
+
+    // 8. Book with NO store_cards anywhere: switch is NOT shown, view=header still opens Frames
+    let dir_plain = mk();
+    let mut s_plain = load(&dir_plain.path().join("appbook.yaml"));
+    if let Some(store) = s_plain
+        .get_mut("app")
+        .and_then(Value::as_mapping_mut)
+        .and_then(|m| m.get_mut(Value::String("store".into())))
+        .and_then(Value::as_mapping_mut)
+    {
+        store.remove(Value::String("cards".into()));
+    }
+    if let Some(comps) = s_plain
+        .get_mut("competitors")
+        .and_then(Value::as_sequence_mut)
+    {
+        for c in comps {
+            if let Some(m) = c.as_mapping_mut() {
+                m.remove(Value::String("store_cards".into()));
+            }
+        }
+    }
+    build(&s_plain, dir_plain.path());
+    let plain_page = br.page(&format!(
+        "file://{}#part=compare&cmp=us-plate-hero&view=header",
+        dir_plain.path().join("book/design.html").display()
+    ));
+    let plain_facts = br.eval(
+        &plain_page,
+        r##"({
+          switchCount: document.querySelectorAll("#cmpd .view-sw").length,
+          frameCols: document.querySelectorAll("#cmpd .cw[data-set]").length,
+          cardCols: document.querySelectorAll("#cmpd .cw[data-cc]").length,
+        })"##,
+    );
+    assert_eq!(
+        plain_facts,
+        json!({ "switchCount": 0, "frameCols": 1, "cardCols": 0 }),
+        "no store_cards anywhere must hide switch and stay in Frames"
+    );
+
+    // 9. Missing file on disk renders a clean placeholder without broken <img> and without breaking the page
+    let dir_miss = mk();
+    let mut s_miss = load(&dir_miss.path().join("appbook.yaml"));
+    if let Some(comps) = s_miss
+        .get_mut("competitors")
+        .and_then(Value::as_sequence_mut)
+    {
+        if let Some(m) = comps[2].as_mapping_mut() {
+            m.insert(
+                Value::String("store_cards".into()),
+                yaml("- kind: header\n  file: store-cards/not-there.png\n  medium: picture\n  source: javascript:alert(1)\n"),
+            );
+        }
+    }
+    build(&s_miss, dir_miss.path());
+    let miss_page = br.page(&format!(
+        "file://{}#part=compare&cmp=us-plate-hero&view=header",
+        dir_miss.path().join("book/design.html").display()
+    ));
+    let miss_facts = br.eval(
+        &miss_page,
+        r##"(() => {
+          const row = document.querySelector('#cmpd .cw[data-cc="us"] .srow[data-app="platepal"]');
+          return {
+            imgs: row.querySelectorAll("figure.scard img").length,
+            missingText: row.querySelector("figure.scard.is-missing .card-empty")?.textContent ?? null,
+            srcLinks: row.querySelectorAll("a.card-src").length,
+            srcText: row.querySelector(".card-src")?.textContent ?? null,
+          };
+        })()"##,
+    );
+    assert_eq!(
+        miss_facts,
+        json!({
+            "imgs": 0,
+            "missingText": "missing file: store-cards/not-there.png",
+            "srcLinks": 0,
+            "srcText": "javascript:alert(1)",
+        })
+    );
+}

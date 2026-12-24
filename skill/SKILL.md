@@ -59,10 +59,17 @@ The tree, each node with what to look up first and the recommended answer:
    - `pricing`: the store IAP list, paywall captures, web checkout.
    Record WHERE only; do not scrape ad libraries, and do not copy reviews by hand (fetch reads them). A branch known to be empty is `[]` and counts as answered.
    An old flat `sources: [..]` list still loads and counts as answering every branch.
-4. **Per competitor facts** (`url`, `prices`, `claims`, `captures`): `appbook fetch <yaml>` first, then recommend the store
+4. **Per competitor facts** (`url`, `prices`, `claims`, `captures`, optional `store_cards`): `appbook fetch <yaml>` first, then recommend the store
    claims and prices it found; ask only what the person has seen elsewhere. `url` is the competitor's public pages
    (homepage, pricing, `;` separates them); recommend them from their site or store page. `appbook thumbs` captures them
-   full-page at phone and desktop width into Reference; `-` means none.
+   full-page at phone and desktop width into Reference; `-` means none. When the person has saved App Store header or
+   search-card pictures on disk (appbook does not fetch them), record them under `competitors[].store_cards` and
+   `app.store.cards` — each entry has `kind` (`header`, `search`, or `phone` for a real-phone product-page capture shown
+   in Header), `file` (relative to `appbook.yaml`; absent/`null` means "looked, there is none" and renders `none`, whereas
+   an app with no entry renders `not collected`), `medium` (short free text like `picture`, `still of a video`, `first
+   screenshots`), and optional `date`, `source` (http(s) URLs become links), `country` (panel prefers that country, else
+   country-less, else others with their country in the caption), and `note`. When any store cards exist, the Compare side
+   panel shows a **Frames / Header / Search card** switch (`view=` in the URL hash).
 5. **Visual direction and parts** (`direction.*`, `parts.*`): references, mood, colours as hex, typeface, what to
    avoid; then the design-book parts detection selected. Appbook detects the kind from the own App Store lookup and
    landing HTML (store links, Mac/Windows downloads, sign-in/`app.` web signals), prints it as `kind: ...; parts: ...`,

@@ -214,6 +214,7 @@ struct BuildStats {
     meta_reads: usize,
     reviews_reads: usize,
     board_reads: usize,
+    is_file_checks: usize,
 }
 
 /// Path key compared by exact spelling (`OsStr`) rather than normalized `Path` components,
@@ -623,11 +624,13 @@ impl BuildCache {
 
     fn is_file(&self, path: &Path) -> bool {
         if !self.remember {
+            self.stats.borrow_mut().is_file_checks += 1;
             return path.is_file();
         }
         if let Some(&hit) = self.is_file_cache.borrow().get(path.as_os_str()) {
             return hit;
         }
+        self.stats.borrow_mut().is_file_checks += 1;
         let val = path.is_file();
         self.is_file_cache
             .borrow_mut()
@@ -1276,8 +1279,242 @@ fn competitor_store_screenshots(
     captures(ctx, c, "store", dir)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CardKind {
+    Header,
+    Search,
+    Phone,
+}
+
+impl CardKind {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "header" => Some(Self::Header),
+            "search" => Some(Self::Search),
+            "phone" => Some(Self::Phone),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Header => "header",
+            Self::Search => "search",
+            Self::Phone => "phone",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CardFile {
+    Found(String),
+    None,
+    Missing(String),
+}
+
+#[derive(Clone, Debug)]
+struct StoreCard {
+    kind: CardKind,
+    file: CardFile,
+    medium: Option<String>,
+    date: Option<String>,
+    source: Option<String>,
+    source_href: Option<String>,
+    source_label: Option<String>,
+    country: Option<String>,
+    note: Option<String>,
+}
+
+impl StoreCard {
+    fn to_json(&self) -> serde_json::Value {
+        let mut m = serde_json::Map::new();
+        m.insert("kind".into(), serde_json::json!(self.kind.as_str()));
+        match &self.file {
+            CardFile::Found(src) => {
+                m.insert("state".into(), serde_json::json!("found"));
+                m.insert("src".into(), serde_json::json!(src));
+            }
+            CardFile::None => {
+                m.insert("state".into(), serde_json::json!("none"));
+            }
+            CardFile::Missing(raw) => {
+                m.insert("state".into(), serde_json::json!("missing"));
+                m.insert("missing".into(), serde_json::json!(raw));
+            }
+        }
+        if let Some(v) = &self.medium {
+            m.insert("medium".into(), serde_json::json!(v));
+        }
+        if let Some(v) = &self.date {
+            m.insert("date".into(), serde_json::json!(v));
+        }
+        if let Some(v) = &self.source {
+            m.insert("source".into(), serde_json::json!(v));
+        }
+        if let Some(v) = &self.source_href {
+            m.insert("source_href".into(), serde_json::json!(v));
+        }
+        if let Some(v) = &self.source_label {
+            m.insert("source_label".into(), serde_json::json!(v));
+        }
+        if let Some(v) = &self.country {
+            m.insert("country".into(), serde_json::json!(v));
+        }
+        if let Some(v) = &self.note {
+            m.insert("note".into(), serde_json::json!(v));
+        }
+        serde_json::Value::Object(m)
+    }
+}
+
+fn opt_trimmed(v: Option<&Value>) -> Option<String> {
+    opt_string(v)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn has_valid_yaml_store_cards_list(raw: Option<&Value>) -> bool {
+    let Some(Value::Sequence(items)) = raw else {
+        return false;
+    };
+    items.iter().any(|entry| {
+        entry.is_mapping()
+            && opt_trimmed(prop(Some(entry), "kind"))
+                .and_then(|k| CardKind::parse(&k))
+                .is_some()
+    })
+}
+
+fn has_any_store_cards(s: &Spec) -> bool {
+    if has_valid_yaml_store_cards_list(get(s, "app.store.cards")) {
+        return true;
+    }
+    get(s, "competitors")
+        .and_then(Value::as_sequence)
+        .map(|cs| {
+            cs.iter()
+                .any(|c| has_valid_yaml_store_cards_list(prop(Some(c), "store_cards")))
+        })
+        .unwrap_or(false)
+}
+
+fn parse_store_cards_list(
+    ctx: &BuildCache,
+    dir: &Path,
+    out: Option<&Path>,
+    owner: &str,
+    raw: Option<&Value>,
+    warnings: &mut Vec<String>,
+) -> Vec<StoreCard> {
+    let Some(raw) = raw.filter(|v| !v.is_null()) else {
+        return vec![];
+    };
+    let Some(items) = raw.as_sequence() else {
+        warnings.push(format!("{owner}: expected a list of store cards"));
+        return vec![];
+    };
+    let mut cards = Vec::with_capacity(items.len());
+    for (i, entry) in items.iter().enumerate() {
+        if !entry.is_mapping() {
+            warnings.push(format!("{owner}[{i}]: expected a mapping with kind"));
+            continue;
+        }
+        let Some(raw_kind) = opt_trimmed(prop(Some(entry), "kind")) else {
+            warnings.push(format!(
+                "{owner}[{i}]: missing store card kind (expected header, search, or phone)"
+            ));
+            continue;
+        };
+        let Some(kind) = CardKind::parse(&raw_kind) else {
+            warnings.push(format!(
+                "{owner}[{i}]: unknown store card kind \"{raw_kind}\" (expected header, search, or phone)"
+            ));
+            continue;
+        };
+        let file = match opt_trimmed(prop(Some(entry), "file")) {
+            None => CardFile::None,
+            Some(raw_file) => {
+                let abs = dir.join(&raw_file);
+                if ctx.is_file(&abs) {
+                    let src = out.map(|o| ctx.rel_media(o, &abs)).unwrap_or_default();
+                    CardFile::Found(src)
+                } else {
+                    warnings.push(format!("{owner}[{i}]: missing file \"{raw_file}\""));
+                    CardFile::Missing(raw_file)
+                }
+            }
+        };
+        let medium = opt_trimmed(prop(Some(entry), "medium"));
+        let date = opt_trimmed(prop(Some(entry), "date"));
+        let source = opt_trimmed(prop(Some(entry), "source"));
+        let (source_href, source_label) = match &source {
+            Some(src) if http_url(src) => {
+                let stripped = HTTP_PREFIX_RE.replace(src, "").to_string();
+                let label = if stripped.is_empty() {
+                    src.clone()
+                } else {
+                    stripped
+                };
+                (Some(src.clone()), Some(label))
+            }
+            _ => (None, None),
+        };
+        let country = opt_trimmed(prop(Some(entry), "country")).map(|c| c.to_ascii_lowercase());
+        let note = opt_trimmed(prop(Some(entry), "note"));
+        cards.push(StoreCard {
+            kind,
+            file,
+            medium,
+            date,
+            source,
+            source_href,
+            source_label,
+            country,
+            note,
+        });
+    }
+    cards
+}
+
+fn store_card_warnings_with_ctx(ctx: &BuildCache, s: &Spec, dir: &Path) -> Vec<String> {
+    let mut warnings = Vec::new();
+    parse_store_cards_list(
+        ctx,
+        dir,
+        None,
+        "app.store.cards",
+        get(s, "app.store.cards"),
+        &mut warnings,
+    );
+    if let Some(cs) = get(s, "competitors").and_then(Value::as_sequence) {
+        for (i, c) in cs.iter().enumerate() {
+            let cname = opt_trimmed(prop(Some(c), "name"));
+            let owner = match cname {
+                Some(name) => format!("{name} store_cards"),
+                None => format!("competitors.{i}.store_cards"),
+            };
+            parse_store_cards_list(
+                ctx,
+                dir,
+                None,
+                &owner,
+                prop(Some(c), "store_cards"),
+                &mut warnings,
+            );
+        }
+    }
+    warnings
+}
+
+pub fn store_card_warnings(s: &Spec, dir: &Path) -> Vec<String> {
+    let ctx = BuildCache::new();
+    store_card_warnings_with_ctx(&ctx, s, dir)
+}
+
 fn competitor_on_search(ctx: &BuildCache, c: &Value, dir: &Path) -> bool {
-    !not_on_store(c) || !captures(ctx, c, "store", dir).is_empty()
+    !not_on_store(c)
+        || !captures(ctx, c, "store", dir).is_empty()
+        || has_valid_yaml_store_cards_list(prop(Some(c), "store_cards"))
 }
 
 fn first_letter(name: &str) -> String {
@@ -2836,6 +3073,50 @@ fn compare_part(
             .map(|(id, label)| format!("<a href=\"#{}\">{}</a>", e(id), e(label)))
             .join("")
     );
+    let mut card_warnings = Vec::new();
+    let mut cards_by_slug: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
+    let mut has_store_cards = false;
+    let own_cards = parse_store_cards_list(
+        ctx,
+        dir,
+        Some(out),
+        "app.store.cards",
+        get(s, "app.store.cards"),
+        &mut card_warnings,
+    );
+    if !own_cards.is_empty() {
+        has_store_cards = true;
+        if mk.you {
+            cards_by_slug.insert(
+                "me".to_string(),
+                own_cards.iter().map(StoreCard::to_json).collect(),
+            );
+        }
+    }
+    for (i, c) in cs.iter().enumerate() {
+        let cname = opt_trimmed(prop(Some(c), "name"));
+        let owner = match &cname {
+            Some(name) => format!("{name} store_cards"),
+            None => format!("competitors.{i}.store_cards"),
+        };
+        let cards = parse_store_cards_list(
+            ctx,
+            dir,
+            Some(out),
+            &owner,
+            prop(Some(c), "store_cards"),
+            &mut card_warnings,
+        );
+        if !cards.is_empty() {
+            has_store_cards = true;
+            if let Some(cslug) = comp_slugs.get(&cname.unwrap_or_default().to_lowercase()) {
+                cards_by_slug
+                    .entry(cslug.clone())
+                    .or_default()
+                    .extend(cards.iter().map(StoreCard::to_json));
+            }
+        }
+    }
     let mut head_notes = String::new();
     if !summary_parts.is_empty() {
         head_notes.push_str(&format!(
@@ -2845,6 +3126,9 @@ fn compare_part(
     }
     if let Some(warning) = thin_competitor_warning_with_ctx(ctx, s, dir) {
         head_notes.push_str(&format!("<p class=\"note thin\">{}</p>", e(warning)));
+    }
+    for warning in &card_warnings {
+        head_notes.push_str(&format!("<p class=\"note warn\">{}</p>", e(warning)));
     }
     let app_json = if mk.you {
         let app_meta = store_meta_with_fallback(ctx, dir, &mk.app_name, &primary, &primary);
@@ -2893,22 +3177,48 @@ fn compare_part(
             serde_json::Value::Object(m)
         })
         .collect();
-    let cmp_json = serde_json::json!({
-        "primary": primary,
-        "app": app_json,
-        "countries": panel_countries,
-        "sets": sets_json,
-    })
-    .to_string()
-    .replace('<', "\\u003c");
+    let mut cmp_obj = serde_json::Map::new();
+    cmp_obj.insert("primary".into(), serde_json::json!(primary));
+    cmp_obj.insert("app".into(), app_json);
+    cmp_obj.insert(
+        "countries".into(),
+        serde_json::Value::Object(panel_countries),
+    );
+    cmp_obj.insert("sets".into(), serde_json::Value::Array(sets_json));
+    if has_store_cards {
+        let country_names_map: serde_json::Map<String, serde_json::Value> = ccs
+            .iter()
+            .filter_map(|cc| {
+                let n = country_name(cc);
+                (!n.is_empty()).then(|| (cc.clone(), serde_json::json!(n)))
+            })
+            .collect();
+        cmp_obj.insert(
+            "country_names".into(),
+            serde_json::Value::Object(country_names_map),
+        );
+        let cards_map: serde_json::Map<String, serde_json::Value> = cards_by_slug
+            .into_iter()
+            .map(|(k, v)| (k, serde_json::Value::Array(v)))
+            .collect();
+        cmp_obj.insert("cards".into(), serde_json::Value::Object(cards_map));
+    }
+    let cmp_json = serde_json::Value::Object(cmp_obj)
+        .to_string()
+        .replace('<', "\\u003c");
     (format!("{nav_html}{head_notes}{sections}"), cmp_json)
 }
 
 pub fn compare_book(s: &Spec, _dir: &Path) -> String {
     let app = opt_string(get(s, "app.name")).unwrap_or_else(|| "App".into());
     if has_competitors(s) {
+        let keys = if has_any_store_cards(s) {
+            "[\"cmp\",\"order\",\"hide\",\"w\",\"view\"]"
+        } else {
+            "[\"cmp\",\"order\",\"hide\",\"w\"]"
+        };
         format!(
-            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}: compare</title><script>(function(){{var h=location.hash.slice(1),t=\"design.html#part=compare\";if(h){{if(h.indexOf(\"=\")>=0){{var p=new URLSearchParams(h),k=[\"cmp\",\"order\",\"hide\",\"w\"];for(var i=0;i<k.length;i++){{var v=p.get(k[i]);if(v!==null)t+=\"&\"+k[i]+\"=\"+encodeURIComponent(v).replace(/%2C/g,\",\")}}}}else{{t=\"design.html#\"+h}}}}location.replace(t)}})()</script><noscript><meta http-equiv=\"refresh\" content=\"0;url=design.html#part=compare\"></noscript></head><body><p>Compare is now part of the design book: <a href=\"design.html#part=compare\">open Compare in design.html</a>.</p></body></html>\n",
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}: compare</title><script>(function(){{var h=location.hash.slice(1),t=\"design.html#part=compare\";if(h){{if(h.indexOf(\"=\")>=0){{var p=new URLSearchParams(h),k={keys};for(var i=0;i<k.length;i++){{var v=p.get(k[i]);if(v!==null)t+=\"&\"+k[i]+\"=\"+encodeURIComponent(v).replace(/%2C/g,\",\")}}}}else{{t=\"design.html#\"+h}}}}location.replace(t)}})()</script><noscript><meta http-equiv=\"refresh\" content=\"0;url=design.html#part=compare\"></noscript></head><body><p>Compare is now part of the design book: <a href=\"design.html#part=compare\">open Compare in design.html</a>.</p></body></html>\n",
             e(&app)
         )
     } else {
@@ -5664,5 +5974,50 @@ parts:
                 "cached build diverged from uncached build for swap={swap}"
             );
         }
+    }
+
+    #[test]
+    fn store_card_lookups_use_build_cache_and_stay_fast_on_large_book() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        write(&root.join("cards/shared.png"), "img");
+        write(&root.join("cards/own-header.png"), "img");
+        write(&root.join("cards/own-search.png"), "img");
+
+        let mut comps_yaml = String::new();
+        for i in 0..25 {
+            let file = format!("cards/comp-{i}.png");
+            write(&root.join(&file), "img");
+            comps_yaml.push_str(&format!(
+                "  - name: Comp {i}\n    app_store_id: ''\n    store_cards:\n      - kind: header\n        file: {file}\n        medium: picture\n        country: US\n      - kind: header\n        file: cards/shared.png\n        medium: picture\n        country: DE\n      - kind: search\n        file: cards/shared.png\n        medium: first screenshots\n"
+            ));
+        }
+
+        let spec: Spec = serde_norway::from_str(&format!(
+            "app:\n  name: BigDemo\n  store:\n    cards:\n      - kind: header\n        file: cards/own-header.png\n        medium: picture\n      - kind: search\n        file: cards/own-search.png\n        medium: first screenshots\nmarket:\n  countries: [US, GB, DE, FR, ES]\n  locales: [en, de]\ncompetitors:\n{comps_yaml}"
+        ))
+        .unwrap();
+
+        let cached_ctx = BuildCache::new();
+        let started = std::time::Instant::now();
+        let cached_html = design_book_with_cache(&spec, root, &cached_ctx);
+        let elapsed = started.elapsed();
+
+        let uncached_ctx = BuildCache::uncached();
+        let uncached_html = design_book_with_cache(&spec, root, &uncached_ctx);
+
+        assert_eq!(cached_html, uncached_html);
+        // 25 competitors share cards/shared.png twice (50 mentions) plus 25 unique + 2 own = 77 mentions -> 28 distinct files.
+        let cached_checks = cached_ctx.stats.borrow().is_file_checks;
+        let uncached_checks = uncached_ctx.stats.borrow().is_file_checks;
+        assert!(
+            cached_checks < uncached_checks,
+            "BuildCache must dedup is_file checks: cached={cached_checks} uncached={uncached_checks}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "large book with 25 competitors x 5 countries x store_cards took {elapsed:?}"
+        );
     }
 }
