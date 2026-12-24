@@ -1077,7 +1077,7 @@ fn dev_clean_shared_targets_require_cargo_marker_no_git_and_count_outermost_once
             .arg0("cargo")
             .args([
                 "-c",
-                "sleep 60",
+                "sleep 60; :",
                 "cargo",
                 "--target-dir",
                 held_args.to_str().unwrap(),
@@ -1263,7 +1263,7 @@ fn dev_clean_names_leftover_processes_by_cwd_only_and_never_stops_them() {
     // Finding 1: argv containing a worktree path with punctuation must NEVER match.
     let argv_child = KillOnDrop(spawn_detached(Command::new("/bin/sh").args([
         "-c",
-        "sleep 60",
+        "sleep 60; :",
         "sh",
         &format!("{};", live_tree.display()),
     ])));
@@ -2066,5 +2066,250 @@ fn dev_clean_recheck_catches_head_and_tip_changed_to_another_merged_commit() {
     assert!(
         branch_exists(&sb.main, "br-tip-moved"),
         "branch whose tip moved was deleted"
+    );
+}
+
+#[test]
+fn dev_clean_gh_pr_proof_requires_base_main() {
+    let sb = CleanSandbox::new();
+
+    // Stacked branch merged into another feature branch, never into main.
+    run_git(&sb.main, &["checkout", "-b", "stacked-feat"]);
+    fs::write(sb.main.join("stacked.txt"), "stacked\n").unwrap();
+    run_git(&sb.main, &["add", "stacked.txt"]);
+    run_git(&sb.main, &["commit", "-m", "stacked work"]);
+    let stacked_tip = run_git(&sb.main, &["rev-parse", "HEAD"]);
+    run_git(&sb.main, &["checkout", "main"]);
+
+    // Stub gh returns the PR ONLY when `--base main` is NOT requested (simulating a PR whose base
+    // is another feature branch, not main).
+    sb.write_stub(
+        "gh",
+        &format!(
+            "#!/bin/sh\ncase \" $* \" in\n  *\" --base main \"*) exit 0 ;;\n  *) printf 'stacked-feat\\t{stacked_tip}\\t7\\n' ;;\nesac\n"
+        ),
+    );
+
+    let out = sb.run(&["clean", "--yes"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(
+        stdout.contains("KEEP branch stacked-feat unmerged"),
+        "PR merged into a non-main base must not prove merge into main:\n{stdout}"
+    );
+    assert!(branch_exists(&sb.main, "stacked-feat"));
+}
+
+#[test]
+fn dev_clean_fetch_conflict_reports_error_and_lists_prunable_refs() {
+    let sb = CleanSandbox::new();
+
+    // Push branch `foo`, then on origin replace `foo` with `foo/bar` to trigger a D/F fetch conflict.
+    run_git(&sb.main, &["checkout", "-b", "foo"]);
+    fs::write(sb.main.join("foo.txt"), "foo\n").unwrap();
+    run_git(&sb.main, &["add", "foo.txt"]);
+    run_git(&sb.main, &["commit", "-m", "foo"]);
+    run_git(&sb.main, &["push", "-u", "origin", "foo"]);
+    let foo_sha = run_git(&sb.main, &["rev-parse", "HEAD"]);
+    run_git(&sb.main, &["checkout", "main"]);
+    run_git(&sb.main, &["branch", "-D", "foo"]);
+
+    // Mutate bare origin directly so origin/foo is gone and origin/foo/bar exists.
+    run_git(&sb.origin, &["branch", "-D", "foo"]);
+    run_git(&sb.origin, &["branch", "foo/bar", &foo_sha]);
+
+    let out = sb.run(&["clean", "--yes"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(
+        stdout.contains("KEEP remote-tracking refs fetch failed: "),
+        "fetch failure must print the first line of git fetch error:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("LEAVE remote-ref origin/foo — would prune on origin (fetch failed)"),
+        "stale ref named by remote prune --dry-run must be listed even when fetch failed:\n{stdout}"
+    );
+    // Must not auto-repair the conflict.
+    let still_has_foo = Command::new("git")
+        .current_dir(&sb.main)
+        .args(["show-ref", "--verify", "--quiet", "refs/remotes/origin/foo"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    assert!(still_has_foo, "script must not auto-repair fetch conflict");
+}
+
+#[test]
+fn dev_clean_failed_worktree_list_keeps_all_dependents() {
+    let sb = CleanSandbox::new();
+
+    run_git(&sb.main, &["branch", "br-merged-wt-fail"]);
+    make_cargo_target(&sb.main.join("target"), 8_192);
+    let shared = sb.dot_cache().join("appbook-target");
+    make_cargo_target(&shared, 8_192);
+    age_tree(&shared, 8 * 86400);
+    let old_chrome = sb.chrome_cache().join("131.0.6778.87");
+    fs::create_dir_all(&old_chrome).unwrap();
+    fs::write(old_chrome.join("chrome"), vec![b'c'; 8_192]).unwrap();
+
+    let real_git = String::from_utf8_lossy(
+        &Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    sb.write_stub(
+        "git",
+        &format!(
+            "#!/bin/sh\ncase \" $* \" in\n  *\" worktree list \"*) exit 1 ;;\n  *) exec {real_git} \"$@\" ;;\nesac\n"
+        ),
+    );
+
+    let out = sb.run(&["clean", "--yes"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(stdout.contains("KEEP worktrees worktree list unreadable"));
+    assert!(stdout.contains("KEEP branch br-merged-wt-fail worktree list unreadable"));
+    assert!(stdout.contains("KEEP targets worktree list unreadable"));
+    assert!(stdout.contains("KEEP shared-targets worktree list unreadable"));
+    assert!(stdout.contains(&format!(
+        "KEEP {} worktree list unreadable",
+        sb.chrome_cache().display()
+    )));
+    assert!(!stdout.contains("STALE "));
+    assert!(branch_exists(&sb.main, "br-merged-wt-fail"));
+    assert!(sb.main.join("target").exists());
+    assert!(shared.exists());
+    assert!(old_chrome.exists());
+}
+
+#[test]
+fn dev_clean_retire_exit_zero_leaving_folder_is_keep_not_removed() {
+    let sb = CleanSandbox::new();
+    let wt = sb.root.join("wt-noop-retire");
+    run_git(
+        &sb.main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-noop-retire",
+            wt.to_str().unwrap(),
+        ],
+    );
+
+    // Stub exits 0 on retire without actually removing the folder.
+    sb.write_stub(
+        "agent-fleet",
+        "#!/bin/sh\ncase \"${1:-}\" in\n  ps) printf 'AGENT STATE\\n' ;;\n  retire) exit 0 ;;\nesac\n",
+    );
+
+    let out = sb.run(&["clean", "--yes"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(
+        !stdout.contains(&format!("REMOVED worktree {}", wt.display())),
+        "worktree must not be reported REMOVED when folder still exists:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "KEEP worktree {} recheck: retire exited 0 but folder still exists",
+            wt.display()
+        )),
+        "expected KEEP reason when retire left folder behind:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "KEEP branch wt-noop-retire recheck: checked out in {}",
+            wt.display()
+        )),
+        "branch of unretired worktree must also be kept:\n{stdout}"
+    );
+    assert!(wt.exists() && branch_exists(&sb.main, "wt-noop-retire"));
+}
+
+#[test]
+fn dev_clean_retire_refusal_is_keep_with_reason_and_keeps_branch() {
+    let sb = CleanSandbox::new();
+    let wt = sb.root.join("wt-hand-made");
+    run_git(
+        &sb.main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-hand-made",
+            wt.to_str().unwrap(),
+        ],
+    );
+
+    sb.write_stub(
+        "agent-fleet",
+        "#!/bin/sh\ncase \"${1:-}\" in\n  ps) printf 'AGENT STATE\\n' ;;\n  retire)\n    printf 'checking worktree\\n'\n    printf 'refused: worktree was not made by the fleet\\n' >&2\n    exit 1\n    ;;\nesac\n",
+    );
+
+    let out = sb.run(&["clean", "--yes"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "retire refusal must be KEEP, not FAILED:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(!stderr.contains("FAILED worktree"));
+    assert!(
+        stdout.contains(&format!(
+            "KEEP worktree {} recheck: refused: worktree was not made by the fleet",
+            wt.display()
+        )),
+        "retire last-line reason must be shown as KEEP:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "KEEP branch wt-hand-made recheck: checked out in {}",
+            wt.display()
+        )),
+        "branch of refused worktree must also be KEEP:\n{stdout}"
+    );
+    assert!(wt.exists() && branch_exists(&sb.main, "wt-hand-made"));
+}
+
+#[test]
+fn dev_clean_child_reading_stdin_does_not_swallow_remaining_plan() {
+    let sb = CleanSandbox::new();
+    let wt = sb.root.join("wt-stdin");
+    run_git(
+        &sb.main,
+        &["worktree", "add", "-b", "wt-stdin", wt.to_str().unwrap()],
+    );
+    make_cargo_target(&sb.main.join("target"), 8_192);
+    let dead_lock = sb.lock_dir().join("stdin.lock");
+    fs::create_dir_all(&dead_lock).unwrap();
+    fs::write(dead_lock.join("pid"), "99999999\n").unwrap();
+
+    // Stub drains stdin (`cat >/dev/null`) before retiring the worktree.
+    let main = sb.main.display();
+    sb.write_stub(
+        "agent-fleet",
+        &format!(
+            "#!/bin/sh\ncase \"${{1:-}}\" in\n  ps) printf 'AGENT STATE\\n' ;;\n  retire)\n    cat >/dev/null\n    git -C \"{main}\" worktree remove \"$3\"\n    ;;\nesac\n"
+        ),
+    );
+
+    let out = sb.run(&["clean", "--yes"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(!wt.exists(), "worktree should be retired");
+    assert!(
+        !branch_exists(&sb.main, "wt-stdin"),
+        "branch should be removed"
+    );
+    assert!(!sb.main.join("target").exists(), "target should be removed");
+    assert!(!dead_lock.exists(), "dead lock should be removed");
+    assert!(
+        stdout.contains("Freed: 4/4 actions"),
+        "all 4 planned actions must run even when a child reads stdin:\n{stdout}"
     );
 }

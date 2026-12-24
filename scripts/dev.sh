@@ -173,7 +173,7 @@ worktrees_root() {
 }
 collect_pinned_chrome_versions() {
   cpv_out="$1"; : > "$cpv_out"; CHROME_PINS_OK=0
-  [ -s "$WTS_FILE" ] || return 0
+  [ "$WTS_OK" = "1" ] && [ -s "$WTS_FILE" ] || return 0
   cpv_any=0
   while IFS="$US" read -r cpv_wt _ _ _ _ cpv_prunable; do
     [ -n "$cpv_wt" ] || continue
@@ -225,7 +225,7 @@ newest_mtime() {
 
 collect_ps() {
   out="$1"; raw="$out.raw"; PS_OK=0; : > "$out"
-  if bounded 10 ps -Ao pid=,ppid=,etime=,args= > "$raw" 2>/dev/null; then
+  if bounded 10 ps -Ao pid=,ppid=,etime=,args= </dev/null > "$raw" 2>/dev/null; then
     awk '{
       sub(/^[ \t]+/, ""); if ($0 == "") next
       pid = $1; ppid = $2; etime = $3
@@ -238,15 +238,15 @@ collect_ps() {
 }
 
 # lsof exit status note:
-# Without file-path search arguments (`lsof -w -a -d cwd -Fpn` and `lsof -w -nP -Fn`),
-# inaccessible mounts or other-user entries produce warnings and still exit 0; `-w` suppresses
-# `/dev` warnings. A non-zero exit (1 on error, 124/137/143 on timeout/signal) means the
-# inventory may be truncated or failed, so we NEVER pipe lsof and ALWAYS check its exit status
-# directly before trusting its output.
+# Without file-path search arguments (`lsof -w -nP -Fpfn`), inaccessible mounts or other-user
+# entries produce warnings and still exit 0; `-w` suppresses `/dev` warnings. One pass captures
+# both `fcwd` (process working dirs) and all `n/...` open paths (`ftxt`, open fds). A non-zero
+# exit (1 on error, 124/137/143 on timeout/signal) means the inventory may be truncated or failed,
+# so we NEVER pipe lsof and ALWAYS check its exit status directly before trusting its output.
 run_lsof_to_file() {
   rl_out="$1"; shift
   command -v lsof >/dev/null 2>&1 || return 1
-  bounded 20 lsof -w "$@" > "$rl_out" 2>/dev/null
+  bounded 20 lsof -w "$@" </dev/null > "$rl_out" 2>/dev/null
 }
 
 collect_proc_cwds() {
@@ -257,9 +257,12 @@ collect_proc_cwds() {
       > "$raw" || true
     norm="$raw"
   else
-    lsof_raw="$SNAP_DIR/lsof_cwds.raw"
-    run_lsof_to_file "$lsof_raw" -a -d cwd -Fpn || return 0
-    awk '/^p/ { pid = substr($0, 2) } /^n/ { cwd = substr($0, 2); if (pid != "" && cwd != "") printf "%s\t%s\n", pid, cwd }' "$lsof_raw" > "$raw" || return 0
+    [ "$LSOF_OK" = "1" ] || return 0
+    awk '
+      /^p/ { pid = substr($0, 2); fd = ""; next }
+      /^f/ { fd = substr($0, 2); next }
+      /^n/ { if (fd == "cwd" && pid != "") { cwd = substr($0, 2); sub(/ \(deleted\)$/, "", cwd); if (cwd != "") printf "%s\t%s\n", pid, cwd } }
+    ' "$LSOF_FILE" > "$raw" || return 0
     norm="$SNAP_DIR/norm_cwds.tsv"; map="$SNAP_DIR/cwd_map.tsv"; : > "$map"
     awk -F '\t' '$2 != "" && !seen[$2]++ { print $2 }' "$raw" | while IFS= read -r cwd; do printf '%s\t%s\n' "$cwd" "$(phys_path "$cwd")" >> "$map"; done
     awk -F '\t' 'NR == FNR { phys[$1] = $2; next } { printf "%s\t%s\n", $1, (($2 in phys) ? phys[$2] : $2) }' "$map" "$raw" > "$norm"
@@ -279,9 +282,8 @@ collect_open_paths() {
     awk -F '\t' '$4 ~ /^\// { print $4 }' "$CWDS_FILE" >> "$out"
     if [ -s "$out" ] && [ "$CWDS_OK" = "1" ]; then awk '!seen[$0]++' "$out" > "$out.d" && mv "$out.d" "$out"; OPEN_PATHS_OK=1; fi
   else
-    lsof_raw="$SNAP_DIR/lsof_open.raw"
-    run_lsof_to_file "$lsof_raw" -nP -Fn || return 0
-    awk '/^n\// { sub(/ \(deleted\)$/, "", $0); print substr($0, 2) }' "$lsof_raw" > "$out" || return 0
+    [ "$LSOF_OK" = "1" ] || return 0
+    awk '/^n\// { sub(/ \(deleted\)$/, "", $0); print substr($0, 2) }' "$LSOF_FILE" > "$out" || return 0
     if [ -s "$out" ]; then awk '!seen[$0]++' "$out" > "$out.d" && mv "$out.d" "$out"; OPEN_PATHS_OK=1; fi
   fi
 }
@@ -319,7 +321,7 @@ collect_cargo_target_envs() {
 collect_live_agents() {
   out="$1"; raw="$out.raw"; : > "$out"; AGENTS_OK=0
   command -v agent-fleet >/dev/null 2>&1 || { AGENTS_OK=1; return 0; }
-  if bounded 10 agent-fleet ps > "$raw" 2>/dev/null; then
+  if bounded 10 agent-fleet ps </dev/null > "$raw" 2>/dev/null; then
     AGENTS_OK=1
     awk '/^HOSTS/ || /^RESOURCE/ || /^QUOTA/ { exit }
       /^agent:/ { if ($2 == "dead" || $2 == "gone" || $2 == "stopped" || $2 == "retired") next; name = $1; sub(/^.*\//, "", name); if (name != "") print name }' \
@@ -330,14 +332,16 @@ collect_live_agents() {
 collect_merged_prs() {
   out="$1"; : > "$out"; GH_OK=0
   [ -n "$slug" ] && command -v gh >/dev/null 2>&1 || return 0
-  if bounded 30 gh pr list -R "$slug" --state merged --limit 1000 --json headRefName,headRefOid,number \
-    -q '.[] | "\(.headRefName)\t\(.headRefOid)\t\(.number)"' 2>/dev/null > "$out"; then
+  if bounded 30 gh pr list -R "$slug" --state merged --base main --limit 1000 --json headRefName,headRefOid,number \
+    -q '.[] | "\(.headRefName)\t\(.headRefOid)\t\(.number)"' </dev/null 2>/dev/null > "$out"; then
     GH_OK=1
   fi
 }
 
 collect_worktrees() {
-  git -C "$REPO_ROOT" worktree list --porcelain 2>/dev/null | awk '
+  cw_out="$1"; cw_raw="$cw_out.raw"; : > "$cw_out"; WTS_OK=0
+  git -C "$REPO_ROOT" worktree list --porcelain </dev/null > "$cw_raw" 2>/dev/null || return 0
+  awk '
     function flush() {
       if (wt != "") { idx++; printf "%s\037%s\037%s\037%s\037%s\037%s\n", wt, head, branch, (idx == 1 || bare == 1 ? 1 : 0), locked, prunable }
       wt = ""; head = ""; branch = ""; bare = 0; locked = 0; prunable = 0
@@ -351,19 +355,24 @@ collect_worktrees() {
     /^prunable/  { prunable = 1; next }
     /^$/         { flush(); next }
     END          { flush() }
-  ' > "$1"
+  ' "$cw_raw" > "$cw_out" || { : > "$cw_out"; return 0; }
+  if [ -s "$cw_out" ]; then WTS_OK=1; fi
 }
 
 refresh_worktrees() {
   collect_worktrees "$WTS_FILE"
   : > "$SEEN_WTS"
-  awk -F "$US" 'NF { print $1 }' "$WTS_FILE" | while IFS= read -r swt; do
-    if [ -n "$swt" ]; then phys_path "$swt" >> "$SEEN_WTS"; fi
-  done
+  if [ "$WTS_OK" = "1" ]; then
+    awk -F "$US" 'NF { print $1 }' "$WTS_FILE" | while IFS= read -r swt; do
+      if [ -n "$swt" ]; then phys_path "$swt" >> "$SEEN_WTS"; fi
+    done
+  fi
   collect_pinned_chrome_versions "$CHROME_PINS_FILE"
 }
 
 collect_runtime_snapshot() {
+  LSOF_FILE="$SNAP_DIR/lsof.raw"; LSOF_OK=0
+  if ! procfs_available && run_lsof_to_file "$LSOF_FILE" -nP -Fpfn; then LSOF_OK=1; fi
   collect_ps "$PS_FILE"
   collect_proc_cwds "$CWDS_FILE" "$PS_FILE"
   collect_live_agents "$AGENTS_FILE"
@@ -379,15 +388,20 @@ collect_git_snapshot() {
   REMOTE_REFS_FILE="$SNAP_DIR/remote_refs.txt"; CHROME_PINS_FILE="$SNAP_DIR/chrome_pins.txt"
   : > "$SEEN_WTS"; : > "$REMOTE_REFS_FILE"; : > "$CHROME_PINS_FILE"
 
-  FETCH_OK=0; PRUNE_PROBE_OK=0
-  if [ -n "$origin_url" ] && bounded 30 git -C "$REPO_ROOT" fetch -q --no-prune origin 2>/dev/null; then
-    FETCH_OK=1
-    if cs_probe=$(git -C "$REPO_ROOT" remote prune origin --dry-run 2>/dev/null); then
+  FETCH_OK=0; FETCH_ERR=""; PRUNE_PROBE_OK=0
+  if [ -n "$origin_url" ]; then
+    fetch_err_file="$SNAP_DIR/fetch.err"
+    if bounded 30 git -C "$REPO_ROOT" fetch -q --no-prune origin </dev/null >/dev/null 2>"$fetch_err_file"; then
+      FETCH_OK=1
+    else
+      FETCH_ERR=$(awk 'NF { print; exit }' "$fetch_err_file" 2>/dev/null || true)
+    fi
+    if cs_probe=$(bounded 30 git -C "$REPO_ROOT" remote prune origin --dry-run </dev/null 2>/dev/null); then
       PRUNE_PROBE_OK=1
       printf '%s\n' "$cs_probe" | awk '/\[would prune\]/ { print $NF }' > "$REMOTE_REFS_FILE"
     fi
   fi
-  if git -C "$REPO_ROOT" rev-parse --verify origin/main >/dev/null 2>&1; then HAS_ORIGIN_MAIN=1; else HAS_ORIGIN_MAIN=0; fi
+  if git -C "$REPO_ROOT" rev-parse --verify origin/main </dev/null >/dev/null 2>&1; then HAS_ORIGIN_MAIN=1; else HAS_ORIGIN_MAIN=0; fi
 
   collect_merged_prs "$PRS_FILE"
   refresh_worktrees
@@ -513,6 +527,7 @@ set_stale() { VERDICT="STALE"; VERDICT_REASON="$1"; return 0; }
 
 judge_worktree() {
   jw_wt="$1"; jw_exp_head="${2:-}"; jw_exp_br="${3:-}"
+  [ "$WTS_OK" = "1" ] || { set_keep "worktree list unreadable"; return 1; }
   [ -d "$jw_wt" ] || { set_keep "already gone"; return 1; }
   jw_phys=$(phys_path "$jw_wt")
   jw_row=$(awk -F "$US" -v w="$jw_wt" '$1 == w { print; exit }' "$WTS_FILE")
@@ -559,7 +574,8 @@ EOF
 judge_branch() {
   jb_br="$1"; jb_exp="${2:-}"
   case "$jb_br" in main|master) set_keep "default branch"; return 1 ;; esac
-  jb_tip=$(git -C "$REPO_ROOT" rev-parse --verify "refs/heads/$jb_br" 2>/dev/null) || { set_keep "already gone"; return 1; }
+  [ "$WTS_OK" = "1" ] || { set_keep "worktree list unreadable"; return 1; }
+  jb_tip=$(git -C "$REPO_ROOT" rev-parse --verify "refs/heads/$jb_br" </dev/null 2>/dev/null) || { set_keep "already gone"; return 1; }
   if [ -n "$jb_exp" ]; then
     [ "$jb_tip" = "$jb_exp" ] || { set_keep "tip changed since plan"; return 1; }
     jb_wt=$(awk -F "$US" -v b="$jb_br" '$3 == b { print $1; exit }' "$WTS_FILE")
@@ -574,6 +590,7 @@ judge_branch() {
 
 judge_target() {
   jt_wt="$1"; jt_br="$2"; jt_main="$3"; jt_p="$jt_wt/target"
+  [ "$WTS_OK" = "1" ] || { set_keep "worktree list unreadable"; return 1; }
   [ -d "$jt_p" ] || { set_keep "already gone"; return 1; }
   is_cargo_target_dir "$jt_p" || { set_keep "not a safe cargo target directory"; return 1; }
   [ "$AGENTS_OK" = "1" ] || { set_keep "live agents unknown"; return 1; }
@@ -595,6 +612,7 @@ judge_chrome() {
   jc_e="$1"
   [ -e "$jc_e" ] || { set_keep "already gone"; return 1; }
   [ ! -L "$jc_e" ] || { set_keep "symlink"; return 1; }
+  [ "$WTS_OK" = "1" ] || { set_keep "worktree list unreadable"; return 1; }
   [ "$CHROME_PINS_OK" = "1" ] || { set_keep "pinned Chrome version unknown"; return 1; }
   jc_ver=$(basename "$jc_e")
   if grep -qxF "$jc_ver" "$CHROME_PINS_FILE" 2>/dev/null; then
@@ -622,6 +640,7 @@ judge_temp_entry() {
 
 judge_shared_target() {
   jst_p="$1"; jst_re="${2:-0}"
+  [ "$WTS_OK" = "1" ] || { set_keep "worktree list unreadable"; return 1; }
   [ -e "$jst_p" ] || { set_keep "already gone"; return 1; }
   [ ! -L "$jst_p" ] || { set_keep "symlink"; return 1; }
   inside_registered_worktree "$jst_p" && { set_keep "inside registered worktree"; return 1; }
@@ -664,6 +683,7 @@ add_plan() {
 }
 
 plan_worktrees() {
+  if [ "$WTS_OK" != "1" ]; then printf 'KEEP worktrees worktree list unreadable\n'; return 0; fi
   has_fleet=0; command -v agent-fleet >/dev/null 2>&1 && has_fleet=1
   while IFS="$US" read -r wt head branch _ _ prunable; do
     [ -n "$wt" ] || continue
@@ -716,13 +736,14 @@ plan_branches() {
       wt_tied=$(awk -F "$US" -v b="$br" '$1 == b { print $2; exit }' "$STALE_WT_BRANCHES")
       if [ -n "$wt_tied" ]; then add_plan "branch" "$br" "$wt_tied" "0" "$VERDICT_REASON; worktree retired" "$tip"
       else add_plan "branch" "$br" "" "0" "$VERDICT_REASON" "$tip"; fi
-    elif [ "$HAS_ORIGIN_MAIN" = "1" ]; then
+    elif [ "$WTS_OK" != "1" ] || [ "$HAS_ORIGIN_MAIN" = "1" ]; then
       printf 'KEEP branch %s %s\n' "$br" "$VERDICT_REASON"
     fi
   done < "$bf"
 }
 
 plan_targets() {
+  if [ "$WTS_OK" != "1" ]; then printf 'KEEP targets worktree list unreadable\n'; return 0; fi
   while IFS="$US" read -r wt _ branch is_main _ prunable; do
     [ -n "$wt" ] && [ "$prunable" != "1" ] && [ -d "$wt/target" ] || continue
     grep -qxF "$(phys_path "$wt")" "$STALE_WTS" 2>/dev/null && continue
@@ -734,6 +755,7 @@ plan_targets() {
 
 plan_chrome() {
   cdir=$(chrome_cache_dir); [ -d "$cdir" ] || return 0
+  if [ "$WTS_OK" != "1" ]; then printf 'KEEP %s worktree list unreadable\n' "$cdir"; return 0; fi
   if [ "$CHROME_PINS_OK" != "1" ]; then printf 'KEEP %s pinned Chrome version unknown\n' "$cdir"; return 0; fi
   for entry in "$cdir"/*; do
     [ -e "$entry" ] || continue
@@ -808,6 +830,7 @@ plan_shared_targets() {
   SHARED_TARGETS_SEEN="$TMP_WORK/shared_targets_outer.txt"; raw_sdirs="$TMP_WORK/shared_target_dirs.raw"
   bases="$TMP_WORK/shared_target_bases.txt"; seen_symlinks="$TMP_WORK/shared_target_symlinks.txt"
   : > "$SHARED_TARGETS_SEEN"; : > "$raw_sdirs"; : > "$bases"; : > "$seen_symlinks"
+  if [ "$WTS_OK" != "1" ]; then printf 'KEEP shared-targets worktree list unreadable\n'; return 0; fi
   dc=$(dot_cache_dir); [ -d "$dc" ] && [ ! -L "$dc" ] || return 0
   for d in "$dc/appbook-target" "$dc/appbook/target" "$dc/cargo-targets/appbook" "$dc"/*appbook*target* "$dc"/*target*appbook*; do
     [ -e "$d" ] || [ -L "$d" ] || continue
@@ -885,11 +908,20 @@ plan_named_cache_and_gate() {
 
 plan_remote_refs() {
   [ -n "$origin_url" ] || return 0
-  [ "$FETCH_OK" = "1" ] || { printf 'KEEP remote-tracking refs fetch failed\n'; return 0; }
+  if [ "$FETCH_OK" != "1" ]; then
+    if [ -n "$FETCH_ERR" ]; then printf 'KEEP remote-tracking refs fetch failed: %s\n' "$FETCH_ERR"
+    else printf 'KEEP remote-tracking refs fetch failed\n'; fi
+    if [ "$PRUNE_PROBE_OK" = "1" ] && [ -s "$REMOTE_REFS_FILE" ]; then
+      while IFS= read -r ref; do
+        case "$ref" in origin/*) printf 'LEAVE remote-ref %s — would prune on origin (fetch failed)\n' "$ref" ;; esac
+      done < "$REMOTE_REFS_FILE"
+    fi
+    return 0
+  fi
   [ "$PRUNE_PROBE_OK" = "1" ] || { printf 'KEEP remote-tracking refs origin unreachable\n'; return 0; }
   while IFS= read -r ref; do
     case "$ref" in origin/*) ;; *) continue ;; esac
-    if git -C "$REPO_ROOT" show-ref --verify --quiet "refs/remotes/$ref" 2>/dev/null; then
+    if git -C "$REPO_ROOT" show-ref --verify --quiet "refs/remotes/$ref" </dev/null 2>/dev/null; then
       add_plan "remote-ref" "$ref" "" "0" "no longer exists on origin"
     fi
   done < "$REMOTE_REFS_FILE"
@@ -926,24 +958,37 @@ apply_plan() {
   collect_git_snapshot "$TMP_WORK/apply-state"
   REFS_PRUNED=0; OK=0; FAIL=0; FREED_BYTES=0
 
-  while IFS="$US" read -r kind target extra bytes _ meta1 meta2 meta3; do
+  exec 3< "$PLAN_FILE"
+  while IFS="$US" read -r kind target extra bytes _ meta1 meta2 meta3 <&3; do
     [ -n "$kind" ] || continue
     case "$kind" in
       worktree)
         refresh_worktrees
         collect_runtime_snapshot
         if judge_worktree "$target" "$meta1" "$meta2"; then
-          if command -v agent-fleet >/dev/null 2>&1 \
-            && agent-fleet retire --worktree "$target" >/dev/null 2>&1; then
-            OK=$((OK + 1)); FREED_BYTES=$(add_bytes "$FREED_BYTES" "$bytes")
-            printf 'REMOVED worktree %s (%s)\n' "$target" "$(fmt_bytes "$bytes")"
-          else FAIL=$((FAIL + 1)); printf 'FAILED worktree %s\n' "$target" >&2; fi
+          if command -v agent-fleet >/dev/null 2>&1; then
+            wt_out_file="$TMP_WORK/retire.out"
+            if agent-fleet retire --worktree "$target" </dev/null >"$wt_out_file" 2>&1; then
+              if [ ! -e "$target" ]; then
+                OK=$((OK + 1)); FREED_BYTES=$(add_bytes "$FREED_BYTES" "$bytes")
+                printf 'REMOVED worktree %s (%s)\n' "$target" "$(fmt_bytes "$bytes")"
+              else
+                wt_last=$(awk 'NF { last = $0 } END { print last }' "$wt_out_file" 2>/dev/null || true)
+                recheck_keep "$kind" "$target" "${wt_last:-retire exited 0 but folder still exists}"
+              fi
+            else
+              wt_last=$(awk 'NF { last = $0 } END { print last }' "$wt_out_file" 2>/dev/null || true)
+              recheck_keep "$kind" "$target" "${wt_last:-retire refused}"
+            fi
+          else
+            recheck_keep "$kind" "$target" "agent-fleet not found"
+          fi
         else recheck_keep "$kind" "$target" "$VERDICT_REASON"; fi
         ;;
       branch)
         refresh_worktrees
         if judge_branch "$target" "$meta1"; then
-          if berr=$(git -C "$REPO_ROOT" branch -D "$target" 2>&1); then
+          if berr=$(git -C "$REPO_ROOT" branch -D "$target" </dev/null 2>&1); then
             OK=$((OK + 1)); printf 'REMOVED branch %s (0 B)\n' "$target"
           else
             case "$berr" in
@@ -974,13 +1019,13 @@ apply_plan() {
       remote-ref)
         if [ "$FETCH_OK" != "1" ]; then recheck_keep "$kind" "$target" "fetch failed"
         elif [ "$REFS_PRUNED" -eq 0 ]; then
-          if bounded 30 git -C "$REPO_ROOT" fetch -q --prune origin 2>/dev/null; then
+          if bounded 30 git -C "$REPO_ROOT" fetch -q --prune origin </dev/null 2>/dev/null; then
             REFS_PRUNED=1
-            if ! git -C "$REPO_ROOT" show-ref --verify --quiet "refs/remotes/$target" 2>/dev/null; then
+            if ! git -C "$REPO_ROOT" show-ref --verify --quiet "refs/remotes/$target" </dev/null 2>/dev/null; then
               OK=$((OK + 1)); printf 'REMOVED remote-ref %s (0 B)\n' "$target"
             else recheck_keep "$kind" "$target" "upstream ref returned"; fi
           else FAIL=$((FAIL + 1)); printf 'FAILED remote-ref %s\n' "$target" >&2; fi
-        elif ! git -C "$REPO_ROOT" show-ref --verify --quiet "refs/remotes/$target" 2>/dev/null; then
+        elif ! git -C "$REPO_ROOT" show-ref --verify --quiet "refs/remotes/$target" </dev/null 2>/dev/null; then
           OK=$((OK + 1)); printf 'REMOVED remote-ref %s (0 B)\n' "$target"
         else recheck_keep "$kind" "$target" "upstream ref returned"; fi
         ;;
@@ -1000,7 +1045,8 @@ apply_plan() {
         else FAIL=$((FAIL + 1)); printf 'FAILED %s %s\n' "$kind" "$target" >&2; fi
         ;;
     esac
-  done < "$PLAN_FILE"
+  done
+  exec 3<&-
 
   printf 'Freed: %s/%s %s, %s (%s bytes)\n' "$OK" "$PLAN_COUNT" "$act_word" "$(fmt_bytes "$FREED_BYTES")" "$FREED_BYTES"
   [ "$FAIL" -eq 0 ]
