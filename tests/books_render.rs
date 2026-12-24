@@ -7,7 +7,7 @@ use appbook::detect::{HttpGet, HttpResponse};
 use appbook::spec::{load, Spec};
 use appbook::store::fetch_store;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 fn yaml(x: &str) -> Spec {
@@ -1265,4 +1265,116 @@ fn a_capture_s_language_is_read_inside_the_project() {
         "renders/de/home-390.jpg",
         "boards/de-DE/home.html"
     ));
+}
+
+fn write_phone_width_project(dir: &Path) {
+    fs::create_dir_all(dir.join("boards")).unwrap();
+    fs::write(dir.join("boards/home.html"), "<p>home</p>").unwrap();
+}
+
+fn phone_width_spec() -> Spec {
+    yaml("parts:\n  web:\n    sections:\n      - section: Home\n        boards: boards/*.html\n")
+}
+
+#[test]
+fn folders_above_the_project_never_decide_phone_board_width() {
+    let t = tmp();
+    let plain = t.path().join("plain/project");
+    let nested = t.path().join("ios/project");
+    for dir in [&plain, &nested] {
+        write_phone_width_project(dir);
+    }
+    let s = phone_width_spec();
+    let plain_widths: Vec<_> = boards(&s, &plain).iter().map(|b| b.w).collect();
+    let nested_widths: Vec<_> = boards(&s, &nested).iter().map(|b| b.w).collect();
+    assert_eq!(plain_widths, nested_widths);
+    assert_eq!(design_book(&s, &plain), design_book(&s, &nested));
+}
+
+#[test]
+fn phone_board_width_and_narrow_are_whole_file_name_parts() {
+    let t = tmp();
+    let dir = t.path();
+    fs::create_dir_all(dir.join("boards")).unwrap();
+    for name in [
+        "wide-3900.html",
+        "wide-390x.html",
+        "unnarrow.html",
+        "narrower.html",
+        "phone-390.html",
+        "phone-390x844.html",
+        "phone-narrow.html",
+    ] {
+        fs::write(dir.join("boards").join(name), "<p>x</p>").unwrap();
+    }
+    let s = phone_width_spec();
+    let widths: std::collections::HashMap<String, u32> = boards(&s, dir)
+        .iter()
+        .map(|b| {
+            (
+                b.file.file_name().unwrap().to_string_lossy().to_string(),
+                b.w,
+            )
+        })
+        .collect();
+    for name in [
+        "wide-3900.html",
+        "wide-390x.html",
+        "unnarrow.html",
+        "narrower.html",
+    ] {
+        assert_eq!(widths[name], 1280, "{name}");
+    }
+    for name in ["phone-390.html", "phone-390x844.html", "phone-narrow.html"] {
+        assert_eq!(widths[name], 390, "{name}");
+    }
+}
+
+fn write_beside_board_project(root: &Path) -> PathBuf {
+    let dir = root.join("product/appbook");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("appbook.yaml"), "parts: {}\n").unwrap();
+    for file in [
+        "product/design/ios/a.html",
+        "product/design/phone/b.html",
+        "product/design/web/c.html",
+    ] {
+        let path = root.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "<p>x</p>").unwrap();
+    }
+    dir
+}
+
+fn beside_board_spec() -> Spec {
+    yaml("parts:\n  web:\n    sections:\n      - section: Home\n        boards: [../design/ios/a.html, ../design/phone/b.html, ../design/web/c.html]\n")
+}
+
+fn widths_by_file_name(s: &Spec, dir: &Path) -> std::collections::HashMap<String, u32> {
+    boards(s, dir)
+        .iter()
+        .map(|b| {
+            (
+                b.file.file_name().unwrap().to_string_lossy().to_string(),
+                b.w,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn board_folders_relative_to_appbook_yaml_decide_phone_width() {
+    let t = tmp();
+    let plain = write_beside_board_project(&t.path().join("plain/project"));
+    let nested = write_beside_board_project(&t.path().join("ios/project"));
+    let s = beside_board_spec();
+    let plain_widths = widths_by_file_name(&s, &plain);
+    let nested_widths = widths_by_file_name(&s, &nested);
+    for (root, widths) in [("plain", &plain_widths), ("nested", &nested_widths)] {
+        assert_eq!(widths["a.html"], 390, "{root} ios board");
+        assert_eq!(widths["b.html"], 390, "{root} phone board");
+        assert_eq!(widths["c.html"], 1280, "{root} web board");
+    }
+    assert_eq!(plain_widths, nested_widths);
+    assert_eq!(design_book(&s, &plain), design_book(&s, &nested));
 }

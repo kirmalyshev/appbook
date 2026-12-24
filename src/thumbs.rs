@@ -9,6 +9,7 @@ use std::io::{BufRead, BufReader};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tungstenite::{connect, stream::MaybeTlsStream, Message, WebSocket};
 
@@ -370,6 +371,7 @@ const CHROME_ARGS: &[&str] = &[
 
 struct CdpBrowser {
     child: Child,
+    profile: PathBuf,
     ws: WebSocket<MaybeTlsStream<TcpStream>>,
     next_id: u64,
     browser_context: String,
@@ -393,25 +395,98 @@ fn cdp_error(e: tungstenite::Error) -> String {
     }
 }
 
+static PROFILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn new_chrome_profile() -> Result<PathBuf, String> {
+    for _ in 0..100 {
+        let millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|x| x.as_millis())
+            .unwrap_or(0);
+        let serial = PROFILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let profile = std::env::temp_dir().join(format!(
+            "appbook-chrome-{millis}{}{serial}",
+            std::process::id()
+        ));
+        #[cfg(unix)]
+        let dir = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut dir = fs::DirBuilder::new();
+            dir.mode(0o700);
+            dir
+        };
+        #[cfg(not(unix))]
+        let dir = fs::DirBuilder::new();
+        match dir.create(&profile) {
+            Ok(()) => return Ok(profile),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", profile.display())),
+        }
+    }
+    Err("could not create a unique Chromium profile folder".into())
+}
+
+fn remove_chrome_profile(profile: &Path) {
+    for _ in 0..20 {
+        if fs::remove_dir_all(profile).is_ok() || !profile.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn wait_for_chrome(child: &mut Child, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn kill_chrome(child: &mut Child, profile: &Path) {
+    let _ = child.kill();
+    let _ = child.wait();
+    remove_chrome_profile(profile);
+}
+
+fn stop_chrome(child: &mut Child, profile: &Path) {
+    if !wait_for_chrome(child, Duration::from_secs(3)) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    remove_chrome_profile(profile);
+}
+
 impl CdpBrowser {
     fn launch(log: &mut dyn FnMut(&str)) -> Result<Self, String> {
         let chrome = ensure_chromium(log)?;
-        let profile = std::env::temp_dir().join(format!(
-            "appbook-chrome-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|x| x.as_millis())
-                .unwrap_or(0)
-        ));
-        let mut child = Command::new(&chrome)
+        let profile = new_chrome_profile()?;
+        let mut child = match Command::new(&chrome)
             .args(CHROME_ARGS)
             .arg(format!("--user-data-dir={}", profile.display()))
             .arg("about:blank")
             .stderr(Stdio::piped())
             .stdout(Stdio::null())
             .spawn()
-            .map_err(|e| chrome_start_error(&chrome, format!("{}: {e}", chrome.display())))?;
-        let stderr = child.stderr.take().ok_or("Chromium stderr was not piped")?;
+        {
+            Ok(child) => child,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&profile);
+                return Err(chrome_start_error(
+                    &chrome,
+                    format!("{}: {e}", chrome.display()),
+                ));
+            }
+        };
+        let Some(stderr) = child.stderr.take() else {
+            kill_chrome(&mut child, &profile);
+            return Err("Chromium stderr was not piped".into());
+        };
         let mut reader = BufReader::new(stderr);
         let mut line = String::new();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -419,7 +494,7 @@ impl CdpBrowser {
             line.clear();
             match reader.read_line(&mut line) {
                 Ok(0) => {
-                    let _ = child.kill();
+                    kill_chrome(&mut child, &profile);
                     return Err(chrome_start_error(
                         &chrome,
                         "Chromium exited before exposing CDP",
@@ -433,17 +508,26 @@ impl CdpBrowser {
                         break u;
                     }
                 }
-                Err(e) => return Err(e.to_string()),
+                Err(e) => {
+                    kill_chrome(&mut child, &profile);
+                    return Err(e.to_string());
+                }
             }
             if Instant::now() > deadline {
-                let _ = child.kill();
+                kill_chrome(&mut child, &profile);
                 return Err(chrome_start_error(
                     &chrome,
                     "timed out waiting for Chromium CDP",
                 ));
             }
         };
-        let (mut ws, _) = connect(&wsurl).map_err(|e| format!("{wsurl}: {e}"))?;
+        let (mut ws, _) = match connect(&wsurl) {
+            Ok(connected) => connected,
+            Err(e) => {
+                kill_chrome(&mut child, &profile);
+                return Err(format!("{wsurl}: {e}"));
+            }
+        };
         if let MaybeTlsStream::Plain(stream) = ws.get_mut() {
             // A page must never hang the whole run: treat half a minute without a CDP reply as that capture's failure.
             let _ =
@@ -451,6 +535,7 @@ impl CdpBrowser {
         }
         let mut browser = Self {
             child,
+            profile,
             ws,
             next_id: 0,
             browser_context: String::new(),
@@ -472,6 +557,15 @@ impl CdpBrowser {
             })
             .unwrap_or_default();
         Ok(browser)
+    }
+
+    fn post(&mut self, method: &str, params: serde_json::Value, session: Option<&str>) {
+        self.next_id += 1;
+        let mut msg = json!({ "id": self.next_id, "method": method, "params": params });
+        if let Some(session) = session {
+            msg["sessionId"] = json!(session);
+        }
+        let _ = self.ws.send(Message::Text(msg.to_string().into()));
     }
 
     fn send(
@@ -561,8 +655,8 @@ impl CdpBrowser {
 
 impl Drop for CdpBrowser {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.post("Browser.close", json!({}), None);
+        stop_chrome(&mut self.child, &self.profile);
     }
 }
 

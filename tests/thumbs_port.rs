@@ -10,6 +10,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
@@ -35,6 +36,49 @@ impl EnvVarReset {
         Self(key, old)
     }
 }
+
+fn own_chrome_profiles(root: &Path) -> Vec<String> {
+    let mut out: Vec<String> = fs::read_dir(root)
+        .unwrap()
+        .filter_map(|x| x.ok())
+        .filter_map(|x| x.file_name().into_string().ok())
+        .filter(|x| {
+            x.strip_prefix("appbook-chrome-")
+                .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn browser_processes_using(root: &Path) -> Vec<String> {
+    let out = Command::new("ps")
+        .args(["-A", "-ww", "-o", "pid=,args="])
+        .output()
+        .expect("ps is needed to count browser processes");
+    let needle = format!("{}/appbook-chrome-", root.display());
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| line.contains(&needle))
+        .map(str::to_string)
+        .collect()
+}
+
+fn assert_no_browser_processes_using(root: &Path) {
+    for _ in 0..50 {
+        let left = browser_processes_using(root);
+        if left.is_empty() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!(
+        "browser processes still use {}: {:?}",
+        root.display(),
+        browser_processes_using(root)
+    );
+}
+
 impl Drop for EnvVarReset {
     fn drop(&mut self) {
         if let Some(value) = &self.1 {
@@ -654,4 +698,75 @@ fn chromium_resolution_prefers_appbook_chrome_then_pinned_cache() {
         let p = ensure_chromium(&mut |_| {}).unwrap();
         assert_eq!(p, pinned_chrome_path());
     }
+}
+
+fn profile_test_project(root: &Path) -> Spec {
+    fs::create_dir_all(root.join("b")).unwrap();
+    fs::write(root.join("b/one.html"), "<p>one</p>").unwrap();
+    yaml("screens:\n  - section: S\n    boards: b/*.html\n")
+}
+
+fn own_tmpdir() -> (TempDir, EnvVarReset) {
+    let tmpdir = tempfile::Builder::new()
+        .prefix("appbook-test-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let reset = EnvVarReset::set("TMPDIR", tmpdir.path().to_str().unwrap());
+    (tmpdir, reset)
+}
+
+#[cfg(unix)]
+#[test]
+fn chrome_profile_is_removed_after_a_run() {
+    let _guard = test_lock();
+    let t = tmp();
+    let (tmpdir, _tmp) = own_tmpdir();
+    let tmpdir = tmpdir.path();
+    let dir = t.path().join("project");
+    fs::create_dir_all(&dir).unwrap();
+    let s = profile_test_project(&dir);
+    let http = Mock(|_| HttpResponse {
+        status: 404,
+        body: vec![],
+    });
+    let lines = RefCell::new(vec![]);
+    let before = own_chrome_profiles(tmpdir);
+    assert_eq!(collect(&lines, &s, &dir, &http), Vec::<String>::new());
+    assert_eq!(own_chrome_profiles(tmpdir), before);
+    assert_no_browser_processes_using(tmpdir);
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_browser_start_removes_profile_and_stops_browser() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _guard = test_lock();
+    let t = tmp();
+    let (tmpdir, _tmp) = own_tmpdir();
+    let tmpdir = tmpdir.path();
+    let dir = t.path().join("project");
+    fs::create_dir_all(&dir).unwrap();
+    let s = profile_test_project(&dir);
+    let fake = t.path().join("fake-chrome");
+    fs::write(
+        &fake,
+        "#!/bin/sh\nprofile=\nfor a in \"$@\"; do case $a in --user-data-dir=*) profile=\"${a#--user-data-dir=}\"; mkdir -p \"$profile\";; esac; done\nif [ -n \"${APPBOOK_MODE_OUT:-}\" ]; then (stat -c %a \"$profile\" 2>/dev/null || stat -f %Lp \"$profile\" 2>/dev/null) > \"$APPBOOK_MODE_OUT\"; fi\necho 'DevTools listening on ws://127.0.0.1:9/devtools/browser/fake' >&2\nwhile :; do sleep 1; done\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let mode_out = t.path().join("profile-mode");
+    let _mode_out = EnvVarReset::set("APPBOOK_MODE_OUT", mode_out.to_str().unwrap());
+    let _chrome = EnvVarReset::set("APPBOOK_CHROME", fake.to_str().unwrap());
+    let http = Mock(|_| HttpResponse {
+        status: 404,
+        body: vec![],
+    });
+    let lines = RefCell::new(vec![]);
+    let before = own_chrome_profiles(tmpdir);
+    let failed = collect(&lines, &s, &dir, &http);
+    assert!(!failed.is_empty(), "the fake browser start must fail");
+    assert_eq!(fs::read_to_string(mode_out).unwrap().trim(), "700");
+    assert_eq!(own_chrome_profiles(tmpdir), before);
+    assert_no_browser_processes_using(tmpdir);
 }
