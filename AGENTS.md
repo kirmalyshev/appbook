@@ -21,7 +21,7 @@ from it: `book/compare.html` (competitors side by side) and `book/design.html` (
 
 | Where | What |
 |---|---|
-| `dev`, `scripts/dev.sh` | POSIX dev wrapper (`./dev clean [--yes]`): dry-run/apply cleanup of stale worktrees, merged branches, rebuildable `target/` dirs, unpinned Chrome builds, old browser and merge-gate temp files nothing holds, safe appbook cache checkouts, idle shared cargo targets, retired-worktree processes, stale remote-tracking refs, and dead locks without building |
+| `dev`, `scripts/dev.sh` | POSIX dev wrapper (`./dev clean [--yes]`): dry-run/apply cleanup of stale worktrees, merged branches, rebuildable `target/` dirs, unpinned Chrome builds, old appbook and merge-gate temp files nothing holds, safe appbook cache checkouts, idle shared cargo targets, retired-worktree processes, stale remote-tracking refs, and dead locks without building |
 | `src/` | the CLI and the generators |
 | `skill/` | the Claude Code skill that runs the interview in conversation |
 | `examples/` | demo fixtures (`mealmark/`: fictional answers, small stand-in media, and seven sample boards, one in German) |

@@ -6,7 +6,7 @@
 #                         2. merged local branches no worktree uses (including squash-merged PRs)
 #                         3. target/ in every idle worktree (merged or not) and in main checkout
 #                         4. old Chrome for Testing builds except the version pinned in src/thumbs.rs
-#                         5. stale browser/temp entries, merge-gate leftovers, cache checkouts, shared cargo targets
+#                         5. stale appbook temp entries, merge-gate leftovers, cache checkouts, shared cargo targets
 #                         6. processes left running from a removed worktree
 #                         7. stale remote-tracking refs and locks whose holder PID is dead
 #                         Prints every action, reason, bytes, and total. On a terminal it asks
@@ -67,19 +67,309 @@ fmt_bytes() {
 
 resolve_repo_root() {
   if [ -n "${APPBOOK_REPO_ROOT:-}" ]; then
-    phys_path "$APPBOOK_REPO_ROOT"
-    return 0
+    if [ ! -d "$APPBOOK_REPO_ROOT" ]; then
+      printf 'error: APPBOOK_REPO_ROOT is not a directory: %s\n' "$APPBOOK_REPO_ROOT" >&2
+      exit 2
+    fi
+    if r=$(git -C "$APPBOOK_REPO_ROOT" rev-parse --show-toplevel 2>/dev/null); then
+      phys_path "$r"
+      return 0
+    fi
+    printf 'error: APPBOOK_REPO_ROOT is not inside a git repository: %s\n' "$APPBOOK_REPO_ROOT" >&2
+    exit 2
   fi
   if r=$(git rev-parse --show-toplevel 2>/dev/null); then
     phys_path "$r"
     return 0
   fi
-  if r=$(git -C "$SCRIPT_DIR/.." rev-parse --show-toplevel 2>/dev/null); then
-    phys_path "$r"
+  printf 'error: not inside a git repository (run from a repository or set APPBOOK_REPO_ROOT)\n' >&2
+  exit 2
+}
+
+path_is_same_or_ancestor() {
+  psa_anc=${1%/}
+  psa_tgt=${2%/}
+  [ -n "$psa_anc" ] || psa_anc="/"
+  [ -n "$psa_tgt" ] || psa_tgt="/"
+  if [ "$psa_anc" = "/" ]; then
     return 0
   fi
-  printf 'error: not inside a git repository\n' >&2
-  exit 1
+  case "$psa_tgt" in
+    "$psa_anc"|"$psa_anc"/*) return 0 ;;
+  esac
+  return 1
+}
+
+real_user_home() {
+  ruh_user=$(id -un 2>/dev/null || true)
+  [ -n "$ruh_user" ] || return 0
+  if [ -r /etc/passwd ]; then
+    ruh_dir=$(awk -F: -v u="$ruh_user" '$1 == u { print $6; exit }' /etc/passwd 2>/dev/null || true)
+    if [ -n "$ruh_dir" ]; then
+      phys_path "$ruh_dir"
+      return 0
+    fi
+  fi
+  if command -v dscl >/dev/null 2>&1; then
+    ruh_dir=$(dscl . -read "/Users/$ruh_user" NFSHomeDirectory 2>/dev/null | awk '{ print $2; exit }' || true)
+    if [ -n "$ruh_dir" ]; then
+      phys_path "$ruh_dir"
+      return 0
+    fi
+  fi
+  return 0
+}
+
+resolve_path_for_guard() {
+  rpg_raw="$1"
+  [ -n "$rpg_raw" ] || return 1
+  case "$rpg_raw" in
+    /*) rpg_cur="$rpg_raw" ;;
+    *) rpg_cur="$PWD/$rpg_raw" ;;
+  esac
+  while [ "$rpg_cur" != "/" ]; do
+    case "$rpg_cur" in
+      */) rpg_cur=${rpg_cur%/} ;;
+      *) break ;;
+    esac
+  done
+  rpg_tail=""
+  while [ ! -e "$rpg_cur" ] && [ ! -L "$rpg_cur" ]; do
+    rpg_base=$(basename "$rpg_cur")
+    rpg_parent=$(dirname "$rpg_cur")
+    case "$rpg_base" in
+      .|..) return 1 ;;
+    esac
+    if [ "$rpg_parent" = "$rpg_cur" ]; then
+      break
+    fi
+    rpg_tail="/$rpg_base$rpg_tail"
+    rpg_cur="$rpg_parent"
+  done
+  if [ -d "$rpg_cur" ]; then
+    rpg_phys=$(phys_path "$rpg_cur")
+  else
+    rpg_pdir=$(phys_path "$(dirname "$rpg_cur")")
+    rpg_pbase=$(basename "$rpg_cur")
+    if [ "$rpg_pdir" = "/" ]; then
+      rpg_phys="/$rpg_pbase"
+    else
+      rpg_phys="$rpg_pdir/$rpg_pbase"
+    fi
+  fi
+  if [ "$rpg_phys" = "/" ]; then
+    rpg_out="${rpg_tail:-/}"
+  else
+    rpg_out="${rpg_phys%/}${rpg_tail}"
+  fi
+  case "$rpg_out/" in
+    */../*|*/./*) return 1 ;;
+  esac
+  printf '%s\n' "$rpg_out"
+}
+
+is_safe_env_tmpdir() {
+  ist_dir="$1"
+  [ -n "$ist_dir" ] && [ -d "$ist_dir" ] || return 1
+  case "$ist_dir" in
+    /|/home|/Users|/var|/private|/private/var|/etc|/usr|/opt|/root) return 1 ;;
+  esac
+  if [ -n "$GUARD_REAL_HOME" ] && path_is_same_or_ancestor "$ist_dir" "$GUARD_REAL_HOME"; then
+    return 1
+  fi
+  if [ -n "$SCRIPT_DIR" ] && path_is_same_or_ancestor "$ist_dir" "$SCRIPT_DIR"; then
+    return 1
+  fi
+  if [ -n "$GUARD_SCRIPT_COMMON" ] && path_is_same_or_ancestor "$ist_dir" "$GUARD_SCRIPT_COMMON"; then
+    return 1
+  fi
+  return 0
+}
+
+throwaway_root_of() {
+  tro_path="$1"
+  [ -n "$tro_path" ] || return 1
+  tro_best_base=""
+  for tro_cand_base in "$GUARD_TMP_PHYS" "$GUARD_VAR_TMP_PHYS" "$GUARD_ENV_TMPDIR_PHYS"; do
+    [ -n "$tro_cand_base" ] || continue
+    case "$tro_path" in
+      "$tro_cand_base"/*)
+        if [ "${#tro_cand_base}" -gt "${#tro_best_base}" ]; then
+          tro_best_base="$tro_cand_base"
+        fi
+        ;;
+    esac
+  done
+  [ -n "$tro_best_base" ] || return 1
+  tro_rest=${tro_path#"$tro_best_base"/}
+  tro_first=${tro_rest%%/*}
+  case "$tro_first" in
+    ''|.|..) return 1 ;;
+  esac
+  tro_root="$tro_best_base/$tro_first"
+  if [ -n "$GUARD_REAL_HOME" ] && path_is_same_or_ancestor "$tro_root" "$GUARD_REAL_HOME"; then
+    return 1
+  fi
+  if [ -n "$SCRIPT_DIR" ] && path_is_same_or_ancestor "$tro_root" "$SCRIPT_DIR"; then
+    return 1
+  fi
+  if [ -n "$GUARD_SCRIPT_COMMON" ] && path_is_same_or_ancestor "$tro_root" "$GUARD_SCRIPT_COMMON"; then
+    return 1
+  fi
+  printf '%s\n' "$tro_root"
+}
+
+refuse_test_sandbox() {
+  rts_reason="$1"
+  printf 'REFUSED %s %s\n' "$REPO_ROOT" "$rts_reason"
+  printf 'Total: 0 actions, 0 B (0 bytes) — refused; nothing will be removed\n'
+  if [ "$APPLY" -eq 1 ]; then
+    printf 'error: refusing to remove anything: %s\n' "$rts_reason" >&2
+  fi
+  exit 2
+}
+
+check_guard_path_var() {
+  cgp_name="$1"
+  cgp_val="$2"
+  cgp_expected="$3"
+  if ! cgp_norm=$(resolve_path_for_guard "$cgp_val"); then
+    refuse_test_sandbox "test variable $cgp_name ($cgp_val) cannot be resolved inside throwaway root $cgp_expected"
+  fi
+  if ! cgp_root=$(throwaway_root_of "$cgp_norm"); then
+    refuse_test_sandbox "test variable $cgp_name ($cgp_val) and target repository ($REPO_ROOT) are not inside the same throwaway root"
+  fi
+  if [ "$cgp_root" != "$cgp_expected" ]; then
+    refuse_test_sandbox "test variable $cgp_name ($cgp_val) and target repository ($REPO_ROOT) are not inside the same throwaway root"
+  fi
+}
+
+check_test_sandbox_guard() {
+  TEST_SANDBOX_ROOT=""
+  tsg_vars=""
+  for tsg_name in \
+    APPBOOK_CHROME_CACHE_DIR \
+    APPBOOK_LOCK_DIR \
+    APPBOOK_TMP_ROOT \
+    APPBOOK_GATE_TMP \
+    APPBOOK_SHARED_TARGET_DIRS \
+    APPBOOK_WORKTREES_DIR \
+    APPBOOK_GHOST_MIN_AGE \
+    APPBOOK_TMP_MIN_AGE \
+    APPBOOK_SHARED_TARGET_MIN_AGE \
+    APPBOOK_CACHE_ITEM_MIN_AGE \
+    APPBOOK_GATE_TMP_MIN_AGE \
+    APPBOOK_CLEAN_NO_PROCFS; do
+    tsg_is_set=0
+    case "$tsg_name" in
+      APPBOOK_CHROME_CACHE_DIR) [ -n "${APPBOOK_CHROME_CACHE_DIR:-}" ] && tsg_is_set=1 ;;
+      APPBOOK_LOCK_DIR) [ -n "${APPBOOK_LOCK_DIR:-}" ] && tsg_is_set=1 ;;
+      APPBOOK_TMP_ROOT) [ -n "${APPBOOK_TMP_ROOT:-}" ] && tsg_is_set=1 ;;
+      APPBOOK_GATE_TMP) [ -n "${APPBOOK_GATE_TMP:-}" ] && tsg_is_set=1 ;;
+      APPBOOK_SHARED_TARGET_DIRS) [ -n "${APPBOOK_SHARED_TARGET_DIRS:-}" ] && tsg_is_set=1 ;;
+      APPBOOK_WORKTREES_DIR) [ -n "${APPBOOK_WORKTREES_DIR:-}" ] && tsg_is_set=1 ;;
+      APPBOOK_GHOST_MIN_AGE) [ -n "${APPBOOK_GHOST_MIN_AGE:-}" ] && tsg_is_set=1 ;;
+      APPBOOK_TMP_MIN_AGE) [ -n "${APPBOOK_TMP_MIN_AGE:-}" ] && tsg_is_set=1 ;;
+      APPBOOK_SHARED_TARGET_MIN_AGE) [ -n "${APPBOOK_SHARED_TARGET_MIN_AGE:-}" ] && tsg_is_set=1 ;;
+      APPBOOK_CACHE_ITEM_MIN_AGE) [ -n "${APPBOOK_CACHE_ITEM_MIN_AGE:-}" ] && tsg_is_set=1 ;;
+      APPBOOK_GATE_TMP_MIN_AGE) [ -n "${APPBOOK_GATE_TMP_MIN_AGE:-}" ] && tsg_is_set=1 ;;
+      APPBOOK_CLEAN_NO_PROCFS) [ -n "${APPBOOK_CLEAN_NO_PROCFS:-}" ] && tsg_is_set=1 ;;
+    esac
+    if [ "$tsg_is_set" -eq 1 ]; then
+      if [ -n "$tsg_vars" ]; then
+        tsg_vars="$tsg_vars, $tsg_name"
+      else
+        tsg_vars="$tsg_name"
+      fi
+    fi
+  done
+  [ -n "$tsg_vars" ] || return 0
+
+  GUARD_REAL_HOME=$(real_user_home)
+  GUARD_SCRIPT_COMMON=""
+  if tsg_sc=$(git -C "$SCRIPT_DIR/.." rev-parse --path-format=absolute --git-common-dir 2>/dev/null); then
+    GUARD_SCRIPT_COMMON=$(phys_path "$tsg_sc")
+  fi
+  GUARD_TMP_PHYS=""
+  [ -d /tmp ] && GUARD_TMP_PHYS=$(phys_path /tmp)
+  GUARD_VAR_TMP_PHYS=""
+  [ -d /var/tmp ] && GUARD_VAR_TMP_PHYS=$(phys_path /var/tmp)
+  GUARD_ENV_TMPDIR_PHYS=""
+  if [ -n "${TMPDIR:-}" ] && [ -d "$TMPDIR" ]; then
+    tsg_env_tmp=$(phys_path "$TMPDIR")
+    if is_safe_env_tmpdir "$tsg_env_tmp"; then
+      GUARD_ENV_TMPDIR_PHYS="$tsg_env_tmp"
+    fi
+  fi
+
+  if ! tsg_repo_root=$(throwaway_root_of "$REPO_ROOT"); then
+    refuse_test_sandbox "test variable set ($tsg_vars) and target repository ($REPO_ROOT) is not inside a throwaway root"
+  fi
+  tsg_repo_common=$(git -C "$REPO_ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+  tsg_repo_common=$(phys_path "$tsg_repo_common")
+  if [ -z "$tsg_repo_common" ]; then
+    refuse_test_sandbox "test variable set ($tsg_vars) and target repository git metadata is unreadable"
+  fi
+  if [ -n "$GUARD_SCRIPT_COMMON" ] && [ "$tsg_repo_common" = "$GUARD_SCRIPT_COMMON" ]; then
+    refuse_test_sandbox "test variable set ($tsg_vars) and target repository ($REPO_ROOT) shares git metadata with this script's repository"
+  fi
+  if ! tsg_common_root=$(throwaway_root_of "$tsg_repo_common") || [ "$tsg_common_root" != "$tsg_repo_root" ]; then
+    refuse_test_sandbox "test variable set ($tsg_vars) and target repository git metadata ($tsg_repo_common) is not inside throwaway root $tsg_repo_root"
+  fi
+
+  if [ -z "${HOME:-}" ]; then
+    refuse_test_sandbox "test variable set ($tsg_vars) and HOME is unset (must be inside throwaway root $tsg_repo_root)"
+  fi
+  if ! tsg_home_norm=$(resolve_path_for_guard "$HOME") \
+    || ! tsg_home_root=$(throwaway_root_of "$tsg_home_norm") \
+    || [ "$tsg_home_root" != "$tsg_repo_root" ]; then
+    refuse_test_sandbox "test variable set ($tsg_vars) and HOME ($HOME) and target repository ($REPO_ROOT) are not inside the same throwaway root"
+  fi
+
+  if [ -n "${XDG_CACHE_HOME:-}" ]; then
+    check_guard_path_var "XDG_CACHE_HOME" "$XDG_CACHE_HOME" "$tsg_repo_root"
+  fi
+  if [ -n "${APPBOOK_CHROME_CACHE_DIR:-}" ]; then
+    check_guard_path_var "APPBOOK_CHROME_CACHE_DIR" "$APPBOOK_CHROME_CACHE_DIR" "$tsg_repo_root"
+  fi
+  if [ -n "${APPBOOK_LOCK_DIR:-}" ]; then
+    check_guard_path_var "APPBOOK_LOCK_DIR" "$APPBOOK_LOCK_DIR" "$tsg_repo_root"
+  fi
+  if [ -n "${APPBOOK_TMP_ROOT:-}" ]; then
+    check_guard_path_var "APPBOOK_TMP_ROOT" "$APPBOOK_TMP_ROOT" "$tsg_repo_root"
+  fi
+  if [ -n "${APPBOOK_GATE_TMP:-}" ]; then
+    check_guard_path_var "APPBOOK_GATE_TMP" "$APPBOOK_GATE_TMP" "$tsg_repo_root"
+  fi
+  if [ -n "${APPBOOK_WORKTREES_DIR:-}" ]; then
+    check_guard_path_var "APPBOOK_WORKTREES_DIR" "$APPBOOK_WORKTREES_DIR" "$tsg_repo_root"
+  fi
+  if [ -n "${APPBOOK_SHARED_TARGET_DIRS:-}" ]; then
+    tsg_rest="$APPBOOK_SHARED_TARGET_DIRS"
+    tsg_seen_shared=0
+    while :; do
+      case "$tsg_rest" in
+        *:*)
+          tsg_part=${tsg_rest%%:*}
+          tsg_rest=${tsg_rest#*:}
+          ;;
+        *)
+          tsg_part="$tsg_rest"
+          tsg_rest=""
+          ;;
+      esac
+      if [ -n "$tsg_part" ]; then
+        tsg_seen_shared=1
+        check_guard_path_var "APPBOOK_SHARED_TARGET_DIRS" "$tsg_part" "$tsg_repo_root"
+      fi
+      [ -n "$tsg_rest" ] || break
+    done
+    if [ "$tsg_seen_shared" -eq 0 ]; then
+      refuse_test_sandbox "test variable APPBOOK_SHARED_TARGET_DIRS contains no path inside throwaway root $tsg_repo_root"
+    fi
+  fi
+
+  TEST_SANDBOX_ROOT="$tsg_repo_root"
 }
 
 cache_base_dir() {
@@ -121,8 +411,6 @@ pinned_chrome_version() {
   src_file=""
   if [ -f "$REPO_ROOT/src/thumbs.rs" ]; then
     src_file="$REPO_ROOT/src/thumbs.rs"
-  elif [ -f "$SCRIPT_DIR/../src/thumbs.rs" ]; then
-    src_file="$SCRIPT_DIR/../src/thumbs.rs"
   fi
   [ -n "$src_file" ] || return 0
   sed -n 's/.*CHROME_VERSION[^"]*"\([^"]*\)".*/\1/p' "$src_file" | head -n 1
@@ -515,7 +803,7 @@ proc_args_in_dir() {
 
 owned_temp_entry_name() {
   case "$1" in
-    appbook-dev-clean.*) return 0 ;;
+    appbook-dev-clean.?*) return 0 ;;
     appbook-chrome-*)
       suffix=${1#appbook-chrome-}
       case "$suffix" in
@@ -601,7 +889,12 @@ stop_process_gracefully() {
   if [ -z "$planned_start" ] || [ -z "$current_start" ] || [ "$planned_start" != "$current_start" ]; then
     return 2
   fi
-  kill -TERM "$pid" 2>/dev/null || return 1
+  if ! kill -TERM "$pid" 2>/dev/null; then
+    if ! pid_alive "$pid"; then
+      return 0
+    fi
+    return 3
+  fi
   n=0
   while [ "$n" -lt 30 ]; do
     if ! pid_alive "$pid"; then
@@ -1378,7 +1671,11 @@ cmd_clean() {
   done
 
   REPO_ROOT=$(resolve_repo_root)
-  TMP_WORK=$(mktemp -d "${TMPDIR:-/tmp}/appbook-dev-clean.XXXXXX")
+  check_test_sandbox_guard
+  tmp_work_base=${TMPDIR:-/tmp}
+  [ "$tmp_work_base" = "/" ] || tmp_work_base=${tmp_work_base%/}
+  TMP_WORK=$(mktemp -d "${tmp_work_base}/appbook-dev-clean.XXXXXX")
+  TMP_WORK_PHYS=$(phys_path "$TMP_WORK")
   trap 'rm -rf "$TMP_WORK"' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
@@ -1765,20 +2062,38 @@ cmd_clean() {
         printf 'KEEP process %s start time unreadable\n' "$pid"
         continue
       fi
+      ghost_comm=$(awk -F '\t' -v p="$pid" '$1 == p { print $4; exit }' "$PS_FILE")
       printf '%s\n' "$pid" >> "$PLANNED_GHOSTS"
       printf '%s\t%s\n' "$pid" "$start_token" >> "$GHOST_STARTS"
-      add_plan "process" "$pid" "$ghost_tree" "0" "$ghost_source belongs to removed worktree $ghost_tree" "$start_token"
+      add_plan "process" "$pid" "$ghost_tree" "0" "${ghost_comm:-unknown} $ghost_source belongs to removed worktree $ghost_tree" "$start_token"
     done < "$GHOST_CANDIDATES"
   fi
 
-  # ── 6. Old browser and appbook temporary entries nothing holds ────────────────────────────
-  tmp_root=${APPBOOK_TMP_ROOT:-/tmp}
-  [ "$tmp_root" = "/" ] || tmp_root=${tmp_root%/}
+  # ── 6. Old appbook temporary entries nothing holds ────────────────────────────────────────
   TMP_MIN_AGE=${APPBOOK_TMP_MIN_AGE:-86400}
   case "$TMP_MIN_AGE" in ''|*[!0-9]*) TMP_MIN_AGE=86400 ;; esac
-  if [ -d "$tmp_root" ]; then
-    TMP_CANDIDATES="$TMP_WORK/tmp_candidates.txt"
-    TMP_SWEEP="$TMP_WORK/tmp_sweep.txt"
+  TMP_ROOTS_FILE="$TMP_WORK/tmp_roots.txt"
+  : > "$TMP_ROOTS_FILE"
+  if [ -n "${APPBOOK_TMP_ROOT:-}" ]; then
+    tmp_root=${APPBOOK_TMP_ROOT%/}
+    [ -n "$tmp_root" ] || tmp_root="/"
+    printf '%s\n' "$tmp_root" >> "$TMP_ROOTS_FILE"
+  elif [ -z "$TEST_SANDBOX_ROOT" ]; then
+    printf '/tmp\n' >> "$TMP_ROOTS_FILE"
+    if [ -n "${TMPDIR:-}" ]; then
+      env_tmp=${TMPDIR%/}
+      [ -n "$env_tmp" ] || env_tmp="/"
+      if [ -d "$env_tmp" ] && [ "$(phys_path "$env_tmp")" != "$(phys_path /tmp)" ]; then
+        printf '%s\n' "$env_tmp" >> "$TMP_ROOTS_FILE"
+      fi
+    fi
+  fi
+  tmp_root_idx=0
+  while IFS= read -r tmp_root; do
+    [ -n "$tmp_root" ] && [ -d "$tmp_root" ] || continue
+    tmp_root_idx=$((tmp_root_idx + 1))
+    TMP_CANDIDATES="$TMP_WORK/tmp_candidates_${tmp_root_idx}.txt"
+    TMP_SWEEP="$TMP_WORK/tmp_sweep_${tmp_root_idx}.txt"
     : > "$TMP_CANDIDATES"
     : > "$TMP_SWEEP"
     now=$(date +%s)
@@ -1786,7 +2101,7 @@ cmd_clean() {
     young_bytes=0
     for entry in "$tmp_root"/appbook-chrome-* "$tmp_root"/appbook-dev-clean.*; do
       [ -e "$entry" ] || continue
-      [ "$entry" != "$TMP_WORK" ] || continue
+      [ "$(phys_path "$entry")" != "$TMP_WORK_PHYS" ] || continue
       owned_temp_entry_name "$(basename "$entry")" || continue
       if [ -L "$entry" ]; then
         printf 'KEEP %s symlink temp entry\n' "$entry"
@@ -1810,7 +2125,7 @@ cmd_clean() {
       else
         young_word="entries"
       fi
-      printf 'KEEP %s %s young appbook browser/temp %s younger than %ss (%s)\n' \
+      printf 'KEEP %s %s young appbook temp %s younger than %ss (%s)\n' \
         "$tmp_root" "$young_count" "$young_word" "$TMP_MIN_AGE" "$(fmt_bytes "$young_bytes")"
     fi
     if [ -s "$TMP_CANDIDATES" ]; then
@@ -1833,15 +2148,15 @@ cmd_clean() {
         done < "$TMP_CANDIDATES"
         if [ "$tmp_count" -gt 0 ]; then
           if [ "$tmp_count" -eq 1 ]; then
-            tmp_reason="1 browser/temp entry untouched for ${TMP_MIN_AGE}s; no process holds it"
+            tmp_reason="1 appbook temp entry untouched for ${TMP_MIN_AGE}s; no process holds it"
           else
-            tmp_reason="$tmp_count browser/temp entries untouched for ${TMP_MIN_AGE}s; no process holds them"
+            tmp_reason="$tmp_count appbook temp entries untouched for ${TMP_MIN_AGE}s; no process holds them"
           fi
           add_plan "temp-group" "$tmp_root" "$TMP_SWEEP" "$tmp_bytes" "$tmp_reason" "$TMP_MIN_AGE"
         fi
       fi
     fi
-  fi
+  done < "$TMP_ROOTS_FILE"
 
   # ── 7. Shared cargo target directories idle for seven days ────────────────────────────────
   TARGET_MIN_AGE=${APPBOOK_SHARED_TARGET_MIN_AGE:-604800}
@@ -2086,11 +2401,13 @@ cmd_clean() {
         [ -e "$lk" ] && printf '%s\n' "$lk" >> "$LOCKS_FILE"
       done
     fi
-    tmp_base="${TMPDIR:-/tmp}"
-    tmp_base="${tmp_base%/}"
-    for lk in "$tmp_base"/appbook*.lock; do
-      [ -e "$lk" ] && printf '%s\n' "$lk" >> "$LOCKS_FILE"
-    done
+    if [ -z "$TEST_SANDBOX_ROOT" ]; then
+      tmp_base="${TMPDIR:-/tmp}"
+      tmp_base="${tmp_base%/}"
+      for lk in "$tmp_base"/appbook*.lock; do
+        [ -e "$lk" ] && printf '%s\n' "$lk" >> "$LOCKS_FILE"
+      done
+    fi
   fi
   while IFS= read -r lk; do
     [ -n "$lk" ] || continue
@@ -2237,6 +2554,7 @@ cmd_clean() {
         ;;
       process)
         if process_recheck=$(validate_process_still "$target" "$extra" "$meta1"); then
+          proc_comm=$(awk -F '\t' -v p="$target" '$1 == p { print $4; exit }' "$PS_FILE")
           stop_status=0
           stop_process_gracefully "$target" "$meta1" || stop_status=$?
           case "$stop_status" in
@@ -2247,8 +2565,11 @@ cmd_clean() {
             2)
               revalidation_keep "$kind" "$target" "pid reused before TERM"
               ;;
+            3)
+              revalidation_keep "$kind" "$target" "could not send TERM (${proc_comm:-unknown})"
+              ;;
             *)
-              revalidation_keep "$kind" "$target" "did not exit after TERM"
+              revalidation_keep "$kind" "$target" "did not exit after TERM (${proc_comm:-unknown})"
               ;;
           esac
         else
