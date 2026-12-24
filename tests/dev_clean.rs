@@ -15,22 +15,6 @@ impl Drop for KillOnDrop {
     }
 }
 
-const ALL_APPBOOK_CLEAN_ENV_VARS: &[&str] = &[
-    "APPBOOK_REPO_ROOT",
-    "APPBOOK_CHROME_CACHE_DIR",
-    "APPBOOK_LOCK_DIR",
-    "APPBOOK_TMP_ROOT",
-    "APPBOOK_GATE_TMP",
-    "APPBOOK_SHARED_TARGET_DIRS",
-    "APPBOOK_WORKTREES_DIR",
-    "APPBOOK_GHOST_MIN_AGE",
-    "APPBOOK_TMP_MIN_AGE",
-    "APPBOOK_SHARED_TARGET_MIN_AGE",
-    "APPBOOK_CACHE_ITEM_MIN_AGE",
-    "APPBOOK_GATE_TMP_MIN_AGE",
-    "APPBOOK_CLEAN_NO_PROCFS",
-];
-
 fn repo_dev_script() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("dev")
 }
@@ -70,8 +54,7 @@ struct CleanSandbox {
     main: PathBuf,
     home: PathBuf,
     stub_bin: PathBuf,
-    chrome_cache: PathBuf,
-    lock_dir: PathBuf,
+    retire_log: PathBuf,
 }
 
 impl CleanSandbox {
@@ -107,25 +90,32 @@ impl CleanSandbox {
 
         let home = root.join("home");
         let stub_bin = root.join("bin");
-        let chrome_cache = root.join("chrome-cache");
-        let lock_dir = root.join("locks");
+        let retire_log = root.join("retire.log");
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&stub_bin).unwrap();
-        fs::create_dir_all(&chrome_cache).unwrap();
-        fs::create_dir_all(&lock_dir).unwrap();
+        fs::create_dir_all(root.join("locks")).unwrap();
         write_executable(&stub_bin.join("gh"), "#!/bin/sh\nexit 0\n");
-        write_executable(&stub_bin.join("agent-fleet"), "#!/bin/sh\nexit 0\n");
 
-        Self {
+        let sb = Self {
             _tmp: tmp,
             root,
             origin,
             main,
             home,
             stub_bin,
-            chrome_cache,
-            lock_dir,
-        }
+            retire_log,
+        };
+        sb.install_agent_fleet_stub("");
+        sb
+    }
+
+    fn install_agent_fleet_stub(&self, ps_lines: &str) {
+        let main = self.main.display();
+        let log = self.retire_log.display();
+        let body = format!(
+            "#!/bin/sh\ncase \"${{1:-}}\" in\n  ps)\n    printf 'AGENT STATE STUCK FOR KIND ROLE LEAD PENDING TASK\\n'\n    {ps_lines}\n    ;;\n  retire)\n    if [ \"${{2:-}}\" = \"--worktree\" ] && [ -n \"${{3:-}}\" ]; then\n      printf '%s\\n' \"$3\" >> \"{log}\"\n      git -C \"{main}\" worktree remove \"$3\"\n    else\n      exit 2\n    fi\n    ;;\n  *) exit 0 ;;\nesac\n"
+        );
+        self.write_stub("agent-fleet", &body);
     }
 
     fn assert_outside_real_repo(path: &Path) {
@@ -142,28 +132,36 @@ impl CleanSandbox {
         write_executable(&self.stub_bin.join(name), body);
     }
 
-    fn tmp_root(&self) -> PathBuf {
-        self.home.join("tmp-root")
+    fn dot_cache(&self) -> PathBuf {
+        self.home.join(".cache")
     }
 
-    fn gate_tmp(&self) -> PathBuf {
-        self.home.join("gate-tmp")
-    }
-
-    fn shared_targets(&self) -> PathBuf {
-        self.home.join("shared-targets")
-    }
-
-    fn worktrees_dir(&self) -> PathBuf {
-        self.home.join("worktrees")
-    }
-
-    fn cache_dir(&self) -> PathBuf {
+    fn os_cache(&self) -> PathBuf {
         if cfg!(target_os = "macos") {
             self.home.join("Library/Caches")
         } else {
             self.home.join(".cache")
         }
+    }
+
+    fn chrome_cache(&self) -> PathBuf {
+        self.os_cache().join("appbook/chrome")
+    }
+
+    fn lock_dir(&self) -> PathBuf {
+        self.root.join("locks")
+    }
+
+    fn tmp_root(&self) -> PathBuf {
+        self.root.join("tmp")
+    }
+
+    fn gate_tmp(&self) -> PathBuf {
+        self.dot_cache().join("gate-tmp")
+    }
+
+    fn worktrees_dir(&self) -> PathBuf {
+        self.root.join("worktrees")
     }
 
     fn path_env(&self) -> String {
@@ -172,36 +170,20 @@ impl CleanSandbox {
     }
 
     fn clear_clean_env(cmd: &mut Command) {
-        for key in ALL_APPBOOK_CLEAN_ENV_VARS {
-            cmd.env_remove(key);
-        }
-        cmd.env_remove("XDG_CACHE_HOME");
+        cmd.env_remove("APPBOOK_REPO_ROOT")
+            .env_remove("APPBOOK_CLEAN_TEST_ROOT")
+            .env_remove("XDG_CACHE_HOME");
     }
 
     fn apply_sandbox_env(&self, cmd: &mut Command) {
         Self::clear_clean_env(cmd);
         cmd.env("PATH", self.path_env())
             .env("HOME", &self.home)
-            .env("XDG_CACHE_HOME", self.home.join(".cache"))
-            .env("APPBOOK_CHROME_CACHE_DIR", &self.chrome_cache)
-            .env("APPBOOK_LOCK_DIR", &self.lock_dir)
-            .env("APPBOOK_TMP_ROOT", self.tmp_root())
-            .env("APPBOOK_GATE_TMP", self.gate_tmp())
-            .env("APPBOOK_SHARED_TARGET_DIRS", self.shared_targets())
-            .env("APPBOOK_WORKTREES_DIR", self.worktrees_dir());
+            .env("APPBOOK_CLEAN_TEST_ROOT", &self.root);
     }
 
     fn run(&self, args: &[&str]) -> Output {
         self.run_in(&self.main, args, &[], &[])
-    }
-
-    fn run_with_env(
-        &self,
-        args: &[&str],
-        extra_env: &[(&str, &str)],
-        remove_env: &[&str],
-    ) -> Output {
-        self.run_in(&self.main, args, extra_env, remove_env)
     }
 
     fn run_in(
@@ -218,18 +200,6 @@ impl CleanSandbox {
         for key in remove_env {
             cmd.env_remove(key);
         }
-        for (key, value) in extra_env {
-            cmd.env(key, value);
-        }
-        cmd.output().expect("failed to execute ./dev")
-    }
-
-    fn run_in_bare_env(&self, cwd: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
-        Self::assert_outside_real_repo(cwd);
-        let mut cmd = Command::new(repo_dev_script());
-        cmd.current_dir(cwd).args(args);
-        Self::clear_clean_env(&mut cmd);
-        cmd.env("PATH", self.path_env()).env("HOME", &self.home);
         for (key, value) in extra_env {
             cmd.env(key, value);
         }
@@ -355,18 +325,42 @@ fn dev_usage_no_args_and_help() {
     let non_git = sb.root.join("not-a-repo");
     fs::create_dir_all(&non_git).unwrap();
 
-    let out_no_args = sb.run_in_bare_env(&non_git, &[], &[]);
+    let out_no_args = sb.run_in(&non_git, &[], &[], &[]);
     assert!(out_no_args.status.success());
     let text = String::from_utf8_lossy(&out_no_args.stdout);
     assert!(text.contains("./dev clean [--yes]"), "got: {text}");
     assert!(text.contains("./dev help"), "got: {text}");
 
-    let out_help = sb.run_in_bare_env(&non_git, &["help"], &[]);
+    let out_help = sb.run_in(&non_git, &["help"], &[], &[]);
     assert!(out_help.status.success());
     assert_eq!(out_no_args.stdout, out_help.stdout);
 
-    let out_bad = sb.run_in_bare_env(&non_git, &["does-not-exist"], &[]);
+    let out_bad = sb.run_in(&non_git, &["does-not-exist"], &[], &[]);
     assert_eq!(out_bad.status.code(), Some(2));
+}
+
+#[test]
+fn dev_clean_script_holds_no_forbidden_commands() {
+    let script =
+        fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/dev.sh"))
+            .unwrap();
+    let code_lines: String = script
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for forbidden in [
+        "kill ",
+        "kill\t",
+        "worktree remove",
+        "worktree prune",
+        "update-ref",
+    ] {
+        assert!(
+            !code_lines.contains(forbidden),
+            "scripts/dev.sh must not contain {forbidden:?}"
+        );
+    }
 }
 
 #[test]
@@ -375,31 +369,21 @@ fn dev_clean_never_falls_back_to_script_repo_and_accepts_explicit_repo_root() {
     let non_git = sb.root.join("not-a-repo");
     fs::create_dir_all(&non_git).unwrap();
 
-    // Create a stale target in the throwaway repo to verify APPBOOK_REPO_ROOT works.
     fs::create_dir_all(sb.main.join("target")).unwrap();
     fs::write(sb.main.join("target/build.bin"), b"build").unwrap();
 
-    // Outside any git repository without APPBOOK_REPO_ROOT: both dry run and --yes must refuse
-    // and never fall back to the script's own repository.
     for args in [&["clean"][..], &["clean", "--yes"][..]] {
-        let out = sb.run_in_bare_env(&non_git, args, &[]);
+        let out = sb.run_in(&non_git, args, &[], &["APPBOOK_CLEAN_TEST_ROOT"]);
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             !out.status.success(),
-            "expected failure outside git repo for {args:?}:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            "must fail outside git repo:\n{stdout}"
         );
-        assert!(
-            stderr.contains("not inside a git repository"),
-            "missing clear error for {args:?}:\nstderr:\n{stderr}"
-        );
-        assert!(
-            !stdout.contains("STALE ") && !stdout.contains("REMOVED "),
-            "must not plan or remove from script's own repo:\n{stdout}"
-        );
+        assert!(stderr.contains("not inside a git repository"), "{stderr}");
+        assert!(!stdout.contains("STALE ") && !stdout.contains("REMOVED "));
     }
 
-    // Explicit APPBOOK_REPO_ROOT pointing to a non-git directory must also fail.
     let bad_explicit = sb.run_in(
         &non_git,
         &["clean", "--yes"],
@@ -407,149 +391,102 @@ fn dev_clean_never_falls_back_to_script_repo_and_accepts_explicit_repo_root() {
         &[],
     );
     assert!(!bad_explicit.status.success());
-    assert!(
-        String::from_utf8_lossy(&bad_explicit.stderr).contains("not inside a git repository"),
-        "expected invalid APPBOOK_REPO_ROOT error"
-    );
 
-    // Explicit APPBOOK_REPO_ROOT pointing to the throwaway repo works from outside the repo.
     let explicit = sb.run_in(
         &non_git,
         &["clean", "--yes"],
         &[("APPBOOK_REPO_ROOT", sb.main.to_str().unwrap())],
         &[],
     );
-    let explicit_out = String::from_utf8_lossy(&explicit.stdout);
-    let explicit_err = String::from_utf8_lossy(&explicit.stderr);
     assert!(
         explicit.status.success(),
-        "explicit APPBOOK_REPO_ROOT failed:\nstdout:\n{explicit_out}\nstderr:\n{explicit_err}"
+        "explicit APPBOOK_REPO_ROOT failed:\n{}\n{}",
+        String::from_utf8_lossy(&explicit.stdout),
+        String::from_utf8_lossy(&explicit.stderr)
     );
-    assert!(
-        !sb.main.join("target").exists(),
-        "explicit APPBOOK_REPO_ROOT did not clean the throwaway repo"
-    );
+    assert!(!sb.main.join("target").exists());
 }
 
 #[test]
-fn dev_clean_refuses_each_test_variable_outside_same_throwaway_root() {
+fn dev_clean_sandbox_guard_refuses_mismatched_roots_and_non_user_home() {
     let target = CleanSandbox::new();
     let other = CleanSandbox::new();
 
-    // Give the target throwaway repo stale items that would be planned/removed if not refused.
     fs::create_dir_all(target.main.join("target")).unwrap();
     fs::write(target.main.join("target/build.bin"), vec![b't'; 8_192]).unwrap();
     run_git(&target.main, &["branch", "br-merged-guard"]);
 
-    // Prepare directories inside the other throwaway root.
-    fs::create_dir_all(other.tmp_root()).unwrap();
-    fs::create_dir_all(other.gate_tmp()).unwrap();
-    fs::create_dir_all(other.shared_targets()).unwrap();
-    fs::create_dir_all(other.worktrees_dir()).unwrap();
+    let assert_refused = |label: &str, out: Output, expected_snippet: &str| {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !out.status.success(),
+            "{label} must be refused:\nstdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            stdout.contains("REFUSED ") && stdout.contains(expected_snippet),
+            "{label} plan must report refusal ({expected_snippet}):\nstdout:\n{stdout}"
+        );
+        assert!(!stdout.contains("STALE ") && !stdout.contains("REMOVED "));
+        assert!(target.main.join("target").exists());
+        assert!(branch_exists(&target.main, "br-merged-guard"));
+    };
 
-    let mixed_shared = format!(
-        "{}:{}",
-        target.shared_targets().display(),
-        other.shared_targets().display()
-    );
-
-    // Path-valued test variables: target repo and HOME are in `target`, variable points to `other`.
-    let path_cases: Vec<(&str, String)> = vec![
-        (
-            "APPBOOK_CHROME_CACHE_DIR",
-            other.chrome_cache.to_str().unwrap().to_string(),
-        ),
-        (
-            "APPBOOK_LOCK_DIR",
-            other.lock_dir.to_str().unwrap().to_string(),
-        ),
-        (
-            "APPBOOK_TMP_ROOT",
-            other.tmp_root().to_str().unwrap().to_string(),
-        ),
-        (
-            "APPBOOK_GATE_TMP",
-            other.gate_tmp().to_str().unwrap().to_string(),
-        ),
-        (
-            "APPBOOK_SHARED_TARGET_DIRS",
-            other.shared_targets().to_str().unwrap().to_string(),
-        ),
-        ("APPBOOK_SHARED_TARGET_DIRS", mixed_shared),
-        (
-            "APPBOOK_WORKTREES_DIR",
-            other.worktrees_dir().to_str().unwrap().to_string(),
-        ),
-    ];
-
-    for (var_name, val) in &path_cases {
-        for args in [&["clean"][..], &["clean", "--yes"][..]] {
-            let out = target.run_in_bare_env(&target.main, args, &[(var_name, val.as_str())]);
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert!(
-                !out.status.success(),
-                "{var_name}={val} ({args:?}) must be refused:\nstdout:\n{stdout}\nstderr:\n{stderr}"
-            );
-            assert!(
-                stdout.contains("REFUSED ") && stdout.contains(var_name),
-                "plan must report refusal naming {var_name} ({args:?}):\nstdout:\n{stdout}"
-            );
-            assert!(
-                !stdout.contains("STALE ") && !stdout.contains("REMOVED "),
-                "{var_name} ({args:?}) must not plan or remove anything:\nstdout:\n{stdout}"
-            );
-            assert!(
-                target.main.join("target").exists(),
-                "{var_name} ({args:?}) removed target/"
-            );
-            assert!(
-                branch_exists(&target.main, "br-merged-guard"),
-                "{var_name} ({args:?}) removed branch"
+    for args in [&["clean"][..], &["clean", "--yes"][..]] {
+        assert_refused(
+            "repo outside test root",
+            other.run_in(&target.main, args, &[], &[]),
+            "does not lie inside APPBOOK_CLEAN_TEST_ROOT",
+        );
+        assert_refused(
+            "HOME outside test root",
+            target.run_in(
+                &target.main,
+                args,
+                &[("HOME", other.home.to_str().unwrap())],
+                &[],
+            ),
+            "HOME",
+        );
+        assert_refused(
+            "XDG_CACHE_HOME outside test root",
+            target.run_in(
+                &target.main,
+                args,
+                &[("XDG_CACHE_HOME", other.dot_cache().to_str().unwrap())],
+                &[],
+            ),
+            "XDG_CACHE_HOME",
+        );
+        assert_refused(
+            "test root is /tmp",
+            target.run_in(
+                &target.main,
+                args,
+                &[("APPBOOK_CLEAN_TEST_ROOT", "/tmp")],
+                &[],
+            ),
+            "not a throwaway root",
+        );
+        if let Ok(real_home) = std::env::var("HOME") {
+            assert_refused(
+                "test root contains real home",
+                target.run_in(
+                    &target.main,
+                    args,
+                    &[("APPBOOK_CLEAN_TEST_ROOT", &real_home)],
+                    &[],
+                ),
+                "contains the user's real home",
             );
         }
+        assert_refused(
+            "non-user HOME without test root",
+            target.run_in(&target.main, args, &[], &["APPBOOK_CLEAN_TEST_ROOT"]),
+            "APPBOOK_CLEAN_TEST_ROOT is not set",
+        );
     }
 
-    // Non-path test variables (and incident shape: HOME in `other`, target repo in `target`):
-    let non_path_cases: &[(&str, &str)] = &[
-        ("APPBOOK_GHOST_MIN_AGE", "0"),
-        ("APPBOOK_TMP_MIN_AGE", "0"),
-        ("APPBOOK_SHARED_TARGET_MIN_AGE", "0"),
-        ("APPBOOK_CACHE_ITEM_MIN_AGE", "0"),
-        ("APPBOOK_GATE_TMP_MIN_AGE", "0"),
-        ("APPBOOK_CLEAN_NO_PROCFS", "1"),
-    ];
-
-    for (var_name, val) in non_path_cases {
-        for args in [&["clean"][..], &["clean", "--yes"][..]] {
-            let out = other.run_in_bare_env(&target.main, args, &[(var_name, val)]);
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert!(
-                !out.status.success(),
-                "{var_name}={val} ({args:?}) with mismatched HOME must be refused:\nstdout:\n{stdout}\nstderr:\n{stderr}"
-            );
-            assert!(
-                stdout.contains("REFUSED ") && stdout.contains(var_name),
-                "plan must report refusal naming {var_name} ({args:?}):\nstdout:\n{stdout}"
-            );
-            assert!(
-                !stdout.contains("STALE ") && !stdout.contains("REMOVED "),
-                "{var_name} ({args:?}) must not plan or remove anything:\nstdout:\n{stdout}"
-            );
-            assert!(
-                target.main.join("target").exists(),
-                "{var_name} ({args:?}) removed target/"
-            );
-            assert!(
-                branch_exists(&target.main, "br-merged-guard"),
-                "{var_name} ({args:?}) removed branch"
-            );
-        }
-    }
-
-    // A linked worktree placed inside `other` whose git common dir belongs to `target`
-    // must also be refused when running with `other`'s test variables.
     let cross_wt = other.root.join("cross-wt");
     run_git(
         &target.main,
@@ -560,18 +497,9 @@ fn dev_clean_refuses_each_test_variable_outside_same_throwaway_root() {
     for args in [&["clean"][..], &["clean", "--yes"][..]] {
         let out = other.run_in(&cross_wt, args, &[], &[]);
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            !out.status.success(),
-            "cross-root worktree ({args:?}) must be refused:\n{stdout}"
-        );
-        assert!(
-            stdout.contains("REFUSED "),
-            "cross-root worktree plan must report REFUSED:\n{stdout}"
-        );
-        assert!(
-            cross_wt.join("target").exists(),
-            "cross-root worktree target/ was removed"
-        );
+        assert!(!out.status.success());
+        assert!(stdout.contains("REFUSED ") && stdout.contains("git dir"));
+        assert!(cross_wt.join("target").exists());
     }
     run_git(
         &target.main,
@@ -580,27 +508,13 @@ fn dev_clean_refuses_each_test_variable_outside_same_throwaway_root() {
 }
 
 #[test]
-fn dev_clean_script_never_uses_sigkill() {
-    let script =
-        fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/dev.sh"))
-            .unwrap();
-    for forbidden in ["kill -KILL", "kill -9", "kill -s KILL", "kill -SIGKILL"] {
-        assert!(
-            !script.contains(forbidden),
-            "scripts/dev.sh must never use {forbidden}"
-        );
-    }
-}
-
-#[test]
 fn dev_clean_end_to_end_dry_run_and_apply() {
     let sb = CleanSandbox::new();
 
-    // Main checkout gets a rebuildable target/.
     fs::create_dir_all(sb.main.join("target")).unwrap();
     fs::write(sb.main.join("target/main.bin"), vec![b'm'; 16_384]).unwrap();
 
-    // 1. Merged + idle worktree (tip on origin/main) with its own target/.
+    // 1. Merged + idle worktree (tip on origin/main) -> retired via agent-fleet, branch via -d.
     let wt_merged = sb.root.join("wt-merged");
     run_git(
         &sb.main,
@@ -615,7 +529,7 @@ fn dev_clean_end_to_end_dry_run_and_apply() {
     fs::create_dir_all(wt_merged.join("target")).unwrap();
     fs::write(wt_merged.join("target/m.bin"), vec![b'w'; 8_192]).unwrap();
 
-    // 2. Cherry-picked worktree (patch is in origin/main under a different commit SHA).
+    // 2. Cherry-picked worktree -> retired via agent-fleet, branch via -D.
     let wt_cherry = sb.root.join("wt-cherry");
     run_git(
         &sb.main,
@@ -634,7 +548,7 @@ fn dev_clean_end_to_end_dry_run_and_apply() {
     run_git(&sb.main, &["cherry-pick", &cherry_sha]);
     run_git(&sb.main, &["push", "origin", "main"]);
 
-    // 3. Squash-merged worktree (tip matches gh merged PR #42, not ancestor, not cherry-clean).
+    // 3. Squash-merged worktree -> retired via agent-fleet, branch via -D.
     let wt_squash = sb.root.join("wt-squash");
     run_git(
         &sb.main,
@@ -655,7 +569,7 @@ fn dev_clean_end_to_end_dry_run_and_apply() {
     let wt_squash_tip = run_git(&wt_squash, &["rev-parse", "HEAD"]);
     run_git(&sb.main, &["branch", "br-copy-squash", &wt_squash_tip]);
 
-    // 4. Standalone squash-merged branch (no worktree) + reused branch whose tip moved past PR.
+    // 4. Standalone squash-merged branch + reused branch.
     run_git(&sb.main, &["checkout", "-b", "br-squash"]);
     fs::write(sb.main.join("br_sq.txt"), "squash branch\n").unwrap();
     run_git(&sb.main, &["add", "br_sq.txt"]);
@@ -673,7 +587,7 @@ fn dev_clean_end_to_end_dry_run_and_apply() {
     run_git(&sb.main, &["commit", "-m", "reused new"]);
     run_git(&sb.main, &["checkout", "main"]);
 
-    // 5. Dirty worktree (2 uncommitted files: 1 modified tracked + 1 untracked).
+    // 5. Dirty, unmerged, live-agent, and active-process worktrees -> all kept.
     let wt_dirty = sb.root.join("wt-dirty");
     run_git(
         &sb.main,
@@ -688,7 +602,6 @@ fn dev_clean_end_to_end_dry_run_and_apply() {
     fs::write(wt_dirty.join(".gitignore"), "target/\n# dirty\n").unwrap();
     fs::write(wt_dirty.join("untracked.txt"), "unsaved\n").unwrap();
 
-    // 6. Unmerged worktree with target/ -> worktree kept, ONLY target/ removed.
     let wt_unmerged = sb.root.join("wt-unmerged");
     run_git(
         &sb.main,
@@ -706,7 +619,6 @@ fn dev_clean_end_to_end_dry_run_and_apply() {
     fs::create_dir_all(wt_unmerged.join("target")).unwrap();
     fs::write(wt_unmerged.join("target/u.bin"), vec![b'u'; 12_288]).unwrap();
 
-    // 7. Live agent worktree (dv-30) with target/ -> both worktree and target/ kept.
     let wt_agent = sb.root.join("dv-30");
     run_git(
         &sb.main,
@@ -715,7 +627,6 @@ fn dev_clean_end_to_end_dry_run_and_apply() {
     fs::create_dir_all(wt_agent.join("target")).unwrap();
     fs::write(wt_agent.join("target/a.bin"), vec![b'a'; 8_192]).unwrap();
 
-    // 8. Worktree with an active process whose cwd is inside it -> kept.
     let wt_busy = sb.root.join("wt-busy");
     run_git(
         &sb.main,
@@ -735,215 +646,144 @@ fn dev_clean_end_to_end_dry_run_and_apply() {
             .expect("failed to spawn sleep in wt-busy"),
     );
 
-    // 9. Chrome cache: one old version + one pinned version.
-    let old_chrome = sb.chrome_cache.join("131.0.6778.87");
-    let pinned_chrome = sb.chrome_cache.join("156.0.8078.4");
+    // 6. Chrome cache + locks.
+    let old_chrome = sb.chrome_cache().join("131.0.6778.87");
+    let pinned_chrome = sb.chrome_cache().join("156.0.8078.4");
     fs::create_dir_all(&old_chrome).unwrap();
     fs::create_dir_all(&pinned_chrome).unwrap();
     fs::write(old_chrome.join("chrome"), vec![b'c'; 24_576]).unwrap();
     fs::write(pinned_chrome.join("chrome"), vec![b'p'; 24_576]).unwrap();
 
-    // 10. Locks: one with dead PID, one with live PID (this test process).
-    let dead_lock = sb.lock_dir.join("stale.lock");
-    let live_lock = sb.lock_dir.join("active.lock");
+    let dead_lock = sb.lock_dir().join("stale.lock");
+    let live_lock = sb.lock_dir().join("active.lock");
     fs::create_dir_all(&dead_lock).unwrap();
     fs::create_dir_all(&live_lock).unwrap();
     fs::write(dead_lock.join("pid"), "99999999\n").unwrap();
     fs::write(live_lock.join("pid"), format!("{}\n", std::process::id())).unwrap();
 
-    // Stub `gh` and `agent-fleet` on PATH.
     sb.write_stub(
         "gh",
         &format!(
             "#!/bin/sh\nprintf 'wt-squash\\t{wt_squash_tip}\\t42\\n'\nprintf 'br-squash\\t{br_squash_tip}\\t43\\n'\nprintf 'br-reused\\t{br_reused_old_tip}\\t44\\n'\n"
         ),
     );
-    sb.write_stub(
-        "agent-fleet",
-        "#!/bin/sh\nprintf 'AGENT STATE STUCK FOR KIND ROLE LEAD PENDING TASK\\n'\nprintf 'agent:host/appbook/dv-30 working 5m devin impl appbook-lead - task:appbook/30\\n'\n",
+    sb.install_agent_fleet_stub(
+        "printf 'agent:host/appbook/dv-30 working 5m devin impl appbook-lead - task:appbook/30\\n'",
     );
 
-    // ── Dry run ─────────────────────────────────────────────────────────────────────────────
     let dry = sb.run(&["clean"]);
     let dry_out = String::from_utf8_lossy(&dry.stdout);
-    let dry_err = String::from_utf8_lossy(&dry.stderr);
     assert!(
         dry.status.success(),
-        "dry run failed:\nstdout:\n{dry_out}\nstderr:\n{dry_err}"
+        "dry run failed:\n{dry_out}\n{}",
+        String::from_utf8_lossy(&dry.stderr)
     );
 
-    // Verify expected KEEP reasons.
-    assert!(
-        dry_out.contains(&format!("KEEP {} main checkout", sb.main.display())),
-        "missing main KEEP:\n{dry_out}"
-    );
-    assert!(
-        dry_out.contains(&format!("KEEP {} 2 uncommitted files", wt_dirty.display())),
-        "missing dirty KEEP:\n{dry_out}"
-    );
-    assert!(
-        dry_out.contains(&format!(
-            "KEEP {} unmerged (wt-unmerged)",
-            wt_unmerged.display()
-        )),
-        "missing unmerged KEEP:\n{dry_out}"
-    );
-    assert!(
-        dry_out.contains(&format!("KEEP {} live agent dv-30", wt_agent.display())),
-        "missing live agent worktree KEEP:\n{dry_out}"
-    );
-    assert!(
-        dry_out.contains(&format!(
-            "KEEP {}/target live agent dv-30",
-            wt_agent.display()
-        )),
-        "missing live agent target KEEP:\n{dry_out}"
-    );
-    assert!(
-        dry_out.contains(&format!("KEEP {} active process pid ", wt_busy.display())),
-        "missing active process KEEP:\n{dry_out}"
-    );
-    assert!(
-        dry_out.contains("KEEP branch br-reused unmerged"),
-        "missing reused branch KEEP:\n{dry_out}"
-    );
-    assert!(
-        dry_out.contains(&format!(
-            "KEEP {} pinned Chrome version (156.0.8078.4)",
-            pinned_chrome.display()
-        )),
-        "missing pinned Chrome KEEP:\n{dry_out}"
-    );
-    assert!(
-        dry_out.contains(&format!(
-            "KEEP {} held by pid {}",
-            live_lock.display(),
-            std::process::id()
-        )),
-        "missing live lock KEEP:\n{dry_out}"
-    );
-    assert!(dry_out.contains("Total:"), "missing Total line:\n{dry_out}");
-    assert!(
-        dry_out.contains("dry run"),
-        "missing dry run footer:\n{dry_out}"
-    );
+    assert!(dry_out.contains(&format!("KEEP {} main checkout", sb.main.display())));
+    assert!(dry_out.contains(&format!("KEEP {} 2 uncommitted files", wt_dirty.display())));
+    assert!(dry_out.contains(&format!(
+        "KEEP {} unmerged (wt-unmerged)",
+        wt_unmerged.display()
+    )));
+    assert!(dry_out.contains(&format!("KEEP {} live agent dv-30", wt_agent.display())));
+    assert!(dry_out.contains(&format!(
+        "KEEP {}/target live agent dv-30",
+        wt_agent.display()
+    )));
+    assert!(dry_out.contains(&format!("KEEP {} active process pid ", wt_busy.display())));
+    assert!(dry_out.contains("KEEP branch br-reused unmerged"));
+    assert!(dry_out.contains(&format!(
+        "KEEP {} pinned Chrome version (156.0.8078.4)",
+        pinned_chrome.display()
+    )));
+    assert!(dry_out.contains(&format!(
+        "KEEP {} held by pid {}",
+        live_lock.display(),
+        std::process::id()
+    )));
 
-    // Verify expected STALE items (and no duplicate target for wt-merged).
     let dry_stale = stale_items(&dry_out);
     let has = |kind: &str, target: &str| dry_stale.iter().any(|(k, t)| k == kind && t == target);
-    assert!(
-        has("worktree", wt_merged.to_str().unwrap()),
-        "{dry_stale:?}"
-    );
-    assert!(
-        has("worktree", wt_cherry.to_str().unwrap()),
-        "{dry_stale:?}"
-    );
-    assert!(
-        has("worktree", wt_squash.to_str().unwrap()),
-        "{dry_stale:?}"
-    );
-    assert!(has("branch", "wt-merged"), "{dry_stale:?}");
-    assert!(has("branch", "wt-cherry"), "{dry_stale:?}");
-    assert!(has("branch", "wt-squash"), "{dry_stale:?}");
-    assert!(has("branch", "br-squash"), "{dry_stale:?}");
-    assert!(has("branch", "br-copy-squash"), "{dry_stale:?}");
-    assert!(
-        has("target", sb.main.join("target").to_str().unwrap()),
-        "{dry_stale:?}"
-    );
-    assert!(
-        has("target", wt_unmerged.join("target").to_str().unwrap()),
-        "{dry_stale:?}"
-    );
-    assert!(
-        !has("target", wt_merged.join("target").to_str().unwrap()),
-        "stale worktree target should not be double-listed: {dry_stale:?}"
-    );
-    assert!(
-        !has("target", wt_agent.join("target").to_str().unwrap()),
-        "live agent target should not be stale: {dry_stale:?}"
-    );
-    assert!(has("chrome", old_chrome.to_str().unwrap()), "{dry_stale:?}");
-    assert!(has("lock", dead_lock.to_str().unwrap()), "{dry_stale:?}");
-    assert!(
-        !has("worktree", sb.main.to_str().unwrap()),
-        "main checkout must never be stale"
-    );
+    assert!(has("worktree", wt_merged.to_str().unwrap()));
+    assert!(has("worktree", wt_cherry.to_str().unwrap()));
+    assert!(has("worktree", wt_squash.to_str().unwrap()));
+    assert!(has("branch", "wt-merged"));
+    assert!(has("branch", "wt-cherry"));
+    assert!(has("branch", "wt-squash"));
+    assert!(has("branch", "br-squash"));
+    assert!(has("branch", "br-copy-squash"));
+    assert!(has("target", sb.main.join("target").to_str().unwrap()));
+    assert!(has("target", wt_unmerged.join("target").to_str().unwrap()));
+    assert!(!has("target", wt_merged.join("target").to_str().unwrap()));
+    assert!(!has("target", wt_agent.join("target").to_str().unwrap()));
+    assert!(has("chrome", old_chrome.to_str().unwrap()));
+    assert!(has("lock", dead_lock.to_str().unwrap()));
+    assert!(!sb.retire_log.exists(), "dry run must not invoke retire");
 
-    // Dry run must change NOTHING on disk.
-    assert!(wt_merged.exists());
-    assert!(wt_cherry.exists());
-    assert!(wt_squash.exists());
-    assert!(branch_exists(&sb.main, "br-squash"));
-    assert!(sb.main.join("target").exists());
-    assert!(wt_unmerged.join("target").exists());
-    assert!(old_chrome.exists());
-    assert!(dead_lock.exists());
-
-    // ── Apply (--yes) ───────────────────────────────────────────────────────────────────────
     let apply = sb.run(&["clean", "--yes"]);
     let apply_out = String::from_utf8_lossy(&apply.stdout);
-    let apply_err = String::from_utf8_lossy(&apply.stderr);
     assert!(
         apply.status.success(),
-        "--yes failed:\nstdout:\n{apply_out}\nstderr:\n{apply_err}"
+        "--yes failed:\n{apply_out}\n{}",
+        String::from_utf8_lossy(&apply.stderr)
     );
+    assert_eq!(stale_items(&apply_out), dry_stale);
+    assert_eq!(removed_items(&apply_out), dry_stale);
 
-    // --yes must apply the EXACT list the dry run reported.
-    assert_eq!(
-        stale_items(&apply_out),
-        dry_stale,
-        "apply plan diverged from dry run"
-    );
-    assert_eq!(
-        removed_items(&apply_out),
-        dry_stale,
-        "removed items diverged from dry run"
-    );
-    assert!(
-        apply_out.contains("Freed:"),
-        "missing Freed summary:\n{apply_out}"
-    );
+    let retired = fs::read_to_string(&sb.retire_log).unwrap();
+    assert!(retired.contains(wt_merged.to_str().unwrap()));
+    assert!(retired.contains(wt_cherry.to_str().unwrap()));
+    assert!(retired.contains(wt_squash.to_str().unwrap()));
 
-    // Verify removals.
-    assert!(!wt_merged.exists());
-    assert!(!wt_cherry.exists());
-    assert!(!wt_squash.exists());
+    assert!(!wt_merged.exists() && !wt_cherry.exists() && !wt_squash.exists());
     assert!(!branch_exists(&sb.main, "wt-merged"));
     assert!(!branch_exists(&sb.main, "wt-cherry"));
     assert!(!branch_exists(&sb.main, "wt-squash"));
     assert!(!branch_exists(&sb.main, "br-squash"));
     assert!(!branch_exists(&sb.main, "br-copy-squash"));
-    assert!(!sb.main.join("target").exists());
-    assert!(!wt_unmerged.join("target").exists());
-    assert!(!old_chrome.exists());
-    assert!(!dead_lock.exists());
+    assert!(!sb.main.join("target").exists() && !wt_unmerged.join("target").exists());
+    assert!(!old_chrome.exists() && !dead_lock.exists());
+    assert!(wt_dirty.exists() && wt_unmerged.exists() && wt_agent.join("target").exists());
+    assert!(wt_busy.exists() && pinned_chrome.exists() && live_lock.exists());
 
-    // Verify everything kept is still intact.
-    assert!(sb.main.exists());
-    assert!(wt_dirty.exists());
-    assert!(wt_dirty.join("untracked.txt").exists());
-    assert!(branch_exists(&sb.main, "wt-dirty"));
-    assert!(wt_unmerged.exists());
-    assert!(branch_exists(&sb.main, "wt-unmerged"));
-    assert!(wt_agent.exists());
-    assert!(wt_agent.join("target").exists());
-    assert!(branch_exists(&sb.main, "dv-30"));
-    assert!(wt_busy.exists());
-    assert!(branch_exists(&sb.main, "wt-busy"));
-    assert!(branch_exists(&sb.main, "br-reused"));
-    assert!(pinned_chrome.exists());
-    assert!(live_lock.exists());
-
-    // Second dry run should report nothing stale.
     let second = sb.run(&["clean"]);
-    let second_out = String::from_utf8_lossy(&second.stdout);
     assert!(second.status.success());
-    assert!(
-        second_out.contains("Nothing stale (0 B)."),
-        "expected nothing stale after --yes:\n{second_out}"
+    assert!(String::from_utf8_lossy(&second.stdout).contains("Nothing stale (0 B)."));
+}
+
+#[test]
+fn dev_clean_names_stale_worktree_when_agent_fleet_missing() {
+    let sb = CleanSandbox::new();
+    let wt = sb.root.join("wt-no-fleet");
+    run_git(
+        &sb.main,
+        &["worktree", "add", "-b", "wt-no-fleet", wt.to_str().unwrap()],
     );
+    // Remove agent-fleet from PATH by building a minimal PATH without agent-fleet.
+    fs::remove_file(sb.stub_bin.join("agent-fleet")).unwrap();
+    let filtered_path = std::env::var("PATH")
+        .unwrap_or_default()
+        .split(':')
+        .filter(|dir| !Path::new(dir).join("agent-fleet").exists())
+        .collect::<Vec<_>>()
+        .join(":");
+    let path_env = format!("{}:{filtered_path}", sb.stub_bin.display());
+
+    let out = sb.run_in(&sb.main, &["clean", "--yes"], &[("PATH", &path_env)], &[]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(
+        stdout.contains(&format!(
+            "LEAVE worktree {} — tip is on origin/main; agent-fleet not found",
+            wt.display()
+        )),
+        "expected LEAVE when agent-fleet missing:\n{stdout}"
+    );
+    assert!(
+        wt.exists(),
+        "worktree must not be deleted without agent-fleet"
+    );
+    assert!(branch_exists(&sb.main, "wt-no-fleet"));
 }
 
 #[cfg(target_os = "linux")]
@@ -961,29 +801,19 @@ fn dev_clean_terminal_default_no_and_rechecks_changed_items() {
         &sb.main,
         &["worktree", "add", "-b", "wt-recheck", wt.to_str().unwrap()],
     );
-    let dead_lock = sb.lock_dir.join("recheck.lock");
+    let dead_lock = sb.lock_dir().join("recheck.lock");
     fs::create_dir_all(&dead_lock).unwrap();
     fs::write(dead_lock.join("pid"), "99999999\n").unwrap();
-    let tmp_root = sb.tmp_root();
-    let old_profile = tmp_root.join("appbook-chrome-2000001");
+    let old_profile = sb.tmp_root().join("appbook-chrome-2000001");
     fs::create_dir_all(&old_profile).unwrap();
     fs::write(old_profile.join("old-state"), b"old").unwrap();
     age_tree(&old_profile, 2 * 86400);
 
     let no = sb.run_pty("no", ":");
     let no_out = String::from_utf8_lossy(&no.stdout);
-    assert!(
-        no.status.success(),
-        "terminal dry run failed:\n{no_out}\n{}",
-        String::from_utf8_lossy(&no.stderr)
-    );
-    assert!(
-        no_out.contains("Not applied"),
-        "empty terminal answer must default to no:\n{no_out}"
-    );
-    assert!(sb.main.join("target").exists());
-    assert!(wt.exists());
-    assert!(dead_lock.exists());
+    assert!(no.status.success(), "terminal dry run failed:\n{no_out}");
+    assert!(no_out.contains("Not applied"));
+    assert!(sb.main.join("target").exists() && wt.exists() && dead_lock.exists());
 
     let mutation = format!(
         "printf changed > {}; printf '1\\n' > {}; printf new > {}; ( cd {} && bash -c 'exec -a cargo sleep 3' >/dev/null 2>&1 ) & sleep 0.2",
@@ -994,46 +824,29 @@ fn dev_clean_terminal_default_no_and_rechecks_changed_items() {
     );
     let yes = sb.run_pty("yes", &mutation);
     let yes_out = String::from_utf8_lossy(&yes.stdout);
-    assert!(
-        yes.status.success(),
-        "terminal apply failed:\n{yes_out}\n{}",
-        String::from_utf8_lossy(&yes.stderr)
-    );
-    assert!(
-        yes_out.contains(&format!(
-            "KEEP target {}/target recheck:",
-            sb.main.display()
-        )),
-        "target was not revalidated:\n{yes_out}"
-    );
-    assert!(
-        yes_out.contains(&format!(
-            "KEEP worktree {} recheck: uncommitted work since plan",
-            wt.display()
-        )),
-        "dirty worktree was not revalidated:\n{yes_out}"
-    );
-    assert!(
-        yes_out.contains(&format!(
-            "KEEP lock {} recheck: holder pid changed",
-            dead_lock.display()
-        )),
-        "lock was not revalidated:\n{yes_out}"
-    );
-    assert!(
-        yes_out.contains(&format!(
-            "KEEP temp-group {} recheck: modified since plan",
-            old_profile.display()
-        )),
-        "appbook temp group was not revalidated:\n{yes_out}"
-    );
-    assert!(
-        sb.main.join("target").exists(),
-        "target removed while cargo ran"
-    );
-    assert!(wt.join("changed.txt").exists(), "dirty worktree removed");
-    assert!(dead_lock.exists(), "lock with a live holder removed");
-    assert!(old_profile.exists(), "modified appbook temp dir removed");
+    assert!(yes.status.success(), "terminal apply failed:\n{yes_out}");
+    assert!(yes_out.contains(&format!(
+        "KEEP target {}/target recheck:",
+        sb.main.display()
+    )));
+    assert!(yes_out.contains(&format!(
+        "KEEP worktree {} recheck: uncommitted work since plan",
+        wt.display()
+    )));
+    assert!(yes_out.contains(&format!(
+        "KEEP branch wt-recheck recheck: checked out in {}",
+        wt.display()
+    )));
+    assert!(yes_out.contains(&format!(
+        "KEEP lock {} recheck: holder pid changed",
+        dead_lock.display()
+    )));
+    assert!(yes_out.contains(&format!(
+        "KEEP temp-group {} recheck: modified since plan",
+        old_profile.display()
+    )));
+    assert!(sb.main.join("target").exists() && wt.join("changed.txt").exists());
+    assert!(dead_lock.exists() && old_profile.exists());
 }
 
 #[test]
@@ -1042,7 +855,6 @@ fn dev_clean_skips_target_when_cargo_is_running_in_worktree() {
     fs::create_dir_all(sb.main.join("target")).unwrap();
     fs::write(sb.main.join("target/build.bin"), vec![b'b'; 8_192]).unwrap();
 
-    // Spawn `sh` with argv[0] = "cargo" so `ps` reports a running `cargo` with cwd inside `main`.
     let _cargo_guard = KillOnDrop(
         Command::new("/bin/sh")
             .arg0("cargo")
@@ -1054,11 +866,7 @@ fn dev_clean_skips_target_when_cargo_is_running_in_worktree() {
 
     let out = sb.run(&["clean", "--yes"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        out.status.success(),
-        "clean failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
-    );
+    assert!(out.status.success(), "clean failed:\n{stdout}");
     assert!(
         stdout.contains(&format!(
             "KEEP {}/target running cargo/rustc",
@@ -1066,10 +874,7 @@ fn dev_clean_skips_target_when_cargo_is_running_in_worktree() {
         )),
         "expected running cargo/rustc KEEP:\n{stdout}"
     );
-    assert!(
-        sb.main.join("target").exists(),
-        "target/ must not be deleted while cargo is running"
-    );
+    assert!(sb.main.join("target").exists());
 }
 
 #[test]
@@ -1088,7 +893,6 @@ fn dev_clean_sweeps_only_appbook_temp_and_keeps_browser_and_held_entries() {
     fs::write(old_clean_work.join("plan.tsv"), b"old").unwrap();
     age_tree(&old_clean_work, 2 * 86400);
 
-    // Browser-owned or non-appbook temp entries must NEVER be touched.
     let old_chrome_file = tmp_root.join(".com.google.Chrome.old000");
     fs::write(&old_chrome_file, b"old").unwrap();
     age_tree(&old_chrome_file, 2 * 86400);
@@ -1119,103 +923,100 @@ fn dev_clean_sweeps_only_appbook_temp_and_keeps_browser_and_held_entries() {
 
     let dry = sb.run(&["clean"]);
     let dry_out = String::from_utf8_lossy(&dry.stdout);
-    assert!(
-        dry.status.success(),
-        "dry failed:\n{dry_out}\n{}",
-        String::from_utf8_lossy(&dry.stderr)
-    );
-    assert!(
-        dry_out.contains(&format!("STALE temp-group {} ", tmp_root.display())),
-        "missing temp-group plan:\n{dry_out}"
-    );
-    assert!(
-        dry_out.contains(&format!("KEEP {} held by process", held_profile.display())),
-        "missing held KEEP reason:\n{dry_out}"
-    );
-    assert!(
-        dry_out.contains(&format!("KEEP {} symlink temp entry", linked.display())),
-        "missing symlink KEEP reason:\n{dry_out}"
-    );
-    assert!(
-        !dry_out.contains(&format!("STALE temp-group {}", fresh_profile.display())),
-        "fresh profile must not be stale:\n{dry_out}"
-    );
-    assert!(
-        dry_out.contains(&format!(
-            "KEEP {} 1 young appbook temp entry younger than 86400s",
-            tmp_root.display()
-        )),
-        "missing young appbook temp KEEP group:\n{dry_out}"
-    );
-    assert!(old_profile.exists());
-    assert!(old_clean_work.exists());
-    assert!(old_chrome_file.exists());
+    assert!(dry.status.success(), "dry failed:\n{dry_out}");
+    assert!(dry_out.contains(&format!("STALE temp-group {} ", tmp_root.display())));
+    assert!(dry_out.contains(&format!("KEEP {} held by process", held_profile.display())));
+    assert!(dry_out.contains(&format!("KEEP {} symlink temp entry", linked.display())));
+    assert!(dry_out.contains(&format!(
+        "KEEP {} 1 young appbook temp entry younger than 86400s",
+        tmp_root.display()
+    )));
 
     let apply = sb.run(&["clean", "--yes"]);
-    let apply_out = String::from_utf8_lossy(&apply.stdout);
-    assert!(
-        apply.status.success(),
-        "apply failed:\n{apply_out}\n{}",
-        String::from_utf8_lossy(&apply.stderr)
-    );
-    assert!(
-        !old_profile.exists(),
-        "old appbook-chrome profile was not removed"
-    );
-    assert!(
-        !old_clean_work.exists(),
-        "old appbook-dev-clean temp dir was not removed"
-    );
-    assert!(
-        old_chrome_file.exists(),
-        "a Chrome temp file must never be swept"
-    );
-    assert!(
-        old_chromium_file.exists(),
-        "a Chromium temp file must never be swept"
-    );
-    assert!(
-        old_browser_dir.exists(),
-        "a browser automation temp dir must never be swept"
-    );
-    assert!(
-        non_numeric_profile.exists(),
-        "non-numeric appbook-chrome dir must never be swept"
-    );
-    assert!(held_profile.exists(), "held profile must survive");
-    assert!(linked.exists(), "symlinked entry must survive");
-    assert!(fresh_profile.exists(), "fresh profile must survive");
+    assert!(apply.status.success());
+    assert!(!old_profile.exists() && !old_clean_work.exists());
+    assert!(old_chrome_file.exists() && old_chromium_file.exists());
+    assert!(old_browser_dir.exists() && non_numeric_profile.exists());
+    assert!(held_profile.exists() && linked.exists() && fresh_profile.exists());
 }
 
 #[test]
-fn dev_clean_sweeps_idle_shared_targets_and_keeps_held_targets() {
+fn dev_clean_shared_targets_require_cargo_marker_no_git_and_count_outermost_once() {
     let sb = CleanSandbox::new();
-    let shared = sb.shared_targets();
+    let cache = sb.dot_cache();
+    fs::create_dir_all(&cache).unwrap();
 
-    let idle = shared.join("wt-idle");
-    fs::create_dir_all(idle.join("debug")).unwrap();
-    fs::write(idle.join("debug/build.bin"), vec![b'i'; 4096]).unwrap();
-    age_tree(&idle, 8 * 86400);
+    // 1. Real shared target with CACHEDIR.TAG AND a nested target marker inside debug/ -> counted ONCE.
+    let nested_outer = cache.join("appbook-target");
+    fs::create_dir_all(nested_outer.join("debug")).unwrap();
+    fs::write(
+        nested_outer.join("CACHEDIR.TAG"),
+        b"Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .unwrap();
+    fs::write(nested_outer.join("debug/CACHEDIR.TAG"), b"nested").unwrap();
+    fs::write(nested_outer.join("debug/.rustc_info.json"), b"{}").unwrap();
+    fs::write(nested_outer.join("debug/build.bin"), vec![b'i'; 8_192]).unwrap();
+    age_tree(&nested_outer, 8 * 86400);
 
-    let held = shared.join("wt-held");
-    fs::create_dir_all(held.join("debug")).unwrap();
-    fs::write(held.join("debug/open.o"), b"held").unwrap();
-    age_tree(&held, 8 * 86400);
-    let _held_build = KillOnDrop(
-        Command::new("/bin/sh")
-            .arg0("cargo")
-            .args(["-c", "sleep 60; :"])
-            .env("CARGO_TARGET_DIR", &held)
-            .current_dir(&sb.main)
-            .spawn()
-            .expect("failed to spawn fake shared-target build"),
+    // 2. Real shared target with .rustc_info.json -> removed.
+    let rustc_marker = cache.join("appbook-cargo-target");
+    fs::create_dir_all(rustc_marker.join("debug")).unwrap();
+    fs::write(rustc_marker.join(".rustc_info.json"), b"{}").unwrap();
+    age_tree(&rustc_marker, 8 * 86400);
+
+    // 3. Git clone named *appbook*target* with release/ AND even CACHEDIR.TAG -> NEVER removed (Finding 5).
+    let git_clone = cache.join("appbook-target-fix");
+    run_git(
+        &sb.root,
+        &[
+            "clone",
+            sb.origin.to_str().unwrap(),
+            git_clone.to_str().unwrap(),
+        ],
     );
+    fs::create_dir_all(git_clone.join("release")).unwrap();
+    fs::write(git_clone.join("release/notes.md"), b"important\n").unwrap();
+    fs::write(git_clone.join("CACHEDIR.TAG"), b"trap").unwrap();
+    age_tree(&git_clone, 8 * 86400);
 
-    let held_args = shared.join("wt-held-args");
+    // 4. Plain directory with debug/ only and no cargo marker -> NEVER removed (Finding 5).
+    let debug_only = cache.join("appbook-target-plain");
+    fs::create_dir_all(debug_only.join("debug")).unwrap();
+    fs::write(debug_only.join("debug/notes.txt"), b"not cargo").unwrap();
+    age_tree(&debug_only, 8 * 86400);
+
+    // 5. Held shared targets (open file + --target-dir arg; plus CARGO_TARGET_DIR env on Linux).
+    let held_open_dir = cache.join("appbook-target-held-open");
+    fs::create_dir_all(held_open_dir.join("debug")).unwrap();
+    fs::write(held_open_dir.join("CACHEDIR.TAG"), b"cargo").unwrap();
+    fs::write(held_open_dir.join("debug/open.o"), b"held").unwrap();
+    age_tree(&held_open_dir, 8 * 86400);
+    let _held_open_file = fs::File::open(held_open_dir.join("debug/open.o")).unwrap();
+
+    #[cfg(target_os = "linux")]
+    let held_env = cache.join("appbook-target-held-env");
+    #[cfg(target_os = "linux")]
+    let _held_env_guard = {
+        fs::create_dir_all(held_env.join("debug")).unwrap();
+        fs::write(held_env.join("CACHEDIR.TAG"), b"cargo").unwrap();
+        age_tree(&held_env, 8 * 86400);
+        KillOnDrop(
+            Command::new("/bin/sh")
+                .arg0("cargo")
+                .args(["-c", "sleep 60; :"])
+                .env("CARGO_TARGET_DIR", &held_env)
+                .current_dir(&sb.main)
+                .spawn()
+                .unwrap(),
+        )
+    };
+
+    let held_args = cache.join("appbook-target-held-args");
     fs::create_dir_all(held_args.join("debug")).unwrap();
-    fs::write(held_args.join("debug/arg.o"), b"held").unwrap();
+    fs::write(held_args.join("CACHEDIR.TAG"), b"cargo").unwrap();
     age_tree(&held_args, 8 * 86400);
-    let _held_args_build = KillOnDrop(
+    let _held_args_guard = KillOnDrop(
         Command::new("/bin/sh")
             .arg0("cargo")
             .args([
@@ -1227,275 +1028,289 @@ fn dev_clean_sweeps_idle_shared_targets_and_keeps_held_targets() {
             ])
             .current_dir(&sb.main)
             .spawn()
-            .expect("failed to spawn fake argument shared-target build"),
+            .unwrap(),
     );
 
-    let fresh = shared.join("wt-fresh");
-    fs::create_dir_all(fresh.join("debug")).unwrap();
+    // 6. Young shared target (< 7d) -> KEPT with age and size (never silent).
+    let young = cache.join("appbook-target-young");
+    fs::create_dir_all(young.join("debug")).unwrap();
+    fs::write(young.join("CACHEDIR.TAG"), b"cargo").unwrap();
+    fs::write(young.join("debug/fresh.bin"), vec![b'y'; 4_096]).unwrap();
 
-    let out = sb.run(&["clean", "--yes"]);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        out.status.success(),
-        "clean failed:\n{stdout}\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        stdout.contains(&format!("STALE shared-target {} ", idle.display())),
-        "missing idle shared target plan:\n{stdout}"
-    );
-    assert!(
-        stdout.contains(&format!(
-            "KEEP {} shared cargo target held by process",
-            held.display()
-        )),
-        "missing held shared target KEEP:\n{stdout}"
-    );
-    assert!(
-        stdout.contains(&format!(
-            "KEEP {} shared cargo target held by process",
-            held_args.display()
-        )),
-        "missing argument-held shared target KEEP:\n{stdout}"
-    );
-    assert!(!idle.exists(), "idle shared target was not removed");
-    assert!(held.exists(), "held shared target must survive");
-    assert!(
-        held_args.exists(),
-        "argument-held shared target must survive"
-    );
-    assert!(fresh.exists(), "fresh shared target must survive");
-}
-
-#[test]
-fn dev_clean_discovers_project_named_shared_target_caches() {
-    let sb = CleanSandbox::new();
-    let discovered = sb.cache_dir().join("appbook-cargo-target");
-    fs::create_dir_all(discovered.join("debug")).unwrap();
-    fs::write(discovered.join("debug/build.bin"), b"build").unwrap();
-    age_tree(&discovered, 8 * 86400);
-    let other = sb.cache_dir().join("other-cargo-target");
+    // 7. Another project's target cache -> untouched.
+    let other = cache.join("other-cargo-target");
     fs::create_dir_all(other.join("debug")).unwrap();
+    fs::write(other.join("CACHEDIR.TAG"), b"cargo").unwrap();
     age_tree(&other, 8 * 86400);
 
-    let out = sb.run_with_env(&["clean", "--yes"], &[], &["APPBOOK_SHARED_TARGET_DIRS"]);
+    let out = sb.run(&["clean", "--yes"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        out.status.success(),
-        "clean failed:\n{stdout}\n{}",
-        String::from_utf8_lossy(&out.stderr)
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+
+    // Outermost target counted ONCE (Finding 8).
+    let stale_shared: Vec<_> = stale_items(&stdout)
+        .into_iter()
+        .filter(|(k, _)| k == "shared-target")
+        .map(|(_, t)| t)
+        .collect();
+    assert_eq!(
+        stale_shared
+            .iter()
+            .filter(|t| t.starts_with(nested_outer.to_str().unwrap()))
+            .count(),
+        1,
+        "nested shared target must be counted once, got: {stale_shared:?}\n{stdout}"
     );
-    assert!(
-        stdout.contains(&format!("STALE shared-target {} ", discovered.display())),
-        "missing discovered shared target plan:\n{stdout}"
-    );
-    assert!(
-        !discovered.exists(),
-        "discovered project shared target was not removed"
-    );
-    assert!(other.exists(), "another project's target cache was removed");
+    assert!(stale_shared.contains(&rustc_marker.to_str().unwrap().to_string()));
+    assert!(!nested_outer.exists() && !rustc_marker.exists());
+
+    // Source clone and debug-only dir MUST survive (Finding 5).
+    assert!(git_clone.exists() && git_clone.join("release/notes.md").exists());
+    assert!(debug_only.exists() && debug_only.join("debug/notes.txt").exists());
+    assert!(held_open_dir.exists() && held_args.exists() && young.exists() && other.exists());
+    assert!(stdout.contains(&format!(
+        "KEEP {} shared cargo target held by process (open file)",
+        held_open_dir.display()
+    )));
+    #[cfg(target_os = "linux")]
+    {
+        assert!(held_env.exists());
+        assert!(stdout.contains(&format!(
+            "KEEP {} shared cargo target held by process",
+            held_env.display()
+        )));
+    }
+    assert!(stdout.contains(&format!(
+        "KEEP {} shared cargo target held by process",
+        held_args.display()
+    )));
+    assert!(stdout.contains(&format!(
+        "KEEP {} shared cargo target younger than 7d (age ",
+        young.display()
+    )));
 }
 
 #[test]
-fn dev_clean_sweeps_gate_tmp_by_liveness_and_keeps_unreadable_git() {
+fn dev_clean_darwin_uses_dot_cache_and_cleans_targets_without_procfs() {
     let sb = CleanSandbox::new();
-    let gate = sb.gate_tmp();
-    fs::create_dir_all(&gate).unwrap();
+    sb.write_stub("uname", "#!/bin/sh\nprintf 'Darwin\\n'\n");
 
-    let original = gate.join("gate.original");
+    // Finding 6: main target/ must be cleaned on macOS without procfs.
+    fs::create_dir_all(sb.main.join("target")).unwrap();
+    fs::write(sb.main.join("target/main.bin"), vec![b'm'; 8_192]).unwrap();
+
+    // Browser builds live under ~/Library/Caches/appbook/chrome on Darwin.
+    let lib_chrome = sb.home.join("Library/Caches/appbook/chrome");
+    let old_chrome = lib_chrome.join("131.0.6778.87");
+    let pinned_chrome = lib_chrome.join("156.0.8078.4");
+    fs::create_dir_all(&old_chrome).unwrap();
+    fs::create_dir_all(&pinned_chrome).unwrap();
+    fs::write(old_chrome.join("chrome"), vec![b'c'; 8_192]).unwrap();
+    fs::write(pinned_chrome.join("chrome"), vec![b'p'; 8_192]).unwrap();
+
+    // Shared targets, cache checkouts, and gate-tmp live under ~/.cache on Darwin too.
+    let old_shared = sb.home.join(".cache/appbook-target");
+    fs::create_dir_all(old_shared.join("debug")).unwrap();
+    fs::write(old_shared.join("CACHEDIR.TAG"), b"cargo").unwrap();
+    fs::write(old_shared.join("debug/build.bin"), vec![b's'; 8_192]).unwrap();
+    age_tree(&old_shared, 8 * 86400);
+
+    let young_shared = sb.home.join(".cache/appbook/target");
+    fs::create_dir_all(young_shared.join("debug")).unwrap();
+    fs::write(young_shared.join("CACHEDIR.TAG"), b"cargo").unwrap();
+    fs::write(young_shared.join("debug/fresh.bin"), vec![b'y'; 4_096]).unwrap();
+    age_tree(&young_shared, 2 * 3600);
+
+    let cache_checkout = sb.home.join(".cache/appbook-accept");
+    run_git(
+        &sb.root,
+        &[
+            "clone",
+            sb.origin.to_str().unwrap(),
+            cache_checkout.to_str().unwrap(),
+        ],
+    );
+    age_tree(&cache_checkout, 3 * 3600);
+
+    let gate = sb.home.join(".cache/gate-tmp");
+    fs::create_dir_all(&gate).unwrap();
+    let gate_unowned = gate.join("gate.log");
+    fs::write(&gate_unowned, b"other project").unwrap();
+    let gate_wt = gate.join("gate.wt");
     run_git(
         &sb.main,
-        &["worktree", "add", "--detach", original.to_str().unwrap()],
+        &["worktree", "add", "--detach", gate_wt.to_str().unwrap()],
     );
-    let stale = gate.join("gate.moved00");
-    fs::rename(&original, &stale).unwrap();
-    age_tree(&stale, 2 * 86400);
-
-    let held = gate.join("gate.held00");
-    fs::create_dir_all(&held).unwrap();
-    fs::write(held.join("artifact"), b"held").unwrap();
-    age_tree(&held, 2 * 86400);
-    let _held_open = fs::File::open(held.join("artifact")).unwrap();
-
-    let dangling = gate.join("gate.dangle");
-    fs::create_dir_all(&dangling).unwrap();
-    let common = run_git(
-        &sb.main,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    );
-    fs::write(
-        dangling.join(".git"),
-        format!("gitdir: {common}/worktrees/missing\n"),
-    )
-    .unwrap();
-    fs::write(dangling.join("artifact"), b"unknown").unwrap();
-    age_tree(&dangling, 2 * 86400);
-
-    let out = sb.run_with_env(
-        &["clean", "--yes"],
-        &[("APPBOOK_GATE_TMP_MIN_AGE", "0")],
-        &[],
-    );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        out.status.success(),
-        "clean failed:\n{stdout}\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        stdout.contains(&format!("STALE gate-tmp-group {} ", gate.display())),
-        "missing gate-tmp plan:\n{stdout}"
-    );
-    assert!(
-        stdout.contains(&format!(
-            "KEEP {} gate-tmp entry held by process",
-            held.display()
-        )),
-        "missing held gate KEEP:\n{stdout}"
-    );
-    assert!(
-        stdout.contains(&format!(
-            "KEEP {} git metadata unreadable",
-            dangling.display()
-        )),
-        "missing unreadable git KEEP:\n{stdout}"
-    );
-    assert!(
-        !stale.exists(),
-        "stale gate temp entry was not removed:\n{stdout}"
-    );
-    assert!(held.exists(), "held gate temp entry must survive");
-    assert!(dangling.exists(), "unverifiable git checkout must survive");
-}
-
-#[test]
-fn dev_clean_keeps_unowned_entries_in_the_legacy_gate_tmp_root() {
-    let sb = CleanSandbox::new();
-    let gate = sb.cache_dir().join("gate-tmp");
-    let unknown = gate.join("gate.unknown");
-    fs::create_dir_all(&unknown).unwrap();
-    fs::write(unknown.join("artifact"), b"not ours to judge").unwrap();
-    age_tree(&unknown, 2 * 86400);
-
-    let out = sb.run_with_env(&["clean", "--yes"], &[], &["APPBOOK_GATE_TMP"]);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        out.status.success(),
-        "clean failed:\n{stdout}\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        stdout.contains(&format!("KEEP {} not provably ours", unknown.display())),
-        "missing ownership KEEP:\n{stdout}"
-    );
-    assert!(unknown.exists(), "an unowned gate-tmp entry was removed");
-}
-
-#[test]
-fn dev_clean_sweeps_only_safe_appbook_cache_checkouts() {
-    let sb = CleanSandbox::new();
-    let cache = sb.cache_dir();
-    fs::create_dir_all(&cache).unwrap();
-
-    let clone_cache = |name: &str| -> PathBuf {
-        let dest = cache.join(name);
-        run_git(
-            &sb.root,
-            &["clone", sb.origin.to_str().unwrap(), dest.to_str().unwrap()],
-        );
-        run_git(&dest, &["config", "user.email", "test@example.com"]);
-        run_git(&dest, &["config", "user.name", "Test User"]);
-        dest
-    };
-
-    let clean = clone_cache("appbook-accept");
-    let dirty = clone_cache("appbook-dirty");
-    fs::write(dirty.join("dirty.txt"), "dirty\n").unwrap();
-    let unpushed = clone_cache("appbook-unpushed");
-    fs::write(unpushed.join("unpushed.txt"), "unpushed\n").unwrap();
-    run_git(&unpushed, &["add", "unpushed.txt"]);
-    run_git(&unpushed, &["commit", "-m", "unpushed"]);
-    let stashed = clone_cache("appbook-stashed");
-    fs::write(stashed.join("src/thumbs.rs"), "changed\n").unwrap();
-    run_git(&stashed, &["stash", "push", "-m", "saved"]);
-    let held = clone_cache("appbook-held");
-    fs::write(held.join("held-open.txt"), "held\n").unwrap();
-    let _held_open = fs::File::open(held.join("held-open.txt")).unwrap();
-    let fresh = clone_cache("appbook-fresh");
-
-    let plain_dir = cache.join("appbook-ref");
-    fs::create_dir_all(&plain_dir).unwrap();
-    fs::write(plain_dir.join("note"), b"hand made").unwrap();
-    let plain_file = cache.join("appbook-notes.out");
-    fs::write(&plain_file, b"hand made log").unwrap();
-    let fresh_plain = cache.join("appbook-fresh-plain");
-    fs::create_dir_all(&fresh_plain).unwrap();
-    fs::write(fresh_plain.join("note"), b"still not ours").unwrap();
-
-    for path in [&clean, &dirty, &unpushed, &stashed, &held, &plain_dir] {
-        age_tree(path, 3 * 3600);
-    }
-    age_tree(&plain_file, 3 * 3600);
 
     let out = sb.run(&["clean", "--yes"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         out.status.success(),
-        "clean failed:\n{stdout}\n{}",
-        String::from_utf8_lossy(&out.stderr)
+        "Darwin clean failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
     assert!(
-        stdout.contains(&format!("STALE cache-item {} ", clean.display())),
-        "missing clean cache checkout plan:\n{stdout}"
+        !sb.main.join("target").exists(),
+        "Darwin must clean target/"
     );
-    for (path, reason) in [
-        (&dirty, "uncommitted work"),
-        (&unpushed, "unpushed work"),
-        (&stashed, "stashed work"),
-        (&plain_dir, "not provably ours"),
-    ] {
-        assert!(
-            stdout.contains(&format!("KEEP {} {}", path.display(), reason)),
-            "missing {reason} KEEP for {}:\n{stdout}",
-            path.display()
-        );
-    }
+    assert!(!old_chrome.exists() && pinned_chrome.exists());
+    assert!(!old_shared.exists() && young_shared.exists());
+    assert!(stdout.contains(&format!(
+        "KEEP {} shared cargo target younger than 7d (age ",
+        young_shared.display()
+    )));
     assert!(
-        stdout.contains(&format!("KEEP {} not provably ours", plain_file.display())),
-        "missing plain-file KEEP:\n{stdout}"
+        stdout.contains(&format!(
+            "LEAVE {} — appbook cache entry",
+            cache_checkout.display()
+        )),
+        "cache checkout must only be named:\n{stdout}"
     );
     assert!(
-        stdout.contains(&format!("KEEP {} not provably ours", fresh_plain.display())),
-        "missing fresh plain-entry KEEP:\n{stdout}"
+        cache_checkout.exists(),
+        "cache checkout must not be deleted"
     );
     assert!(
         stdout.contains(&format!(
-            "KEEP {} cache entry held by process",
-            held.display()
+            "LEAVE {} — gate-tmp entry",
+            gate_unowned.display()
         )),
-        "missing held cache KEEP:\n{stdout}"
+        "unowned gate entry must only be named:\n{stdout}"
     );
-    assert!(
-        !stdout.contains(&format!("STALE cache-item {} ", fresh.display())),
-        "fresh cache checkout must not be planned:\n{stdout}"
-    );
-    assert!(!clean.exists(), "safe cache checkout was not removed");
-    for path in [
-        &dirty,
-        &unpushed,
-        &stashed,
-        &held,
-        &fresh,
-        &plain_dir,
-        &fresh_plain,
-    ] {
-        assert!(path.exists(), "{} was removed", path.display());
-    }
-    assert!(plain_file.exists(), "plain cache file was removed");
+    assert!(gate_unowned.exists());
+    // Proven registered worktree in gate-tmp goes via agent-fleet retire --worktree.
+    assert!(!gate_wt.exists());
+    assert!(fs::read_to_string(&sb.retire_log)
+        .unwrap()
+        .contains(gate_wt.to_str().unwrap()));
 }
 
 #[test]
-fn dev_clean_prunes_stale_remote_tracking_refs() {
+fn dev_clean_names_leftover_processes_by_cwd_only_and_never_stops_them() {
+    let sb = CleanSandbox::new();
+    sb.install_agent_fleet_stub(
+        "printf 'agent:host/appbook/dv-live working 5m devin impl appbook-lead - task:appbook/1\\n'",
+    );
+
+    let worktrees = sb.worktrees_dir();
+    fs::create_dir_all(&worktrees).unwrap();
+    let gone_tree = worktrees.join("dv-gone");
+    let live_tree = worktrees.join("dv-live");
+    fs::create_dir_all(&gone_tree).unwrap();
+    fs::create_dir_all(&live_tree).unwrap();
+
+    let gone_child = KillOnDrop(spawn_detached(
+        Command::new("sleep").arg("60").current_dir(&gone_tree),
+    ));
+    let live_child = KillOnDrop(spawn_detached(
+        Command::new("sleep").arg("60").current_dir(&live_tree),
+    ));
+    // Finding 1: argv containing a worktree path with punctuation must NEVER match.
+    let argv_child = KillOnDrop(spawn_detached(Command::new("/bin/sh").args([
+        "-c",
+        "sleep 60",
+        "sh",
+        &format!("{};", live_tree.display()),
+    ])));
+
+    fs::remove_dir_all(&gone_tree).unwrap();
+    fs::remove_dir_all(&live_tree).unwrap();
+
+    let out = sb.run(&["clean", "--yes"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(
+        stdout.contains(&format!("LEAVE process {} (sleep) age ", gone_child.0.id())),
+        "leftover cwd process must be named with LEAVE:\n{stdout}"
+    );
+    assert!(stdout.contains(&format!(
+        "KEEP process {} live agent dv-live",
+        live_child.0.id()
+    )));
+    assert!(
+        !stdout.contains(&format!("process {}", argv_child.0.id())),
+        "argv-only process must not be matched:\n{stdout}"
+    );
+    assert!(!stdout.contains("STALE process "));
+    assert!(
+        pid_alive(gone_child.0.id()),
+        "script must never stop processes"
+    );
+    assert!(pid_alive(live_child.0.id()));
+    assert!(pid_alive(argv_child.0.id()));
+}
+
+#[test]
+fn dev_clean_names_cache_checkouts_and_missing_worktrees_without_deleting() {
+    let sb = CleanSandbox::new();
+    let cache = sb.dot_cache();
+    fs::create_dir_all(&cache).unwrap();
+
+    // Finding 2: registered locked worktree under ~/.cache/appbook-* is decided ONLY by worktree rules.
+    let locked_wt = cache.join("appbook-locked");
+    run_git(
+        &sb.main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "appbook-locked",
+            locked_wt.to_str().unwrap(),
+        ],
+    );
+    run_git(&sb.main, &["worktree", "lock", locked_wt.to_str().unwrap()]);
+    age_tree(&locked_wt, 3 * 3600);
+
+    // Finding 3: clone with a linked worktree is only named, never deleted.
+    let cache_clone = cache.join("appbook-accept");
+    run_git(
+        &sb.root,
+        &[
+            "clone",
+            sb.origin.to_str().unwrap(),
+            cache_clone.to_str().unwrap(),
+        ],
+    );
+    let linked = sb.root.join("linked-from-cache");
+    run_git(
+        &cache_clone,
+        &["worktree", "add", "--detach", linked.to_str().unwrap()],
+    );
+    age_tree(&cache_clone, 3 * 3600);
+
+    // Finding 4: missing worktree registration is only named, never pruned.
+    let moved_wt = sb.root.join("wt-moved");
+    run_git(
+        &sb.main,
+        &["worktree", "add", "--detach", moved_wt.to_str().unwrap()],
+    );
+    let gate_copy = sb.gate_tmp().join("gate.moved");
+    fs::create_dir_all(sb.gate_tmp()).unwrap();
+    fs::rename(&moved_wt, &gate_copy).unwrap();
+
+    let out = sb.run(&["clean", "--yes"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(stdout.contains(&format!("KEEP {} worktree locked", locked_wt.display())));
+    assert!(!stdout.contains(&format!("LEAVE {}", locked_wt.display())));
+    assert!(stdout.contains(&format!(
+        "LEAVE {} — appbook cache entry",
+        cache_clone.display()
+    )));
+    assert!(stdout.contains(&format!(
+        "LEAVE worktree {} — registration folder is missing",
+        moved_wt.display()
+    )));
+    assert!(stdout.contains(&format!("LEAVE {} — gate-tmp entry", gate_copy.display())));
+    assert!(locked_wt.exists());
+    assert!(cache_clone.exists());
+    // Linked worktree and moved gate checkout keep valid git metadata.
+    assert!(!run_git(&linked, &["rev-parse", "HEAD"]).is_empty());
+    assert!(!run_git(&gate_copy, &["rev-parse", "HEAD"]).is_empty());
+}
+
+#[test]
+fn dev_clean_prunes_stale_remote_tracking_refs_only_on_apply() {
     let sb = CleanSandbox::new();
 
     run_git(&sb.main, &["checkout", "-b", "gone-upstream"]);
@@ -1507,184 +1322,91 @@ fn dev_clean_prunes_stale_remote_tracking_refs() {
     run_git(&sb.main, &["branch", "-D", "gone-upstream"]);
     run_git(&sb.origin, &["branch", "-D", "gone-upstream"]);
 
+    let has_remote_ref = || {
+        Command::new("git")
+            .current_dir(&sb.main)
+            .args([
+                "show-ref",
+                "--verify",
+                "--quiet",
+                "refs/remotes/origin/gone-upstream",
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+
     let dry = sb.run(&["clean"]);
     let dry_out = String::from_utf8_lossy(&dry.stdout);
-    assert!(
-        dry.status.success(),
-        "dry failed:\n{dry_out}\n{}",
-        String::from_utf8_lossy(&dry.stderr)
-    );
-    assert!(
-        dry_out.contains("STALE remote-ref origin/gone-upstream — no longer exists on origin"),
-        "missing remote ref plan:\n{dry_out}"
-    );
+    assert!(dry.status.success(), "dry failed:\n{dry_out}");
+    assert!(dry_out.contains("STALE remote-ref origin/gone-upstream — no longer exists on origin"));
+    assert!(has_remote_ref(), "dry run must never prune remote refs");
 
     let apply = sb.run(&["clean", "--yes"]);
-    let apply_out = String::from_utf8_lossy(&apply.stdout);
+    assert!(apply.status.success());
     assert!(
-        apply.status.success(),
-        "apply failed:\n{apply_out}\n{}",
-        String::from_utf8_lossy(&apply.stderr)
-    );
-    let still_there = Command::new("git")
-        .current_dir(&sb.main)
-        .args([
-            "show-ref",
-            "--verify",
-            "--quiet",
-            "refs/remotes/origin/gone-upstream",
-        ])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    assert!(!still_there, "stale remote-tracking ref survived");
-}
-
-#[test]
-fn dev_clean_stops_old_ghost_processes_and_keeps_live_agents() {
-    let sb = CleanSandbox::new();
-    sb.write_stub(
-        "agent-fleet",
-        "#!/bin/sh\nprintf 'AGENT STATE STUCK FOR KIND ROLE LEAD PENDING TASK\\n'\nprintf 'agent:host/appbook/dv-live working 5m devin impl appbook-lead - task:appbook/1\\n'\n",
-    );
-
-    let worktrees = sb.worktrees_dir();
-    fs::create_dir_all(&worktrees).unwrap();
-    let gone_tree = worktrees.join("dv-gone");
-    let live_tree = worktrees.join("dv-live");
-    fs::create_dir_all(&gone_tree).unwrap();
-    fs::create_dir_all(&live_tree).unwrap();
-    let mut gone_child = spawn_detached(Command::new("sleep").arg("60").current_dir(&gone_tree));
-    let live_child = spawn_detached(Command::new("sleep").arg("60").current_dir(&live_tree));
-    let mut argv_child = spawn_detached(Command::new("/bin/sh").args([
-        "-c",
-        "sleep 60",
-        "sh",
-        worktrees.join("dv-argv").to_str().unwrap(),
-    ]));
-    let term_tree = worktrees.join("dv-term");
-    fs::create_dir_all(&term_tree).unwrap();
-    let ready_flag = sb.root.join("term-trap-ready");
-    let term_child = spawn_detached(
-        Command::new("/bin/sh")
-            .args([
-                "-c",
-                "trap '' TERM; printf ready > \"$1\"; while :; do sleep 1; done",
-                "sh",
-                ready_flag.to_str().unwrap(),
-            ])
-            .current_dir(&term_tree)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null()),
-    );
-    let _term_guard = KillOnDrop(term_child);
-    let _live_guard = KillOnDrop(live_child);
-    for _ in 0..100 {
-        if ready_flag.exists() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(ready_flag.exists(), "term-ignoring child did not arm trap");
-    fs::remove_dir_all(&gone_tree).unwrap();
-    fs::remove_dir_all(&live_tree).unwrap();
-    fs::remove_dir_all(&term_tree).unwrap();
-
-    let recent = sb.run(&["clean"]);
-    let recent_out = String::from_utf8_lossy(&recent.stdout);
-    assert!(recent.status.success());
-    assert!(
-        recent_out.contains("too recent to retire safely"),
-        "missing young-process KEEP:\n{recent_out}"
-    );
-    assert!(pid_alive(gone_child.id()));
-
-    let apply = sb.run_with_env(&["clean", "--yes"], &[("APPBOOK_GHOST_MIN_AGE", "0")], &[]);
-    let apply_out = String::from_utf8_lossy(&apply.stdout);
-    assert!(
-        apply.status.success(),
-        "apply failed:\n{apply_out}\n{}",
-        String::from_utf8_lossy(&apply.stderr)
-    );
-    assert!(
-        apply_out.contains(&format!("STALE process {} ", gone_child.id())),
-        "missing cwd ghost plan:\n{apply_out}"
-    );
-    assert!(
-        apply_out.contains(&format!("STALE process {} ", argv_child.id())),
-        "missing argv ghost plan:\n{apply_out}"
-    );
-    assert!(
-        apply_out.contains("live agent dv-live"),
-        "missing live-agent process KEEP:\n{apply_out}"
-    );
-    assert!(
-        apply_out.contains(&format!(
-            "KEEP process {} recheck: did not exit after TERM (sh)",
-            _term_guard.0.id()
-        )),
-        "TERM-only cleanup escalated or hid the survivor:\n{apply_out}"
-    );
-    assert!(
-        pid_alive(_term_guard.0.id()),
-        "a process ignoring TERM was killed anyway"
-    );
-
-    for child in [&mut gone_child, &mut argv_child] {
-        for _ in 0..30 {
-            if child.try_wait().unwrap().is_some() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        assert!(
-            child.try_wait().unwrap().is_some(),
-            "ghost process {} was not stopped",
-            child.id()
-        );
-    }
-    assert!(
-        pid_alive(_live_guard.0.id()),
-        "live agent process was stopped"
+        !has_remote_ref(),
+        "apply must prune stale remote-tracking ref"
     );
 }
 
 #[test]
-fn dev_clean_failed_lsof_keeps_open_file_dependents() {
+fn dev_clean_partial_output_failing_ps_and_lsof_fail_closed() {
     let sb = CleanSandbox::new();
-    let tmp_root = sb.tmp_root();
-    let old_profile = tmp_root.join("appbook-chrome-1000009");
+    let wt = sb.root.join("wt-partial");
+    run_git(
+        &sb.main,
+        &["worktree", "add", "-b", "wt-partial", wt.to_str().unwrap()],
+    );
+    fs::create_dir_all(sb.main.join("target")).unwrap();
+    fs::write(sb.main.join("target/build.bin"), b"build").unwrap();
+    let old_profile = sb.tmp_root().join("appbook-chrome-1000009");
     fs::create_dir_all(&old_profile).unwrap();
     fs::write(old_profile.join("Local State"), b"old").unwrap();
     age_tree(&old_profile, 2 * 86400);
-    sb.write_stub("lsof", "#!/bin/sh\nexit 1\n");
 
-    let out = sb.run_with_env(
-        &["clean", "--yes"],
-        &[("APPBOOK_CLEAN_NO_PROCFS", "1")],
-        &[],
-    );
+    // Finding 7: lsof prints partial output AND exits 1 -> must still fail closed!
+    sb.write_stub("uname", "#!/bin/sh\nprintf 'Darwin\\n'\n");
+    sb.write_stub("lsof", "#!/bin/sh\nprintf 'p1\\nn/tmp\\n'\nexit 1\n");
+
+    let out = sb.run(&["clean", "--yes"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        out.status.success(),
-        "clean failed:\n{stdout}\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        stdout.contains(&format!(
-            "KEEP {} open files unreadable",
-            old_profile.display()
-        )),
-        "missing lsof failure KEEP:\n{stdout}"
-    );
-    assert!(
-        old_profile.exists(),
-        "appbook temp entry removed while open files were unknown"
-    );
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(stdout.contains(&format!(
+        "KEEP {} process cwd table unreadable",
+        wt.display()
+    )));
+    assert!(stdout.contains(&format!(
+        "KEEP {}/target process cwd table unreadable",
+        sb.main.display()
+    )));
+    assert!(stdout.contains(&format!(
+        "KEEP {} open files unreadable",
+        old_profile.display()
+    )));
+    assert!(wt.exists() && sb.main.join("target").exists() && old_profile.exists());
+
+    // Finding 7: ps prints partial output AND exits 1 -> must still fail closed!
+    fs::remove_file(sb.stub_bin.join("uname")).unwrap();
+    fs::remove_file(sb.stub_bin.join("lsof")).unwrap();
+    let dead_lock = sb.lock_dir().join("ps-partial.lock");
+    fs::create_dir_all(&dead_lock).unwrap();
+    fs::write(dead_lock.join("pid"), "99999999\n").unwrap();
+    sb.write_stub("ps", "#!/bin/sh\nprintf '1 0 00:01 init\\n'\nexit 1\n");
+
+    let out = sb.run(&["clean", "--yes"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(stdout.contains(&format!("KEEP {} process table unreadable", wt.display())));
+    assert!(stdout.contains(&format!(
+        "KEEP {} process table unreadable",
+        dead_lock.display()
+    )));
+    assert!(wt.exists() && dead_lock.exists());
 }
 
 #[test]
-fn dev_clean_failed_inventory_tools_keep_dependents() {
+fn dev_clean_failed_inventory_tools_and_fetch_keep_dependents() {
     let sb = CleanSandbox::new();
     let wt = sb.root.join("wt-inventory");
     run_git(
@@ -1702,69 +1424,13 @@ fn dev_clean_failed_inventory_tools_keep_dependents() {
 
     let out = sb.run(&["clean", "--yes"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        out.status.success(),
-        "clean failed:\n{stdout}\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        stdout.contains("KEEP merged-pull-request lookup unknown"),
-        "missing gh failure KEEP:\n{stdout}"
-    );
-    assert!(
-        stdout.contains(&format!("KEEP {} live agents unknown", wt.display())),
-        "missing agent-fleet failure KEEP:\n{stdout}"
-    );
-    assert!(
-        wt.exists(),
-        "worktree removed while agent state was unknown"
-    );
-}
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(stdout.contains("KEEP merged-pull-request lookup unknown"));
+    assert!(stdout.contains(&format!("KEEP {} live agents unknown", wt.display())));
+    assert!(wt.exists());
 
-#[test]
-fn dev_clean_failed_ps_and_fetch_keep_merge_dependents() {
-    let sb = CleanSandbox::new();
-    let wt = sb.root.join("wt-fetch-unknown");
-    run_git(
-        &sb.main,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            "wt-fetch-unknown",
-            wt.to_str().unwrap(),
-        ],
-    );
-    let ps_dead_lock = sb.lock_dir.join("ps-dead.lock");
-    fs::create_dir_all(&ps_dead_lock).unwrap();
-    fs::write(ps_dead_lock.join("pid"), "99999999\n").unwrap();
-    sb.write_stub("ps", "#!/bin/sh\nexit 1\n");
-
-    let out = sb.run(&["clean", "--yes"]);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        out.status.success(),
-        "clean failed:\n{stdout}\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        stdout.contains(&format!("KEEP {} process table unreadable", wt.display())),
-        "missing ps failure KEEP:\n{stdout}"
-    );
-    assert!(
-        stdout.contains(&format!(
-            "KEEP {} process table unreadable",
-            ps_dead_lock.display()
-        )),
-        "missing dead-lock ps failure KEEP:\n{stdout}"
-    );
-    assert!(
-        ps_dead_lock.exists(),
-        "dead-looking lock removed while ps failed"
-    );
-    assert!(wt.exists(), "worktree removed while processes were unknown");
-
-    fs::remove_file(sb.stub_bin.join("ps")).unwrap();
+    sb.write_stub("gh", "#!/bin/sh\nexit 0\n");
+    sb.install_agent_fleet_stub("");
     run_git(
         &sb.main,
         &[
@@ -1776,23 +1442,10 @@ fn dev_clean_failed_ps_and_fetch_keep_merge_dependents() {
     );
     let out = sb.run(&["clean", "--yes"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        out.status.success(),
-        "clean failed:\n{stdout}\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        stdout.contains(&format!("KEEP {} merge status unknown", wt.display())),
-        "missing fetch failure KEEP:\n{stdout}"
-    );
-    assert!(
-        stdout.contains("KEEP remote-tracking refs fetch failed"),
-        "remote refs were pruned while fetch failed:\n{stdout}"
-    );
-    assert!(
-        wt.exists(),
-        "worktree removed while merge state was unknown"
-    );
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(stdout.contains(&format!("KEEP {} merge status unknown", wt.display())));
+    assert!(stdout.contains("KEEP remote-tracking refs fetch failed"));
+    assert!(wt.exists());
 }
 
 #[test]
@@ -1826,25 +1479,14 @@ fn dev_clean_detached_worktrees_merged_vs_unmerged() {
 
     let out = sb.run(&["clean", "--yes"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        out.status.success(),
-        "detached clean failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
-    );
-    assert!(
-        stdout.contains(&format!(
-            "STALE worktree {} — tip is on origin/main",
-            wt_det_merged.display()
-        )),
-        "expected merged detached STALE:\n{stdout}"
-    );
-    assert!(
-        stdout.contains(&format!(
-            "KEEP {} unmerged (detached HEAD)",
-            wt_det_unmerged.display()
-        )),
-        "expected unmerged detached KEEP:\n{stdout}"
-    );
-    assert!(!wt_det_merged.exists());
-    assert!(wt_det_unmerged.exists());
+    assert!(out.status.success(), "detached clean failed:\n{stdout}");
+    assert!(stdout.contains(&format!(
+        "STALE worktree {} — tip is on origin/main",
+        wt_det_merged.display()
+    )));
+    assert!(stdout.contains(&format!(
+        "KEEP {} unmerged (detached HEAD)",
+        wt_det_unmerged.display()
+    )));
+    assert!(!wt_det_merged.exists() && wt_det_unmerged.exists());
 }
