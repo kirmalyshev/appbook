@@ -598,8 +598,22 @@ EOF
   [ "$OPEN_PATHS_OK" = "1" ] || { set_keep "open files unreadable"; return 1; }
   if jw_hit=$(any_process_hold_reason "$jw_phys"); then set_keep "active process $jw_hit"; return 1; fi
   if check_merged "$jw_head"; then
-    jw_nested_git=$(find "$jw_wt" -mindepth 2 -name .git 2>/dev/null) || { set_keep "contents unreadable"; return 1; }
-    [ -z "$jw_nested_git" ] || { set_keep "contains another git checkout"; return 1; }
+    jw_nf="$TMP_WORK/nested_git.txt"
+    if ! find "$jw_phys" -mindepth 2 \( -name .git -o -name HEAD \) 2>/dev/null > "$jw_nf"; then
+      set_keep "contents unreadable"; return 1
+    fi
+    while IFS= read -r jw_ne; do
+      [ -n "$jw_ne" ] || continue
+      case "$(basename "$jw_ne")" in
+        .git) set_keep "contains another git checkout"; return 1 ;;
+        HEAD)
+          jw_nd=$(dirname "$jw_ne")
+          if [ -f "$jw_ne" ] && [ -d "$jw_nd/objects" ] && [ -d "$jw_nd/refs" ]; then
+            set_keep "contains another git checkout"; return 1
+          fi
+          ;;
+      esac
+    done < "$jw_nf"
     set_stale "$MERGE_REASON"; return 0
   fi
   if [ "$HAS_ORIGIN_MAIN" != "1" ]; then set_keep "origin/main not found"
