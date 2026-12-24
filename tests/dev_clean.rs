@@ -3235,3 +3235,177 @@ fn dev_clean_keeps_active_processes_with_non_ascii_paths_and_unset_locale() {
     );
     assert!(wt_idle.exists() && sb_noloc.main.join("target").exists());
 }
+
+#[test]
+fn dev_clean_keeps_worktree_containing_separate_git_clone() {
+    let sb = CleanSandbox::new();
+
+    // Ignore book/ just like this repository does.
+    fs::write(sb.main.join(".gitignore"), "target/\nbook/\n").unwrap();
+    run_git(&sb.main, &["add", ".gitignore"]);
+    run_git(&sb.main, &["commit", "-m", "ignore book"]);
+    run_git(&sb.main, &["push", "origin", "main"]);
+
+    // Clean, merged worktree with a separate git clone (not a registered worktree)
+    // inside its ignored book/ folder, holding uncommitted work.
+    let outer = sb.root.join("outc");
+    run_git(
+        &sb.main,
+        &["worktree", "add", "-b", "wt-outc", outer.to_str().unwrap()],
+    );
+    let clone = outer.join("book/clone");
+    fs::create_dir_all(outer.join("book")).unwrap();
+    run_git(
+        &sb.root,
+        &[
+            "clone",
+            sb.origin.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    fs::write(clone.join("notes.txt"), "uncommitted in nested clone\n").unwrap();
+
+    let out = sb.run(&["clean", "--yes"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(
+        stdout.contains(&format!(
+            "KEEP {} contains another git checkout",
+            outer.display()
+        )),
+        "merged worktree containing a separate clone must be KEPT:\n{stdout}"
+    );
+    assert!(!stdout.contains("STALE worktree "));
+    assert!(outer.exists());
+    assert!(clone.join("notes.txt").exists());
+    assert!(branch_exists(&sb.main, "wt-outc"));
+
+    // If `find` fails while scanning candidate contents, fail closed with "contents unreadable".
+    let wt_unreadable = sb.root.join("outc-find-err");
+    run_git(
+        &sb.main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-outc-find-err",
+            wt_unreadable.to_str().unwrap(),
+        ],
+    );
+    let real_find = String::from_utf8_lossy(
+        &Command::new("sh")
+            .args(["-c", "command -v find"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    sb.write_stub(
+        "find",
+        &format!(
+            "#!/bin/sh\ncase \" $* \" in\n  *\" -mindepth 2 \"*) exit 1 ;;\n  *) exec {real_find} \"$@\" ;;\nesac\n"
+        ),
+    );
+    let out2 = sb.run(&["clean", "--yes"]);
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(out2.status.success(), "clean failed:\n{stdout2}");
+    assert!(
+        stdout2.contains(&format!(
+            "KEEP {} contents unreadable",
+            wt_unreadable.display()
+        )),
+        "failing find must fail closed with 'contents unreadable':\n{stdout2}"
+    );
+    assert!(wt_unreadable.exists());
+}
+
+#[test]
+fn dev_clean_ps_ww_keeps_target_when_columns_is_exported() {
+    let sb = CleanSandbox::new();
+    make_cargo_target(&sb.main.join("target"), 8_192);
+
+    // Build a cargo command whose --manifest-path lies well past column 80,
+    // with cwd outside main so only full-width ps args protect main/target.
+    let padding = "x".repeat(90);
+    let manifest = sb.main.join("Cargo.toml");
+    let _cargo_guard = KillOnDrop(
+        Command::new("/bin/sh")
+            .arg0("cargo")
+            .args([
+                "-c",
+                "sleep 60; :",
+                "cargo",
+                "--config",
+                &format!("build.jobs=1,{padding}"),
+                "--manifest-path",
+                manifest.to_str().unwrap(),
+            ])
+            .current_dir(&sb.root)
+            .spawn()
+            .expect("failed to spawn long-argv cargo guard"),
+    );
+
+    let out = sb.run_in(&sb.main, &["clean", "--yes"], &[("COLUMNS", "80")], &[]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(
+        stdout.contains(&format!(
+            "KEEP {}/target running cargo/rustc pid ",
+            sb.main.display()
+        )),
+        "COLUMNS=80 must not truncate ps args and hide running cargo:\n{stdout}"
+    );
+    assert!(
+        sb.main.join("target").exists(),
+        "main/target was removed while cargo ran with COLUMNS=80"
+    );
+}
+
+#[test]
+fn dev_clean_ignores_git_dir_and_git_work_tree_env_vars() {
+    let sb = CleanSandbox::new();
+
+    // Second completely clean repository.
+    let other_repo = sb.root.join("other-clean-repo");
+    fs::create_dir_all(&other_repo).unwrap();
+    run_git(&other_repo, &["init", "-b", "main"]);
+    run_git(&other_repo, &["config", "user.email", "test@example.com"]);
+    run_git(&other_repo, &["config", "user.name", "Test User"]);
+    fs::write(other_repo.join("README.md"), "clean\n").unwrap();
+    run_git(&other_repo, &["add", "README.md"]);
+    run_git(&other_repo, &["commit", "-m", "clean init"]);
+
+    // Merged worktree in sb.main with an uncommitted file.
+    let wt_dirty = sb.root.join("wt-hook-dirty");
+    run_git(
+        &sb.main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-hook-dirty",
+            wt_dirty.to_str().unwrap(),
+        ],
+    );
+    fs::write(wt_dirty.join("unsaved.txt"), "do not lose me\n").unwrap();
+
+    let other_git_dir = other_repo.join(".git");
+    let out = sb.run_in(
+        &sb.main,
+        &["clean", "--yes"],
+        &[
+            ("GIT_DIR", other_git_dir.to_str().unwrap()),
+            ("GIT_WORK_TREE", other_repo.to_str().unwrap()),
+        ],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(
+        stdout.contains(&format!("KEEP {} 1 uncommitted file", wt_dirty.display())),
+        "GIT_DIR/GIT_WORK_TREE must be unset so dirty worktree is seen:\n{stdout}"
+    );
+    assert!(!stdout.contains("STALE worktree "));
+    assert!(wt_dirty.join("unsaved.txt").exists());
+}

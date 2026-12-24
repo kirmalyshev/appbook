@@ -14,7 +14,13 @@
 #   ./dev help            show this usage block
 set -eu
 export LC_ALL=C
-unset LANGUAGE
+unset LANGUAGE PS_FORMAT PS_PERSONALITY COLUMNS \
+  GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+  GIT_COMMON_DIR GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_IMPLICIT_WORK_TREE \
+  GIT_GRAFT_FILE GIT_NO_REPLACE_OBJECTS GIT_REPLACE_REF_BASE GIT_PREFIX GIT_SHALLOW_FILE
+for _gv in $(git rev-parse --local-env-vars 2>/dev/null || true); do
+  case "$_gv" in [A-Za-z_]*[!A-Za-z0-9_]*) ;; [A-Za-z_]*) unset "$_gv" ;; esac
+done
 UTF8_LOCALE=""
 for _loc in C.UTF-8 en_US.UTF-8; do
   if [ "$(LC_ALL="$_loc" locale charmap 2>/dev/null || true)" = "UTF-8" ]; then
@@ -249,7 +255,7 @@ newest_mtime() {
 collect_ps() {
   out="$1"; raw="$out.raw"; PS_OK=0; : > "$out"
   [ -n "$UTF8_LOCALE" ] || return 0
-  if bounded 10 env LC_ALL="$UTF8_LOCALE" ps -Ao pid=,ppid=,etime=,args= </dev/null > "$raw" 2>/dev/null; then
+  if bounded 10 env LC_ALL="$UTF8_LOCALE" ps -A -ww -o pid=,ppid=,etime=,args= </dev/null > "$raw" 2>/dev/null; then
     awk '{
       sub(/^[ \t]+/, ""); if ($0 == "") next
       pid = $1; ppid = $2; etime = $3
@@ -591,7 +597,11 @@ EOF
   [ "$CWDS_OK" = "1" ] || { set_keep "process cwd table unreadable"; return 1; }
   [ "$OPEN_PATHS_OK" = "1" ] || { set_keep "open files unreadable"; return 1; }
   if jw_hit=$(any_process_hold_reason "$jw_phys"); then set_keep "active process $jw_hit"; return 1; fi
-  if check_merged "$jw_head"; then set_stale "$MERGE_REASON"; return 0; fi
+  if check_merged "$jw_head"; then
+    jw_nested_git=$(find "$jw_wt" -mindepth 2 -name .git 2>/dev/null) || { set_keep "contents unreadable"; return 1; }
+    [ -z "$jw_nested_git" ] || { set_keep "contains another git checkout"; return 1; }
+    set_stale "$MERGE_REASON"; return 0
+  fi
   if [ "$HAS_ORIGIN_MAIN" != "1" ]; then set_keep "origin/main not found"
   elif [ "$FETCH_OK" != "1" ]; then set_keep "merge status unknown"
   elif [ -n "$jw_br" ]; then set_keep "unmerged ($jw_br)"
