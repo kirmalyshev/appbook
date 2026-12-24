@@ -573,7 +573,7 @@ struct PanelSet {
     frames: Vec<MockFrame>,
 }
 
-fn country_for_locale(loc: &str, ccs: &[String]) -> (String, bool) {
+fn resolve_locale_country(loc: &str, ccs: &[String]) -> Option<(String, bool)> {
     let low = loc.to_ascii_lowercase();
     let has = |code: &str| ccs.iter().find(|c| c.eq_ignore_ascii_case(code)).cloned();
     let mut named_region = false;
@@ -582,7 +582,16 @@ fn country_for_locale(loc: &str, ccs: &[String]) -> (String, bool) {
         if region.len() == 2 && region.bytes().all(|b| b.is_ascii_alphabetic()) {
             named_region = true;
             if let Some(hit) = has(region) {
-                return (hit, true);
+                return Some((hit, true));
+            }
+        } else if region.len() == 3 && region.bytes().all(|b| b.is_ascii_digit()) {
+            named_region = true;
+            if region == "419" {
+                for cand in ["mx", "ar", "co", "cl", "pe"] {
+                    if let Some(hit) = has(cand) {
+                        return Some((hit, true));
+                    }
+                }
             }
         }
     }
@@ -640,10 +649,20 @@ fn country_for_locale(loc: &str, ccs: &[String]) -> (String, bool) {
     };
     for cand in preferred {
         if let Some(hit) = has(cand) {
-            return (hit, !named_region);
+            return Some((hit, !named_region));
         }
     }
-    (ccs.first().cloned().unwrap_or_else(|| "us".into()), false)
+    None
+}
+
+fn country_for_locale(dir_tag: &str, loc: &str, ccs: &[String]) -> (String, bool) {
+    resolve_locale_country(dir_tag, ccs)
+        .or_else(|| {
+            (dir_tag != loc)
+                .then(|| resolve_locale_country(loc, ccs))
+                .flatten()
+        })
+        .unwrap_or_else(|| (ccs.first().cloned().unwrap_or_else(|| "us".into()), false))
 }
 
 fn competitor_store_screenshots(
@@ -3675,7 +3694,7 @@ fn store_part(
             .join("");
         let cmp_btn = if allow_compare && !files.is_empty() {
             let set_id = format!("store-{}", slug(loc));
-            let (cc, matched) = country_for_locale(loc, &ccs);
+            let (cc, matched) = country_for_locale(&d, loc, &ccs);
             let label = if matched {
                 format!("Store · {name}")
             } else {

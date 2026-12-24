@@ -1436,7 +1436,10 @@ fn compare_html_is_short_redirect_stub_for_books_with_competitors() {
 fn store_sets_map_languages_to_countries_and_name_fallback_in_title() {
     let t = tmp();
     let dir = t.path();
-    for loc in ["en", "de", "de-CH", "pt-PT", "sv", "da", "cs", "uk", "zh"] {
+    for loc in [
+        "en", "en-GB", "en-AU", "en-001", "de", "de-CH", "german", "es-419", "pt-PT", "sv", "da",
+        "cs", "uk", "zh",
+    ] {
         let p = dir.join("frames").join(loc);
         fs::create_dir_all(&p).unwrap();
         fs::write(p.join("01.jpg"), "").unwrap();
@@ -1520,5 +1523,52 @@ fn store_sets_map_languages_to_countries_and_name_fallback_in_title() {
     assert_eq!(
         de_ch_exact["label"],
         serde_json::json!("Store · Deutsch (de-CH)")
+    );
+
+    // parts.store.dirs folder resolves country first (en -> en-GB gives GB, en -> en-AU notes beside US,
+    // non-locale folder like de -> german falls back to locale de); es-419 matches LatAm before ES.
+    let dirs_and_419 = parse_sets(
+        "app:\n  name: Demo\nmarket:\n  countries: [US, GB, DE, ES, MX]\n  locales: [en, de, es-419, en-001]\nparts:\n  store:\n    frames: frames/{locale}/*.jpg\n    dirs:\n      en: en-GB\n      de: german\ncompetitors:\n  - name: Rival\n    app_store_id: ''\n",
+    );
+    let en_gb = find(&dirs_and_419, "store-en");
+    assert_eq!(en_gb["cc"], serde_json::json!("gb"));
+    assert_eq!(en_gb["label"], serde_json::json!("Store · English (en-GB)"));
+
+    let de_dir = find(&dirs_and_419, "store-de");
+    assert_eq!(de_dir["cc"], serde_json::json!("de"));
+    assert_eq!(
+        de_dir["label"],
+        serde_json::json!("Store · Deutsch (german)")
+    );
+
+    let es_419_latam = find(&dirs_and_419, "store-es-419");
+    assert_eq!(es_419_latam["cc"], serde_json::json!("mx"));
+    assert_eq!(
+        es_419_latam["label"],
+        serde_json::json!("Store · Español (es-419)")
+    );
+
+    let en_001 = find(&dirs_and_419, "store-en-001");
+    assert_eq!(en_001["cc"], serde_json::json!("us"));
+    assert_eq!(
+        en_001["label"],
+        serde_json::json!("Store · English (en-001) · beside US")
+    );
+
+    // es-419 with only ES (no LatAm country) carries "beside ES"; dir en-AU carries "beside US"
+    let es_419_fallback = parse_sets(
+        "app:\n  name: Demo\nmarket:\n  countries: [US, ES]\n  locales: [en, es-419]\nparts:\n  store:\n    frames: frames/{locale}/*.jpg\n    dirs:\n      en: en-AU\ncompetitors:\n  - name: Rival\n    app_store_id: ''\n",
+    );
+    let es_419_es = find(&es_419_fallback, "store-es-419");
+    assert_eq!(es_419_es["cc"], serde_json::json!("es"));
+    assert_eq!(
+        es_419_es["label"],
+        serde_json::json!("Store · Español (es-419) · beside ES")
+    );
+    let en_au = find(&es_419_fallback, "store-en");
+    assert_eq!(en_au["cc"], serde_json::json!("us"));
+    assert_eq!(
+        en_au["label"],
+        serde_json::json!("Store · English (en-AU) · beside US")
     );
 }
