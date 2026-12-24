@@ -15,6 +15,21 @@ impl Drop for KillOnDrop {
     }
 }
 
+thread_local! {
+    static LAST_SCRIPT_OUTPUT: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn record_script_output(label: &str, out: &Output) {
+    let dump = format!(
+        "=== last {label} ({}) ===\nstdout:\n{}\nstderr:\n{}\n=== end script output ===",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    LAST_SCRIPT_OUTPUT.with(|cell| *cell.borrow_mut() = Some(dump));
+}
+
 fn repo_dev_script() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("dev")
 }
@@ -73,6 +88,7 @@ impl CleanSandbox {
     }
 
     fn with_prefix(prefix: &str) -> Self {
+        LAST_SCRIPT_OUTPUT.with(|cell| *cell.borrow_mut() = None);
         let tmp = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         Self::assert_outside_real_repo(&root);
@@ -217,7 +233,9 @@ impl CleanSandbox {
         for (key, value) in extra_env {
             cmd.env(key, value);
         }
-        cmd.output().expect("failed to execute ./dev")
+        let out = cmd.output().expect("failed to execute ./dev");
+        record_script_output(&format!("./dev {}", args.join(" ")), &out);
+        out
     }
 
     #[cfg(target_os = "linux")]
@@ -239,7 +257,20 @@ exit [lindex $result 3]
         cmd.env("TEST_DEV", repo_dev_script())
             .env("TEST_ANSWER", answer)
             .env("TEST_MUTATION", mutation);
-        cmd.output().expect("failed to execute ./dev in a pty")
+        let out = cmd.output().expect("failed to execute ./dev in a pty");
+        record_script_output(&format!("./dev clean (pty answer={answer})"), &out);
+        out
+    }
+}
+
+impl Drop for CleanSandbox {
+    fn drop(&mut self) {
+        let dump = LAST_SCRIPT_OUTPUT.with(|cell| cell.borrow_mut().take());
+        if std::thread::panicking() {
+            if let Some(dump) = dump {
+                eprintln!("{dump}");
+            }
+        }
     }
 }
 
@@ -1163,7 +1194,14 @@ fn dev_clean_shared_targets_require_cargo_marker_no_git_and_count_outermost_once
 #[test]
 fn dev_clean_darwin_uses_dot_cache_and_cleans_targets_without_procfs() {
     let sb = CleanSandbox::new();
-    sb.write_stub("uname", "#!/bin/sh\nprintf 'Darwin\\n'\n");
+    #[cfg(not(target_os = "macos"))]
+    {
+        sb.write_stub("uname", "#!/bin/sh\nprintf 'Darwin\\n'\n");
+        sb.write_stub(
+            "lsof",
+            "#!/bin/sh\nprintf 'p1\\nfcwd\\nn/\\nftxt\\nn/sbin/launchd\\n'\n",
+        );
+    }
 
     // Finding 6: main target/ must be cleaned on macOS without procfs.
     make_cargo_target(&sb.main.join("target"), 8_192);
@@ -1471,6 +1509,42 @@ fn dev_clean_partial_output_failing_ps_and_lsof_fail_closed() {
         dead_lock.display()
     )));
     assert!(wt.exists() && dead_lock.exists());
+}
+
+#[test]
+fn dev_clean_lsof_timeout_keeps_items_and_exits_zero() {
+    let sb = CleanSandbox::new();
+    let wt = sb.root.join("wt-lsof-timeout");
+    run_git(
+        &sb.main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-lsof-timeout",
+            wt.to_str().unwrap(),
+        ],
+    );
+    make_cargo_target(&sb.main.join("target"), 4_096);
+
+    sb.write_stub("uname", "#!/bin/sh\nprintf 'Darwin\\n'\n");
+    sb.write_stub("lsof", "#!/bin/sh\nexit 124\n");
+
+    let out = sb.run(&["clean", "--yes"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "clean must exit 0 on lsof timeout:\n{stdout}"
+    );
+    assert!(stdout.contains(&format!(
+        "KEEP {} process cwd table unreadable",
+        wt.display()
+    )));
+    assert!(stdout.contains(&format!(
+        "KEEP {}/target process cwd table unreadable",
+        sb.main.display()
+    )));
+    assert!(wt.exists() && sb.main.join("target").exists());
 }
 
 #[test]
@@ -1904,22 +1978,39 @@ fn dev_clean_keeps_target_when_binary_inside_it_is_running() {
     );
     assert!(target_bin.exists());
 
-    // Also verify the Darwin/lsof txt path explicitly when uname is stubbed as Darwin.
-    sb.write_stub("uname", "#!/bin/sh\nprintf 'Darwin\\n'\n");
-    let out_darwin = sb.run(&["clean", "--yes"]);
-    let stdout_darwin = String::from_utf8_lossy(&out_darwin.stdout);
-    assert!(
-        out_darwin.status.success(),
-        "Darwin clean failed:\n{stdout_darwin}"
-    );
-    assert!(
-        stdout_darwin.contains(&format!(
-            "KEEP {}/target running cargo/rustc open file",
-            sb.main.display()
-        )),
-        "Darwin lsof txt must catch running executable inside target/:\n{stdout_darwin}"
-    );
-    assert!(target_bin.exists());
+    // On non-macOS, also verify the simulated Darwin/lsof txt path with real lsof scoped to bin_pid.
+    #[cfg(not(target_os = "macos"))]
+    {
+        let real_lsof = String::from_utf8_lossy(
+            &Command::new("sh")
+                .args(["-c", "command -v lsof"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        let bin_pid = _bin_guard.0.id();
+        sb.write_stub("uname", "#!/bin/sh\nprintf 'Darwin\\n'\n");
+        sb.write_stub(
+            "lsof",
+            &format!("#!/bin/sh\nexec {real_lsof} \"$@\" -p {bin_pid}\n"),
+        );
+        let out_darwin = sb.run(&["clean", "--yes"]);
+        let stdout_darwin = String::from_utf8_lossy(&out_darwin.stdout);
+        assert!(
+            out_darwin.status.success(),
+            "Darwin clean failed:\n{stdout_darwin}"
+        );
+        assert!(
+            stdout_darwin.contains(&format!(
+                "KEEP {}/target running cargo/rustc open file",
+                sb.main.display()
+            )),
+            "Darwin lsof txt must catch running executable inside target/:\n{stdout_darwin}"
+        );
+        assert!(target_bin.exists());
+    }
 }
 
 #[test]
@@ -3174,7 +3265,24 @@ fn dev_clean_keeps_active_processes_with_non_ascii_paths_and_unset_locale() {
     // On Linux, also verify the simulated Darwin/lsof path with LC_ALL and LANG unset.
     #[cfg(target_os = "linux")]
     {
+        let real_lsof = String::from_utf8_lossy(
+            &Command::new("sh")
+                .args(["-c", "command -v lsof"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
         sb.write_stub("uname", "#!/bin/sh\nprintf 'Darwin\\n'\n");
+        sb.write_stub(
+            "lsof",
+            &format!(
+                "#!/bin/sh\nexec {real_lsof} \"$@\" -p {},{}\n",
+                _cwd_guard.0.id(),
+                _cargo_guard.0.id()
+            ),
+        );
         let out_darwin = sb.run_in(
             &sb.main,
             &["clean", "--yes"],
@@ -3199,6 +3307,7 @@ fn dev_clean_keeps_active_processes_with_non_ascii_paths_and_unset_locale() {
         );
         assert!(wt_busy.exists() && sb.main.join("target").exists());
         fs::remove_file(sb.stub_bin.join("uname")).unwrap();
+        fs::remove_file(sb.stub_bin.join("lsof")).unwrap();
     }
 
     // Fail-closed when no UTF-8 locale is available: PS_OK=0 and lsof is not OK.
@@ -3321,6 +3430,105 @@ fn dev_clean_keeps_worktree_containing_separate_git_clone() {
 }
 
 #[test]
+fn dev_clean_keeps_worktree_containing_bare_repository() {
+    let sb = CleanSandbox::new();
+
+    fs::write(sb.main.join(".gitignore"), "target/\nbook/\n").unwrap();
+    run_git(&sb.main, &["add", ".gitignore"]);
+    run_git(&sb.main, &["commit", "-m", "ignore book"]);
+    run_git(&sb.main, &["push", "origin", "main"]);
+
+    // Clean, merged worktree with a bare repository (no .git entry) inside ignored book/.
+    let outer = sb.root.join("out-bare");
+    run_git(
+        &sb.main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-out-bare",
+            outer.to_str().unwrap(),
+        ],
+    );
+    let bare = outer.join("book/backup.git");
+    fs::create_dir_all(&bare).unwrap();
+    run_git(&bare, &["init", "--bare", "-b", "main"]);
+    assert!(!bare.join(".git").exists());
+    assert!(
+        run_git(&outer, &["status", "--porcelain"]).is_empty(),
+        "outer worktree should look clean"
+    );
+
+    let out = sb.run(&["clean", "--yes"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(
+        stdout.contains(&format!(
+            "KEEP {} contains another git checkout",
+            outer.display()
+        )),
+        "merged worktree containing a bare repository must be KEPT:\n{stdout}"
+    );
+    assert!(!stdout.contains("STALE worktree "));
+    assert!(outer.exists());
+    assert!(bare.join("HEAD").exists());
+    assert!(branch_exists(&sb.main, "wt-out-bare"));
+}
+
+#[test]
+fn dev_clean_keeps_symlinked_worktree_containing_nested_checkout() {
+    let sb = CleanSandbox::new();
+
+    fs::write(sb.main.join(".gitignore"), "target/\nbook/\n").unwrap();
+    run_git(&sb.main, &["add", ".gitignore"]);
+    run_git(&sb.main, &["commit", "-m", "ignore book"]);
+    run_git(&sb.main, &["push", "origin", "main"]);
+
+    // Registered worktree whose registered path is a symlink to the real folder.
+    let wt_link = sb.root.join("wt-sym-link");
+    let wt_real = sb.root.join("wt-sym-real");
+    run_git(
+        &sb.main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-sym-link",
+            wt_link.to_str().unwrap(),
+        ],
+    );
+    fs::rename(&wt_link, &wt_real).unwrap();
+    symlink(&wt_real, &wt_link).unwrap();
+
+    let nested = wt_link.join("book/nested-clone");
+    fs::create_dir_all(wt_link.join("book")).unwrap();
+    run_git(
+        &sb.root,
+        &[
+            "clone",
+            sb.origin.to_str().unwrap(),
+            nested.to_str().unwrap(),
+        ],
+    );
+    fs::write(nested.join("notes.txt"), "uncommitted in symlinked wt\n").unwrap();
+
+    let out = sb.run(&["clean", "--yes"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(
+        stdout.contains(&format!(
+            "KEEP {} contains another git checkout",
+            wt_link.display()
+        )),
+        "symlinked worktree containing a nested checkout must be KEPT:\n{stdout}"
+    );
+    assert!(!stdout.contains("STALE worktree "));
+    assert!(wt_link.exists());
+    assert!(wt_real.join("book/nested-clone/notes.txt").exists());
+    assert!(branch_exists(&sb.main, "wt-sym-link"));
+}
+
+#[test]
 fn dev_clean_ps_ww_keeps_target_when_columns_is_exported() {
     let sb = CleanSandbox::new();
     make_cargo_target(&sb.main.join("target"), 8_192);
@@ -3346,19 +3554,60 @@ fn dev_clean_ps_ww_keeps_target_when_columns_is_exported() {
             .expect("failed to spawn long-argv cargo guard"),
     );
 
-    let out = sb.run_in(&sb.main, &["clean", "--yes"], &[("COLUMNS", "80")], &[]);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success(), "clean failed:\n{stdout}");
+    let real_ps = String::from_utf8_lossy(
+        &Command::new("sh")
+            .args(["-c", "command -v ps"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    // 1. Test `unset COLUMNS` alone: simulate a ps that truncates to 80 cols if COLUMNS is set
+    //    even when -ww is passed.
+    sb.write_stub(
+        "ps",
+        &format!(
+            "#!/bin/sh\nif [ -n \"${{COLUMNS:-}}\" ]; then\n  {real_ps} \"$@\" | awk '{{ print substr($0, 1, 80) }}'\n  exit 0\nfi\nexec {real_ps} \"$@\"\n"
+        ),
+    );
+    let out_cols = sb.run_in(&sb.main, &["clean", "--yes"], &[("COLUMNS", "80")], &[]);
+    let stdout_cols = String::from_utf8_lossy(&out_cols.stdout);
+    assert!(out_cols.status.success(), "clean failed:\n{stdout_cols}");
     assert!(
-        stdout.contains(&format!(
+        stdout_cols.contains(&format!(
             "KEEP {}/target running cargo/rustc pid ",
             sb.main.display()
         )),
-        "COLUMNS=80 must not truncate ps args and hide running cargo:\n{stdout}"
+        "COLUMNS=80 must be unset before ps so long cargo args are not truncated:\n{stdout_cols}"
     );
     assert!(
         sb.main.join("target").exists(),
-        "main/target was removed while cargo ran with COLUMNS=80"
+        "main/target was removed when COLUMNS=80 was exported"
+    );
+
+    // 2. Test `ps -ww` alone: with COLUMNS removed, simulate a ps that truncates to 80 cols
+    //    unless -ww is passed to `ps -A`.
+    sb.write_stub(
+        "ps",
+        &format!(
+            "#!/bin/sh\ncase \" $* \" in\n  *\" -A \"*)\n    case \" $* \" in\n      *\" -ww \"*) exec {real_ps} \"$@\" ;;\n      *) {real_ps} \"$@\" | awk '{{ print substr($0, 1, 80) }}'; exit 0 ;;\n    esac\n    ;;\n  *) exec {real_ps} \"$@\" ;;\nesac\n"
+        ),
+    );
+    let out_ww = sb.run_in(&sb.main, &["clean", "--yes"], &[], &["COLUMNS"]);
+    let stdout_ww = String::from_utf8_lossy(&out_ww.stdout);
+    assert!(out_ww.status.success(), "clean failed:\n{stdout_ww}");
+    assert!(
+        stdout_ww.contains(&format!(
+            "KEEP {}/target running cargo/rustc pid ",
+            sb.main.display()
+        )),
+        "ps must pass -ww so long cargo args are not truncated without COLUMNS:\n{stdout_ww}"
+    );
+    assert!(
+        sb.main.join("target").exists(),
+        "main/target was removed when ps required -ww"
     );
 }
 
