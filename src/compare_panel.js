@@ -268,8 +268,13 @@
     return present;
   };
 
+  const columnCount = () =>
+    hasCards && state.view !== VIEW.FRAMES
+      ? Math.max(1, activeCountries().length)
+      : state.cmp.length;
+
   const computeDesktopWidth = () => {
-    const n = state.cmp.length;
+    const n = columnCount();
     if (state.w !== null) return clampWidth(state.w);
     return clampWidth(Math.min(Math.max(340, n * 240 + 40), Math.floor(innerWidth * 0.62)));
   };
@@ -281,7 +286,7 @@
       document.body.style.paddingRight = "";
       return;
     }
-    const n = state.cmp.length;
+    const n = columnCount();
     if (phone.matches) {
       panel.style.width = innerWidth + "px";
       const z = Math.max(0.6, Math.min(1.25, (panel.clientWidth - 28) / 300));

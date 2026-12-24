@@ -197,6 +197,92 @@ impl Browser {
             ),
         );
     }
+
+    fn set_viewport(&mut self, sid: &str, width: u32, height: u32, mobile: bool) {
+        self.rpc(
+            "Emulation.setDeviceMetricsOverride",
+            json!({ "width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile }),
+            Some(sid),
+        );
+        if mobile {
+            self.rpc("Page.reload", json!({}), Some(sid));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if self.eval(
+                    sid,
+                    r#"location.href !== "about:blank" && document.readyState === "complete" && !!document.getElementById("cmpd")"#,
+                ) == json!(true)
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "page did not reload at {width}x{height} within 10s"
+                );
+                sleep(Duration::from_millis(30));
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if self.eval(sid, &format!("window.innerWidth === {width}")) == json!(true) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "viewport did not resize to {width}x{height} within 5s (got {})",
+                self.eval(sid, "window.innerWidth")
+            );
+            sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn wait_for_card_images(&mut self, sid: &str, label: &str) {
+        self.eval(
+            sid,
+            r##"(() => {
+              const panel = document.getElementById("cmpd");
+              const prevTop = panel ? panel.scrollTop : 0;
+              for (const img of document.querySelectorAll("#cmpd .card-media img")) {
+                img.loading = "eager";
+                if (!img.complete || img.naturalWidth === 0) {
+                  img.scrollIntoView({ block: "nearest" });
+                }
+              }
+              if (panel) panel.scrollTop = prevTop;
+              return true;
+            })()"##,
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let pending = self.eval(
+                sid,
+                r##"(() => {
+                  const stuck = [];
+                  for (const img of document.querySelectorAll("#cmpd .card-media img")) {
+                    const b = img.getBoundingClientRect();
+                    if (!img.complete || img.naturalWidth === 0 || b.width <= 0 || b.height <= 0) {
+                      stuck.push({
+                        src: img.getAttribute("src"),
+                        complete: img.complete,
+                        nw: img.naturalWidth,
+                        w: Math.round(b.width),
+                        h: Math.round(b.height),
+                      });
+                    }
+                  }
+                  return stuck;
+                })()"##,
+            );
+            if pending == json!([]) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "card images did not finish loading within 10s ({label}): {pending}"
+            );
+            sleep(Duration::from_millis(30));
+        }
+    }
 }
 
 impl Drop for Browser {
@@ -1890,12 +1976,7 @@ fn compare_side_panel_store_cards_switch_address_countries_order_hide_and_respon
     let page = br.page(&format!(
         "{design_url}#part=compare&cmp=us-plate-hero,de-coach-chat"
     ));
-    br.rpc(
-        "Emulation.setDeviceMetricsOverride",
-        json!({ "width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": false }),
-        Some(&page),
-    );
-    sleep(Duration::from_millis(150));
+    br.set_viewport(&page, 1440, 900, false);
 
     let frames_facts = br.eval(
         &page,
@@ -2123,12 +2204,7 @@ fn compare_side_panel_store_cards_switch_address_countries_order_hide_and_respon
             Some(&page),
         );
         for (width, height, mobile) in [(1440, 900, false), (390, 844, true)] {
-            br.rpc(
-                "Emulation.setDeviceMetricsOverride",
-                json!({ "width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile }),
-                Some(&page),
-            );
-            sleep(Duration::from_millis(120));
+            br.set_viewport(&page, width, height, mobile);
             for view in ["header", "search", "frames"] {
                 br.eval(
                     &page,
@@ -2140,7 +2216,9 @@ fn compare_side_panel_store_cards_switch_address_countries_order_hide_and_respon
                         }})()"##
                     ),
                 );
-                sleep(Duration::from_millis(80));
+                if view != "frames" {
+                    br.wait_for_card_images(&page, &format!("{width}px {scheme} {view}"));
+                }
                 let layout = br.eval(
                     &page,
                     r##"(() => {
@@ -2344,12 +2422,8 @@ fn compare_card_views_show_all_card_competitors_not_sold_fallback_and_country_cl
     let page = br.page(&format!(
         "{design_url}#part=compare&cmp=us-plate-hero,us-coach-chat,de-coach-chat&view=header"
     ));
-    br.rpc(
-        "Emulation.setDeviceMetricsOverride",
-        json!({ "width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": false }),
-        Some(&page),
-    );
-    sleep(Duration::from_millis(150));
+    br.set_viewport(&page, 1440, 900, false);
+    br.wait_for_card_images(&page, "8-comp 1440 header");
 
     let facts = br.eval(
         &page,
@@ -2495,5 +2569,122 @@ fn compare_card_views_show_all_card_competitors_not_sold_fallback_and_country_cl
     assert_eq!(
         after_last_close,
         json!({ "hidden": true, "activeTag": "BUTTON", "activeCmp": "de-coach-chat" })
+    );
+
+    // Card views size the panel by the number of country columns (3 US sets -> 1 country column = 340 px, not 760 px)
+    let sized = br.page(&format!(
+        "{design_url}#part=compare&cmp=us-plate-hero,us-coach-chat,store-en"
+    ));
+    br.set_viewport(&sized, 1440, 900, false);
+    let frames_w = br
+        .eval(
+            &sized,
+            r#"Math.round(document.getElementById("cmpd").getBoundingClientRect().width)"#,
+        )
+        .as_i64()
+        .unwrap();
+    assert_eq!(frames_w, 760, "3 sets in Frames size panel to 760 px");
+    br.eval(
+        &sized,
+        r#"document.querySelector('#cmpd .view-sw button[data-view="header"]').click()"#,
+    );
+    br.wait_for_card_images(&sized, "3-us-sets header width");
+    let header_w = br
+        .eval(
+            &sized,
+            r#"Math.round(document.getElementById("cmpd").getBoundingClientRect().width)"#,
+        )
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        header_w, 340,
+        "3 sets of one country in Header must size panel for 1 country column (340 px), not 3 sets"
+    );
+    br.eval(
+        &sized,
+        r#"document.querySelector('#cmpd .view-sw button[data-view="frames"]').click()"#,
+    );
+    let back_frames_w = br
+        .eval(
+            &sized,
+            r#"Math.round(document.getElementById("cmpd").getBoundingClientRect().width)"#,
+        )
+        .as_i64()
+        .unwrap();
+    assert_eq!(back_frames_w, 760, "returning to Frames restores 760 px");
+}
+
+#[test]
+fn compare_panel_default_order_follows_primary_country_without_store_cards() {
+    let _guard = test_lock();
+    let dir = mk();
+    let root = dir.path();
+
+    let write_meta = |slug_name: &str,
+                      cc: &str,
+                      id: usize,
+                      name: &str,
+                      ratings: u64,
+                      not_sold: bool| {
+        let p = root.join(format!("store/{slug_name}/{cc}"));
+        fs::create_dir_all(&p).unwrap();
+        let body = if not_sold {
+            format!(r#"{{"id":"{id}","name":"{name}","screenshots":[],"not_sold":true}}"#)
+        } else {
+            format!(
+                r#"{{"id":"{id}","name":"{name}","seller":"{name} Co","price":"Free","rating":4.5,"ratings":{ratings},"genre":"Health","screenshots":[]}}"#
+            )
+        };
+        fs::write(p.join("meta.json"), body).unwrap();
+    };
+
+    // No store_cards anywhere; US is primary, DE sorts alphabetically before US; Rival is top in US and not_sold in DE.
+    write_meta("rival", "us", 100001, "Rival", 900, false);
+    write_meta("rival", "de", 100001, "Rival", 0, true);
+    let mut comps_yaml = String::from("  - name: Rival\n    app_store_id: '100001'\n");
+    for i in 1..=4 {
+        let name = format!("C{i}");
+        let sl = format!("c{i}");
+        let ratings = (800 - i * 50) as u64;
+        write_meta(&sl, "us", 100001 + i, &name, ratings, false);
+        write_meta(&sl, "de", 100001 + i, &name, ratings, false);
+        comps_yaml.push_str(&format!(
+            "  - name: {name}\n    app_store_id: '{}'\n",
+            100001 + i
+        ));
+    }
+
+    let mut s = load(&root.join("appbook.yaml"));
+    if let Some(store) = s
+        .get_mut("app")
+        .and_then(Value::as_mapping_mut)
+        .and_then(|m| m.get_mut(Value::String("store".into())))
+        .and_then(Value::as_mapping_mut)
+    {
+        store.remove(Value::String("cards".into()));
+    }
+    set(&mut s, "market.countries", yaml("[US, DE]\n"));
+    set(&mut s, "competitors", yaml(&comps_yaml));
+    build(&s, root);
+
+    let mut br = Browser::launch();
+    let page = br.page(&format!(
+        "file://{}#part=compare&cmp=us-plate-hero",
+        root.join("book/design.html").display()
+    ));
+    br.set_viewport(&page, 1440, 900, false);
+
+    let facts = br.eval(
+        &page,
+        r##"({
+          switchCount: document.querySelectorAll("#cmpd .view-sw").length,
+          usApps: [...document.querySelectorAll('#cmpd .cw[data-set="us-plate-hero"] .srow[data-app]')].map(r => r.dataset.app),
+        })"##,
+    );
+    assert_eq!(facts["switchCount"], json!(0));
+    assert_eq!(
+        facts["usApps"],
+        json!(["me", "rival", "c1", "c2", "c3"]),
+        "primary country (US) decides default Frames app order even when DE sorts alphabetically first"
     );
 }
