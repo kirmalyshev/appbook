@@ -540,106 +540,26 @@ fn filter(name: &str, label: &str, opts: &[(String, String)], on: &str) -> Strin
         .iter()
         .map(|(v, t)| {
             format!(
-                "<label><input type=\"radio\" name=\"{name}\" value=\"{}\"{}> {}</label>",
+                "<label><input type=\"radio\" name=\"{name}\" value=\"{}\"{}>{}</label>",
                 e(v),
                 if v == on { " checked" } else { "" },
                 e(t)
             )
         })
         .join("");
-    format!("<form class=\"flt\" data-flt=\"{name}\">{label}: {inputs}</form><script>(function(){{var f=document.querySelector('[data-flt=\"{name}\"]');function go(){{var v=f.querySelector(\":checked\").value;document.querySelectorAll(\"[data-{name}]\").forEach(function(x){{x.hidden=v!==\"\"&&(x.dataset.over!==undefined?(\" \"+x.dataset.over+\" \").indexOf(\" \"+v+\" \")>=0:x.dataset.{name}!==v)}})}}f.addEventListener(\"change\",go);document.addEventListener(\"DOMContentLoaded\",go)}})()</script>")
+    format!(
+        "<form class=\"flt\" data-flt=\"{name}\"><span>{}</span>{inputs}</form>",
+        e(label)
+    )
 }
 
-const CSS: &str = r#":root{--bg:#151515;--surface:#202020;--ink:#E9E9E9;--muted:#AAAAAA;--hair:#2A2A2A;--accent:#99FFDD;--s:.46;color-scheme:dark}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:400 15px/1.5 system-ui,sans-serif}
-.wrap{padding:0 32px 60px}h1{font-size:22px;margin:22px 0 4px}
-.lede,.note{color:var(--muted);max-width:75ch}.nav{position:sticky;top:0;z-index:9;background:#151515ee;display:flex;flex-wrap:wrap;gap:6px 18px;padding:14px 0;border-bottom:1px solid #333;font-weight:600}
-.nav a{color:var(--accent);text-decoration:none}h2{font-size:22px;margin:40px 0 4px;padding-top:8px;border-top:1px solid var(--hair)}h3{font-size:14px;margin:22px 0 0}h4{font-size:13px;margin:12px 0 0;color:var(--muted)}
-.fs{display:flex;gap:16px;flex-wrap:wrap;margin-top:12px;align-items:flex-start}figure{margin:0}figcaption{margin-top:6px;font-size:12px;color:var(--muted);max-width:200px;overflow-wrap:anywhere}
-.strip{display:flex;gap:10px;overflow-x:auto;padding-bottom:6px;margin-top:8px}.strip img{height:360px;border-radius:12px;border:1px solid var(--hair);display:block}.strip a{flex:none}
-.row{margin-top:18px}.row h3{margin:0}.none{color:var(--muted);font-size:13px}
-.tn{position:relative;overflow:hidden;border-radius:14px;border:1px solid var(--hair);background:var(--surface)}.tn img{display:block;max-width:none;position:relative;transform:scale(var(--s));transform-origin:0 0}
-.tn .nc{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:10px;font-size:12px;color:var(--muted)}.tn:has(>img) .nc{visibility:hidden}.tn a{position:absolute;inset:0}.tn:hover{outline:2px solid var(--accent)}
-.web{--s:.35}table{border-collapse:collapse;width:100%;margin-top:12px;font-size:13px}td,th{border-top:1px solid var(--hair);padding:10px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
-td img.icon{width:56px;height:56px;border-radius:13px;border:1px solid var(--hair)}ul.t{margin:0;padding-left:16px}
-.sw{display:flex;gap:12px;flex-wrap:wrap;margin-top:12px}.sw div{width:96px;font-size:12px;color:var(--muted)}.sw i{display:block;height:64px;border-radius:12px;border:1px solid var(--hair);margin-bottom:4px}
-.chips{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}.chips span,.chips a{border:1px solid var(--hair);border-radius:999px;padding:4px 12px;font-size:13px;background:var(--surface)}.chips a{color:var(--accent);text-decoration:none}
-.type{font-size:40px;line-height:1.15;margin-top:10px}
-.cmp-row{display:flex;flex-wrap:nowrap;gap:16px;overflow-x:auto;padding-bottom:8px;margin-top:12px;align-items:stretch}
-.cmp-card{flex:none;display:flex;flex-direction:column}
-.cmp-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:6px;font-size:13px}
-.cmp-name{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.cmp-head a{color:var(--accent);text-decoration:none;font-size:12px;flex:none}
-.cmp-head a:hover{text-decoration:underline}
-.cmp-shot{position:relative;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:var(--surface)}
-.cmp-row.desktop .cmp-card{width:360px}.cmp-row.desktop .cmp-shot{width:360px;height:225px}
-.cmp-row.mobile .cmp-card{width:180px}.cmp-row.mobile .cmp-shot{width:180px;height:390px}
-.cmp-shot a{display:block;width:100%;height:100%}.cmp-shot img{width:100%;height:100%;object-fit:cover;object-position:top center;display:block}
-.cmp-shot:hover{outline:2px solid var(--accent)}
-.cmp-shot.empty{display:flex;align-items:center;justify-content:center;text-align:center;padding:16px;border-style:dashed;color:var(--muted);font-size:13px;line-height:1.4}
-.cmp-shot.empty:hover{outline:none}
-.cmp-card.you .cmp-shot{border-color:var(--accent)}
-.mk-country{margin-top:14px}
-.mk{display:flex;gap:22px;flex-wrap:wrap;align-items:flex-start;margin-top:10px}
-.dev{width:300px;height:900px;background:#fff;border-radius:44px;border:10px solid #111;box-shadow:0 16px 40px rgba(0,0,0,.35);overflow:hidden;position:relative;padding:46px 0 0;color:#111;font:11px -apple-system,BlinkMacSystemFont,system-ui,sans-serif;flex:none;display:flex;flex-direction:column}
-.dev .mk-notch{position:absolute;left:50%;top:8px;width:84px;height:24px;margin-left:-42px;background:#111;border-radius:16px}
-.dev .mk-top{padding:0 12px 6px;font-weight:700;font-size:14px;border-bottom:1px solid #eee;flex:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.dev .mk-body{flex:1;overflow-y:auto}
-.dev .mk-row{padding:9px 9px 5px;border-bottom:1px solid #f0f0f3}
-.dev .mk-row.ad{background:#eef4ff}
-.dev .mk-app{display:flex;align-items:center;gap:8px;margin-bottom:7px}
-.dev .mk-ic{width:40px;height:40px;border-radius:10px;flex:none;border:1px solid #e5e5ea;background:#1c1c1e;color:#fff;font-weight:800;font-size:17px;display:flex;align-items:center;justify-content:center;overflow:hidden}
-.dev .mk-ic.big{width:66px;height:66px;border-radius:15px;font-size:26px}
-.dev .mk-ic img{width:100%;height:100%;object-fit:cover;display:block}
-.dev .mk-tx{flex:1;min-width:0}
-.dev .mk-tx b{display:block;font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.dev .mk-tx span{display:block;color:#8a8a8e;font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.dev .mk-get{background:#f0f0f5;color:#0a6cff;font-weight:700;border-radius:13px;padding:4px 14px;font-size:11px;display:inline-block}
-.dev .mk-adt{color:#8a8a8e;font-size:9px;text-align:center;margin-top:3px}
-.dev .mk-shots{display:flex;gap:5px;height:181px;overflow-x:auto;overflow-y:hidden}
-.dev .mk-shots>a,.dev .mk-shots>img{flex:none;height:181px;display:block}
-.dev .mk-shots img{height:181px;width:auto;border-radius:8px;display:block;border:1px solid #e5e5ea}
-.dev .mk-empty{display:flex;align-items:center;justify-content:center;width:100%;height:100%;border:1px dashed #d1d1d6;border-radius:8px;color:#8a8a8e;font-size:10px;text-align:center;padding:8px}
-.dev .mk-pp{padding:10px 0 0}
-.dev .mk-hd{display:flex;gap:11px;padding:0 12px;align-items:center}
-.dev .mk-hd b{display:block;font-size:14px;line-height:1.2}
-.dev .mk-hd span{display:block;color:#8a8a8e;margin:2px 0 8px;font-size:11px}
-.dev .mk-pv{font-weight:700;font-size:16px;padding:14px 12px 6px}
-.dev .mk-strip{display:flex;gap:8px;padding:0 12px;overflow-x:auto;overflow-y:hidden;height:300px}
-.dev .mk-strip>a,.dev .mk-strip>img{flex:none;height:300px;display:block}
-.dev .mk-strip img{height:300px;width:auto;border-radius:13px;border:1px solid #e5e5ea;display:block}
-.dev .mk-more{padding:12px;color:#8a8a8e}
-.dev .mk-shots .mk-slice{width:83px;height:181px;flex:none;overflow:hidden;border-radius:8px;border:1px solid #e5e5ea;position:relative;display:block}
-.dev .mk-strip .mk-slice{width:138px;height:300px;flex:none;overflow:hidden;border-radius:13px;border:1px solid #e5e5ea;position:relative;display:block}
-.dev .mk-slice img{position:absolute;top:0;left:calc(var(--i) * -100%);width:calc(var(--n) * 100%);height:100%;max-width:none;object-fit:cover;border:0;border-radius:0;display:block}
-.mk-off{margin-top:10px;font-size:13px}
-details.s{margin:20px 0}details.s>summary{cursor:pointer;list-style:none;display:flex;align-items:center;gap:12px}details.s>summary::-webkit-details-marker{display:none}details.s>summary::before{content:'\25B8';color:var(--accent);width:14px}details.s[open]>summary::before{content:'\25BE'}details.s>summary h2{font-size:19px;margin:8px 0;padding:0;border:0;color:#fff}
-#research h2{font-size:17px}h3{color:var(--accent)}p.n{color:var(--muted);max-width:960px}.n code,.note code{color:var(--ink)}button,code{font:inherit}
-.c{border:1px solid var(--hair);border-radius:12px;padding:10px 12px;min-width:0}.cap{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px}.cap h3{margin:0;font-size:15px}
-.strip1{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;align-items:start}.strip1>.top{grid-column:1/-1}
-.pano{display:flex;overflow-x:auto;border-radius:10px;margin-top:6px}.pano a{flex:none}.pano img{height:260px;width:auto;display:block}.strip1>.top .pano img{height:420px}
-.cmpb{background:#242424;color:var(--accent);border:1px solid #3a3a3a;border-radius:8px;padding:3px 10px;font-weight:600;cursor:pointer;margin-left:auto}
-.tag{padding:2px 12px;border-radius:20px;font-weight:700;text-transform:uppercase;font-size:11px;background:#333;color:#ddd}.tag.cur{background:#3a3a3a;color:#ddd;margin-left:auto}.cap>.tag:first-child{margin-left:0}.tag.draft{background:#1f6b3a;color:#fff}
-.row2{display:flex;gap:26px;margin-top:14px;align-items:flex-start;flex-wrap:wrap}.row2 .mk{margin-top:0}
-[hidden]{display:none!important}.flt{display:flex;gap:14px;flex-wrap:wrap;margin-top:12px;font-size:13px;font-weight:600}.flt label{cursor:pointer}"#;
+const COMPARE_CSS: &str = include_str!("compare.css");
+const COMPARE_BOARD_SCRIPT: &str = include_str!("compare_board.js");
 
-fn page(title: &str, nav: &[(&str, &str)], body: String) -> String {
-    let n = nav
-        .iter()
-        .map(|(id, t)| {
-            format!(
-                "<a href=\"{}\">{}</a>",
-                if id.contains('.') {
-                    id.to_string()
-                } else {
-                    format!("#{id}")
-                },
-                e(t)
-            )
-        })
-        .join("");
-    let body = body.replace("<!--nav-->", &format!("<div class=\"nav\">{n}</div>"));
-    format!("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><style>{CSS}</style></head><body><div class=\"wrap\">{body}</div></body></html>\n", e(title))
+fn has_competitors(s: &Spec) -> bool {
+    get(s, "competitors")
+        .and_then(Value::as_sequence)
+        .is_some_and(|xs| !xs.is_empty())
 }
 
 fn strip(files: &[PathBuf], from: &Path, alt: &str) -> String {
@@ -1677,7 +1597,7 @@ fn sets_board(
             "<span class=\"tag cur\">current</span>".to_string()
         } else {
             format!(
-                "<button class=\"cmpb\" data-cmp=\"{}\">+ Compare</button>",
+                "<button type=\"button\" class=\"cmpb\" data-cmp=\"{}\" aria-pressed=\"false\">+ Compare</button>",
                 e(&st.id)
             )
         };
@@ -1698,10 +1618,7 @@ fn sets_board(
     format!("<div class=\"strip1\">{html}</div>")
 }
 
-const BOARD_SCRIPT: &str = r#"<script>(function(){var on;function rd(){var h=location.hash.slice(1),v=h.indexOf('cmp=')>=0?new URLSearchParams(h).get('cmp'):null;on=new Set(v!==null?v.split(',').filter(Boolean):(DEF?[DEF]:[]))}function ap(){document.querySelectorAll('[data-col]').forEach(function(c){c.hidden=!on.has(c.dataset.col)});document.querySelectorAll('[data-cmp]').forEach(function(b){b.textContent=on.has(b.dataset.cmp)?'✓ In compare':'+ Compare'})}document.addEventListener('click',function(ev){var b=ev.target.closest('[data-cmp]');if(!b)return;var id=b.dataset.cmp;if(on.has(id))on.delete(id);else on.add(id);history.replaceState(null,'','#cmp='+Array.from(on).join(','));ap()});addEventListener('hashchange',function(){if(location.hash.indexOf('cmp=')>=0){rd();ap()}});rd();ap()})()</script>"#;
-
-pub fn compare_book(s: &Spec, dir: &Path) -> String {
-    let out = book_dir(dir);
+fn compare_part(s: &Spec, dir: &Path, out: &Path) -> (String, String) {
     let cs = get(s, "competitors")
         .and_then(Value::as_sequence)
         .cloned()
@@ -1746,7 +1663,7 @@ pub fn compare_book(s: &Spec, dir: &Path) -> String {
             let name = opt_string(prop(Some(c), "name")).unwrap_or_else(|| "Your app".into());
             let st = if not_on_store(c) { None } else { store_meta(dir, &name, &primary) };
             let icon = st.as_ref().and_then(|x| x.icon.as_ref()).map(|icon| {
-                format!("<img class=\"icon\" src=\"{}\" alt=\"\">", e(url(&format!("../store/{}/{primary}/{icon}", slug(&name)))))
+                format!("<img class=\"icon\" src=\"{}\" loading=\"lazy\" alt=\"\">", e(url(&format!("../store/{}/{primary}/{icon}", slug(&name)))))
             }).unwrap_or_default();
             let rating = st.as_ref().and_then(|x| x.rating).map(|r| format!("{r:.1} ★<br><span class=\"note\">{} ratings</span>", st.as_ref().and_then(|x| x.ratings).unwrap_or(0))).unwrap_or_default();
             let name_html = st.as_ref().and_then(|x| x.url.as_ref()).map(|u| format!("<a href=\"{}\" target=\"_blank\">{}</a>", e(u), e(&name))).unwrap_or_else(|| e(&name));
@@ -1765,24 +1682,16 @@ pub fn compare_book(s: &Spec, dir: &Path) -> String {
     let category = opt_string(get(s, "market.category")).unwrap_or_default();
     let audience = opt_string(get(s, "market.audience")).unwrap_or_default();
     let country_names = string_list(get(s, "market.countries"));
-    let mut body = format!(
-        "<h1>{}: competitors</h1><p class=\"lede\">{}{}{}</p><!--nav-->",
-        e(opt_string(get(s, "app.name")).unwrap_or_else(|| "App".into())),
-        e(category),
-        if country_names.is_empty() {
-            String::new()
-        } else {
-            format!(" · {}", e(country_names.join(", ")))
-        },
-        if audience.is_empty() {
-            String::new()
-        } else {
-            format!(" · {}", e(audience))
-        }
-    );
-    if let Some(warning) = thin_competitor_warning(s, dir) {
-        body.push_str(&format!("<p class=\"note thin\">{}</p>", e(warning)));
-    }
+    let summary_parts: Vec<String> = [
+        (!category.is_empty()).then_some(category),
+        (!country_names.is_empty()).then(|| country_names.join(", ")),
+        (!audience.is_empty()).then_some(audience),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let mut country_nav = Vec::new();
+    let mut sections = String::new();
     let app_name = opt_string(get(s, "app.name")).unwrap_or_else(|| "Your app".into());
     let mk = Mock {
         subtitle: opt_string(get(s, "app.subtitle"))
@@ -1818,11 +1727,10 @@ pub fn compare_book(s: &Spec, dir: &Path) -> String {
         .find(|(i, _)| Some(*i) != current)
         .map(|(_, x)| x.id.clone())
         .unwrap_or_default();
-    body.push_str(&format!(
-        "<details class=\"s\" id=\"sets\" open><summary><h2>Creative sets</h2></summary><p class=\"n\">Every set in <code>app.store.sets</code>, frames as one strip; <b>+ Compare</b> adds a set as a column in each country below.</p>{}</details>",
-        sets_board(&out, &sets, top, current, &primary)
+    sections.push_str(&format!(
+        "<h2 class=\"g\" id=\"sets\">Creative sets</h2><p class=\"n\">Every set in <code>app.store.sets</code>, frames as one strip; <b>+ Compare</b> adds a set as a column in each country below.</p>{}",
+        sets_board(out, &sets, top, current, &primary)
     ));
-    let mut country_nav = Vec::new();
     for cc in &ccs {
         let query = query_for(s, cc, &app_name);
         let name = country_name(cc);
@@ -1853,7 +1761,7 @@ pub fn compare_book(s: &Spec, dir: &Path) -> String {
                 if is_cur { "cur" } else { "draft" },
                 if is_cur { "current" } else { "draft" },
                 e(&st.name),
-                store_phones(s, dir, &out, &mk, cc, st, &query),
+                store_phones(s, dir, out, &mk, cc, st, &query),
             ));
         }
         let not_sold_here: Vec<String> = cs
@@ -1871,15 +1779,15 @@ pub fn compare_book(s: &Spec, dir: &Path) -> String {
                 e(not_sold_here.join(", "))
             )
         };
-        body.push_str(&format!(
-            "<details class=\"s cc\" id=\"cc-{0}\" data-cc=\"{0}\" open><summary><h2>{1}</h2></summary><div class=\"row2\">{cols}</div>{absence_note}{off_note}</details>",
+        sections.push_str(&format!(
+            "<h2 class=\"g\" id=\"cc-{0}\" data-cc=\"{0}\">{1}</h2><div class=\"row2\" data-cc=\"{0}\">{cols}</div>{absence_note}{off_note}",
             e(cc),
             e(&head)
         ));
         country_nav.push((format!("cc-{cc}"), cc.to_uppercase()));
     }
-    body.push_str("<details class=\"s\" id=\"research\"><summary><h2>Research</h2></summary>");
-    body.push_str(&filter(
+    sections.push_str("<h2 class=\"g\" id=\"research\" data-shut>Research</h2>");
+    sections.push_str(&filter(
         "country",
         "Country",
         &ccs.iter()
@@ -1887,10 +1795,10 @@ pub fn compare_book(s: &Spec, dir: &Path) -> String {
             .collect::<Vec<_>>(),
         &primary,
     ));
-    body.push_str("<h2 id=\"glance\">At a glance</h2><table><tr><th></th><th>App</th><th>Rating</th><th>Store price</th><th>Prices seen</th><th>Claims</th></tr>");
-    body.push_str(&rows);
-    body.push_str("</table>");
-    body.push_str(&format!("<h2 id=\"store\">Store screenshots</h2><p class=\"note\">The App Store listing in {}, from <code>appbook fetch</code> (first {MAX_STORE_SCREENSHOTS} per product); the table above reads {}.</p>", e(ccs.iter().map(|c| c.to_uppercase()).collect::<Vec<_>>().join(", ")), e(primary.to_uppercase())));
+    sections.push_str("<h3 class=\"rs\" id=\"glance\">At a glance</h3><div class=\"tbl-wrap\"><table><tr><th></th><th>App</th><th>Rating</th><th>Store price</th><th>Prices seen</th><th>Claims</th></tr>");
+    sections.push_str(&rows);
+    sections.push_str("</table></div>");
+    sections.push_str(&format!("<h3 class=\"rs\" id=\"store\">Store screenshots</h3><p class=\"note\">The App Store listing in {}, from <code>appbook fetch</code> (first {MAX_STORE_SCREENSHOTS} per product); the table above reads {}.</p>", e(ccs.iter().map(|c| c.to_uppercase()).collect::<Vec<_>>().join(", ")), e(primary.to_uppercase())));
     for (i, c) in glance.iter().enumerate() {
         let is_you = i == 0 && you.is_some();
         let name = opt_string(prop(Some(c), "name")).unwrap_or_else(|| "Your app".into());
@@ -1902,7 +1810,7 @@ pub fn compare_book(s: &Spec, dir: &Path) -> String {
         let off_store =
             not_on_store(c) || (is_you && opt_string(prop(Some(c), "app_store_id")).is_none());
         if off_store {
-            body.push_str(&format!(
+            sections.push_str(&format!(
                 "<div class=\"row\"><h3>{}</h3><p class=\"none\">Not on the App Store.</p></div>",
                 e(&heading_name)
             ));
@@ -1927,9 +1835,9 @@ pub fn compare_book(s: &Spec, dir: &Path) -> String {
                 } else if files.is_empty() {
                     "<p class=\"none\">None yet.</p>".into()
                 } else {
-                    strip(&files, &out, &format!("{name}: store {cc}"))
+                    strip(&files, out, &format!("{name}: store {cc}"))
                 };
-                body.push_str(&format!(
+                sections.push_str(&format!(
                     "<div class=\"row\" data-country=\"{}\"><h3>{}{}</h3>{}</div>",
                     e(cc),
                     e(&heading_name),
@@ -1943,17 +1851,17 @@ pub fn compare_book(s: &Spec, dir: &Path) -> String {
             }
         }
     }
-    body.push_str("<h2 id=\"reviews\">Reviews</h2><p class=\"note\">The latest App Store reviews, from <code>appbook fetch</code>: the lowest-rated and the five-star ones, as written.</p>");
+    sections.push_str("<h3 class=\"rs\" id=\"reviews\">Reviews</h3><p class=\"note\">The latest App Store reviews, from <code>appbook fetch</code>: the lowest-rated and the five-star ones, as written.</p>");
     for c in &all {
         let name = opt_string(prop(Some(c), "name")).unwrap_or_default();
         if not_on_store(c) {
-            body.push_str(&format!(
+            sections.push_str(&format!(
                 "<div class=\"row\"><h3>{}</h3><p class=\"none\">Not on the App Store.</p></div>",
                 e(name)
             ));
         } else {
             for cc in &ccs {
-                body.push_str(&format!(
+                sections.push_str(&format!(
                     "<div class=\"row\" data-country=\"{}\"><h3>{}{}</h3>{}</div>",
                     e(cc),
                     e(&name),
@@ -1974,35 +1882,35 @@ pub fn compare_book(s: &Spec, dir: &Path) -> String {
             }
         }
     }
-    body.push_str("<h2 id=\"creatives\">Creatives</h2><p class=\"note\">Ads you saved in <code>creatives/&lt;app&gt;/</code>, the ad libraries' own links from appbook.yaml, and a public Meta Ad Library search by name per country.</p>");
+    sections.push_str("<h3 class=\"rs\" id=\"creatives\">Creatives</h3><p class=\"note\">Ads you saved in <code>creatives/&lt;app&gt;/</code>, the ad libraries' own links from appbook.yaml, and a public Meta Ad Library search by name per country.</p>");
     for c in &cs {
-        body.push_str(&creatives_row(c, &ccs, dir, &out));
+        sections.push_str(&creatives_row(c, &ccs, dir, out));
     }
-    body.push_str("<h2 id=\"landing-desktop\">Landing, desktop (1280 px)</h2><p class=\"note\">Above-the-fold desktop landing heroes side by side, from <code>appbook thumbs</code>; click any card or <code>open</code> for the full capture.</p>");
-    body.push_str(&landing_compare_row(s, dir, &out, you.as_ref(), &cs, 1280));
-    body.push_str("<h2 id=\"landing-mobile\">Landing, mobile (390 px)</h2><p class=\"note\">Above-the-fold mobile landing heroes side by side, from <code>appbook thumbs</code>; click any card or <code>open</code> for the full capture.</p>");
-    body.push_str(&landing_compare_row(s, dir, &out, you.as_ref(), &cs, 390));
+    sections.push_str("<h3 class=\"rs\" id=\"landing-desktop\">Landing, desktop (1280 px)</h3><p class=\"note\">Above-the-fold desktop landing heroes side by side, from <code>appbook thumbs</code>; click any card or <code>open</code> for the full capture.</p>");
+    sections.push_str(&landing_compare_row(s, dir, out, you.as_ref(), &cs, 1280));
+    sections.push_str("<h3 class=\"rs\" id=\"landing-mobile\">Landing, mobile (390 px)</h3><p class=\"note\">Above-the-fold mobile landing heroes side by side, from <code>appbook thumbs</code>; click any card or <code>open</code> for the full capture.</p>");
+    sections.push_str(&landing_compare_row(s, dir, out, you.as_ref(), &cs, 390));
     let ts = topics(&cs);
     for t in &ts {
-        body.push_str(&format!("<h2 id=\"t-{}\">{}</h2><p class=\"note\">Your own captures, from <code>captures</code> in appbook.yaml.</p>", e(slug(t)), e(t)));
+        sections.push_str(&format!("<h3 class=\"rs\" id=\"t-{}\">{}</h3><p class=\"note\">Your own captures, from <code>captures</code> in appbook.yaml.</p>", e(slug(t)), e(t)));
         for c in &all {
             let name = opt_string(prop(Some(c), "name")).unwrap_or_default();
             let files = captures(c, t, dir);
-            body.push_str(&format!(
+            sections.push_str(&format!(
                 "<div class=\"row\"><h3>{}</h3>{}</div>",
                 e(&name),
                 if files.is_empty() {
                     "<p class=\"none\">None yet.</p>".into()
                 } else {
-                    strip(&files, &out, &format!("{name}: {t}"))
+                    strip(&files, out, &format!("{name}: {t}"))
                 }
             ));
         }
     }
-    body.push_str("<h2 id=\"sources\">Where this comes from</h2><p class=\"note\">The WHERE answers in appbook.yaml, by kind.</p>");
+    sections.push_str("<h3 class=\"rs\" id=\"sources\">Where this comes from</h3><p class=\"note\">The WHERE answers in appbook.yaml, by kind.</p>");
     for c in &all {
         let name = opt_string(prop(Some(c), "name")).unwrap_or_default();
-        body.push_str(&format!(
+        sections.push_str(&format!(
             "<div class=\"row\"><h3>{}</h3>{}</div>",
             e(&name),
             {
@@ -2015,24 +1923,41 @@ pub fn compare_book(s: &Spec, dir: &Path) -> String {
             }
         ));
     }
-    body.push_str("</details>");
-    body.push_str(&format!(
-        "<script>var DEF=\"{}\";</script>{BOARD_SCRIPT}",
-        e(&default_draft)
-    ));
     let mut nav: Vec<(String, String)> = vec![("sets".into(), "Creative sets".into())];
     nav.extend(country_nav);
     nav.push(("research".into(), "Research".into()));
-    nav.push(("design.html".into(), "Design book →".into()));
-    let nav_refs: Vec<(&str, &str)> = nav.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
-    page(
-        &format!(
-            "{}: compare-book",
-            opt_string(get(s, "app.name")).unwrap_or_else(|| "App".into())
-        ),
-        &nav_refs,
-        body,
-    )
+    let nav_html = format!(
+        "<div class=\"nav\">{}</div>",
+        nav.iter()
+            .map(|(id, label)| format!("<a href=\"#{}\">{}</a>", e(id), e(label)))
+            .join("")
+    );
+    let mut head_notes = String::new();
+    if !summary_parts.is_empty() {
+        head_notes.push_str(&format!(
+            "<p class=\"note\">{}</p>",
+            e(summary_parts.join(" · "))
+        ));
+    }
+    if let Some(warning) = thin_competitor_warning(s, dir) {
+        head_notes.push_str(&format!("<p class=\"note thin\">{}</p>", e(warning)));
+    }
+    (format!("{nav_html}{head_notes}{sections}"), default_draft)
+}
+
+pub fn compare_book(s: &Spec, _dir: &Path) -> String {
+    let app = opt_string(get(s, "app.name")).unwrap_or_else(|| "App".into());
+    if has_competitors(s) {
+        format!(
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}: compare</title><script>(function(){{var h=location.hash.slice(1),t=\"design.html#part=compare\";if(h){{if(h.indexOf(\"=\")>=0){{var p=new URLSearchParams(h),c=p.get(\"cmp\");if(c)t+=\"&cmp=\"+encodeURIComponent(c).replace(/%2C/g,\",\")}}else{{t=\"design.html#\"+h}}}}location.replace(t)}})()</script><noscript><meta http-equiv=\"refresh\" content=\"0;url=design.html#part=compare\"></noscript></head><body><p>Compare is now part of the design book: <a href=\"design.html#part=compare\">open Compare in design.html</a>.</p></body></html>\n",
+            e(&app)
+        )
+    } else {
+        format!(
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}: compare</title><script>location.replace(\"design.html\")</script><noscript><meta http-equiv=\"refresh\" content=\"0;url=design.html\"></noscript></head><body><p>No competitors in appbook.yaml. <a href=\"design.html\">Open design.html</a>.</p></body></html>\n",
+            e(&app)
+        )
+    }
 }
 
 // ── the six-part design book ───────────────────────────────────────────────────────────────────────────────
@@ -3572,7 +3497,7 @@ const DESIGN_SCRIPT: &str = r##"
 // every section collapsible: a heading and what follows it, up to the next heading of its level or above
 (() => {
   const lv = h => h.matches("h2.g") ? 1 : h.matches("h3.rs") ? 2 : h.matches("h4.sub") ? 3 : 0;
-  const box = (l, head) => { const d = document.createElement("details"); d.className = "c l" + l; d.open = true;
+  const box = (l, head) => { const d = document.createElement("details"); d.className = "c l" + l; d.open = !head.hasAttribute("data-shut");
     const s = document.createElement("summary"); s.appendChild(head); d.appendChild(s); return d; };
   for (const pane of document.querySelectorAll(".pane")) {
     const stack = [];
@@ -3589,7 +3514,7 @@ const DESIGN_SCRIPT: &str = r##"
   }
   const reveal = id => { const t = id && document.getElementById(id); for (let d = t?.closest("details"); d; d = d.parentElement.closest("details")) d.open = true; level(); t?.scrollIntoView(); };
   document.addEventListener("click", e => { const a = e.target.closest('a[href^="#"]'); if (a) { e.preventDefault(); reveal(a.hash.slice(1)); } });
-  const PART = { pl: "landing", pm: "mobile", pw: "web", pd: "desktop", pa: "store", pr: "reference" };
+  const PART = { pl: "landing", pm: "mobile", pw: "web", pd: "desktop", pa: "store", pc: "compare", pr: "reference" };
   const pick = (n, v) => { const i = document.querySelector('input[name="' + CSS.escape(n) + '"][value="' + CSS.escape(v) + '"]'); if (i) i.checked = true; };
   const val = n => document.querySelector('input[name="' + n + '"]:checked')?.value ?? "all";
   const defLoc = val("loc");
@@ -3606,6 +3531,7 @@ const DESIGN_SCRIPT: &str = r##"
     const kind = a => k === "all" || kinds(a).includes(k);
     const pane = [...document.querySelectorAll(".pane")].find(p => getComputedStyle(p).display !== "none");
     if (!pane) return;
+    if (pane.classList.contains("pc")) { level(); return; }
     for (const a of pane.querySelectorAll(".en-fallback")) a.classList.remove("en-fallback");
     if (l === "all" || l === defLoc) {
       for (const a of pane.querySelectorAll("[data-k]")) a.hidden = !((l === "all" || a.dataset.l === l || a.dataset.l === "*") && kind(a));
@@ -3666,7 +3592,14 @@ const DESIGN_SCRIPT: &str = r##"
     apply();
     if (h && !h.includes("=")) { if (document.getElementById(h)?.closest("[hidden]")) { pick("loc", "all"); pick("type", "all"); apply(); } reveal(h); }
   };
-  document.querySelector(".fb").addEventListener("change", () => { apply(); history.replaceState(null, "", "#" + new URLSearchParams({ loc: val("loc"), type: val("type"), part: val("part") })); });
+  document.querySelector(".fb").addEventListener("change", () => {
+    apply();
+    const p = new URLSearchParams(location.hash.includes("=") ? location.hash.slice(1) : "");
+    p.set("loc", val("loc"));
+    p.set("type", val("type"));
+    p.set("part", val("part"));
+    history.replaceState(null, "", "#" + p.toString().replace(/%2C/g, ","));
+  });
   let t; addEventListener("error", e => { clearTimeout(t); t = setTimeout(apply, 50); }, true);
   addEventListener("hashchange", fromHash);
   fromHash();
@@ -3760,7 +3693,7 @@ fn design_filters(panes: &[String], s: &Spec) -> String {
             khtml.push_str(&chip("type", k, t, false));
         }
     }
-    format!("<div class=\"f\"><span>Locale</span>{lhtml}</div><div class=\"f\"><span>Design type</span>{khtml}</div>")
+    format!("<div class=\"f\" data-fb=\"loc\"><span>Locale</span>{lhtml}</div><div class=\"f\" data-fb=\"type\"><span>Design type</span>{khtml}</div>")
 }
 
 pub fn design_book(s: &Spec, dir: &Path) -> String {
@@ -3898,6 +3831,13 @@ pub fn design_book(s: &Spec, dir: &Path) -> String {
             },
         );
     }
+    let has_compare = has_competitors(s);
+    let mut default_cmp = String::new();
+    if has_compare {
+        let (compare_html, def_cmp) = compare_part(s, dir, &out);
+        panes.insert("compare", compare_html);
+        default_cmp = def_cmp;
+    }
     if has_reference {
         panes.insert(
             "reference",
@@ -3914,6 +3854,7 @@ pub fn design_book(s: &Spec, dir: &Path) -> String {
         ("web", "Web application", "pw"),
         ("desktop", "Desktop app", "pd"),
         ("store", "App Store & Play", "pa"),
+        ("compare", "Compare", "pc"),
         ("reference", "Reference", "pr"),
     ]
     .into_iter()
@@ -3922,6 +3863,7 @@ pub fn design_book(s: &Spec, dir: &Path) -> String {
     let filters = design_filters(
         &order
             .iter()
+            .filter(|(k, _, _)| *k != "compare")
             .filter_map(|(k, _, _)| panes.get(k).cloned())
             .collect::<Vec<_>>(),
         s,
@@ -4026,15 +3968,26 @@ pub fn design_book(s: &Spec, dir: &Path) -> String {
     let pane_html = order
         .iter()
         .map(|(k, _, cls)| {
+            let extra = if *k == "compare" && !default_cmp.is_empty() {
+                format!(" data-default-cmp=\"{}\"", e(&default_cmp))
+            } else {
+                String::new()
+            };
             format!(
-                "<div class=\"pane {cls}\">{}</div>",
+                "<div class=\"pane {cls}\"{extra}>{}</div>",
                 panes.get(k).cloned().unwrap_or_default()
             )
         })
         .collect::<Vec<_>>()
         .join("\n");
+    let extra_css = if has_compare { COMPARE_CSS } else { "" };
+    let extra_script = if has_compare {
+        COMPARE_BOARD_SCRIPT
+    } else {
+        ""
+    };
     format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{} design book</title><style>{}</style></head><body><div class=\"wrap\">\n<h1>{} design book</h1><p class=\"lede\">{}</p>{}{}\n<div class=\"fb\">{}<div class=\"f\"><span>App part</span>{}</div></div>\n{}\n</div><script>{DESIGN_SCRIPT}</script></body></html>",
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{} design book</title><style>{}{extra_css}</style></head><body><div class=\"wrap\">\n<h1>{} design book</h1><p class=\"lede\">{}</p>{}{}\n<div class=\"fb\">{}<div class=\"f\" data-fb=\"part\"><span>App part</span>{}</div></div>\n{}\n</div><script>{DESIGN_SCRIPT}{extra_script}</script></body></html>",
         e(opt_string(get(s, "app.name")).unwrap_or_else(|| "App".into())),
         design_css(s),
         e(opt_string(get(s, "app.name")).unwrap_or_else(|| "App".into())),

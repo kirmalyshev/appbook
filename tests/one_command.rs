@@ -214,9 +214,12 @@ fn idea_mode_writes_name_and_pitch_and_compare_has_the_idea_row() {
         get(&spec, "app.pitch").and_then(|v| v.as_str()),
         Some("a test idea")
     );
+    let design = fs::read_to_string(data.join("book/design.html")).unwrap();
+    assert!(design.contains("a test idea"));
+    assert!(!design.contains("value=\"compare\""));
     let compare = fs::read_to_string(data.join("book/compare.html")).unwrap();
-    assert!(compare.contains("a test idea"));
-    assert!(compare.contains("(you)"));
+    assert!(compare.contains("design.html"));
+    assert!(!compare.contains("#part=compare"));
 }
 
 #[test]

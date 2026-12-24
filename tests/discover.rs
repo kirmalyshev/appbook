@@ -1,4 +1,4 @@
-use appbook::books::compare_book;
+use appbook::books::design_book;
 use appbook::detect::{HttpGet, HttpResponse};
 use appbook::discover::{discover, format_candidate, keywords};
 use appbook::spec::Spec;
@@ -131,24 +131,24 @@ fn compare_warns_until_three_competitors_have_store_or_landing_data() {
     let spec = yaml(
         "market:\n  countries: [US]\ncompetitors:\n  - name: One\n  - name: Two\n  - name: Three\n    captures:\n      landing: ref/three\n",
     );
-    let compare = compare_book(&spec, dir.path());
+    let compare = design_book(&spec, dir.path());
     assert!(compare.contains("thin set: 0 competitors with data; run appbook discover"));
 
     let one = dir.path().join("store/one/us");
     fs::create_dir_all(&one).unwrap();
     fs::write(one.join("meta.json"), meta_json("111111", "One")).unwrap();
-    let compare = compare_book(&spec, dir.path());
+    let compare = design_book(&spec, dir.path());
     assert!(compare.contains("thin set: 1 competitors with data; run appbook discover"));
 
     let two = dir.path().join("book/shots/reference/two/en");
     fs::create_dir_all(&two).unwrap();
     fs::write(two.join("home-390.jpg"), "jpeg").unwrap();
-    let compare = compare_book(&spec, dir.path());
+    let compare = design_book(&spec, dir.path());
     assert!(compare.contains("thin set: 2 competitors with data; run appbook discover"));
 
     let three = dir.path().join("ref/three");
     fs::create_dir_all(&three).unwrap();
     fs::write(three.join("home.jpg"), "jpeg").unwrap();
-    let compare = compare_book(&spec, dir.path());
+    let compare = design_book(&spec, dir.path());
     assert!(!compare.contains("thin set:"));
 }
