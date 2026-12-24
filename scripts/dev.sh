@@ -97,11 +97,23 @@ cache_base_dir() {
   esac
 }
 
+url_slug() {
+  printf '%s\n' "$1" | sed -n 's/\.git$//; s#.*[:/]\([^/:][^/:]*/[^/][^/]*\)$#\1#p'
+}
+
 chrome_cache_dir() {
   if [ -n "${APPBOOK_CHROME_CACHE_DIR:-}" ]; then
     printf '%s\n' "$APPBOOK_CHROME_CACHE_DIR"
   else
     printf '%s/appbook/chrome\n' "$(cache_base_dir)"
+  fi
+}
+
+gate_tmp_base() {
+  if [ -n "${APPBOOK_GATE_TMP:-}" ]; then
+    printf '%s\n' "$APPBOOK_GATE_TMP"
+  else
+    printf '%s/gate-tmp\n' "$(cache_base_dir)"
   fi
 }
 
@@ -118,21 +130,30 @@ pinned_chrome_version() {
 
 collect_ps() {
   # Output: pid<TAB>ppid<TAB>elapsed<TAB>comm<TAB>args
-  ps -Ao pid=,ppid=,etime=,args= 2>/dev/null | awk '
-    {
-      sub(/^[ \t]+/, "")
-      if ($0 == "") next
-      pid = $1
-      ppid = $2
-      etime = $3
-      sub(/^[0-9]+[ \t]+[0-9]+[ \t]+[^ \t]+[ \t]+/, "")
-      args = $0
-      cmd = args
-      sub(/[ \t].*$/, "", cmd)
-      sub(/^.*\//, "", cmd)
-      printf "%s\t%s\t%s\t%s\t%s\n", pid, ppid, etime, cmd, args
-    }
-  ' > "$1" || : > "$1"
+  out="$1"
+  raw="$out.raw"
+  PS_OK=0
+  if ps -Ao pid=,ppid=,etime=,args= > "$raw" 2>/dev/null; then
+    awk '
+      {
+        sub(/^[ \t]+/, "")
+        if ($0 == "") next
+        pid = $1
+        ppid = $2
+        etime = $3
+        sub(/^[0-9]+[ \t]+[0-9]+[ \t]+[^ \t]+[ \t]+/, "")
+        args = $0
+        cmd = args
+        sub(/[ \t].*$/, "", cmd)
+        sub(/^.*\//, "", cmd)
+        printf "%s\t%s\t%s\t%s\t%s\n", pid, ppid, etime, cmd, args
+      }
+    ' "$raw" > "$out" || : > "$out"
+    [ -s "$out" ] && PS_OK=1
+  else
+    : > "$out"
+  fi
+  return 0
 }
 
 collect_proc_cwds() {
@@ -140,6 +161,7 @@ collect_proc_cwds() {
   out="$1"
   ps_file="$2"
   raw="$TMP_WORK/raw_cwds.tsv"
+  CWDS_OK=0
   : > "$raw"
   if [ -d "/proc/$$" ]; then
     find /proc -maxdepth 2 -name cwd -printf '%h\t%l\n' 2>/dev/null \
@@ -192,13 +214,22 @@ collect_proc_cwds() {
       printf "%s\t%s\t%s\t%s\n", p, (ppid[p] ? ppid[p] : "0"), (comm[p] ? comm[p] : "unknown"), c
     }
   ' "$ps_file" "$norm" > "$out"
+  [ -s "$out" ] && CWDS_OK=1
+  return 0
 }
 
 collect_live_agents() {
   out="$1"
+  raw="$out.raw"
   : > "$out"
-  if command -v agent-fleet >/dev/null 2>&1; then
-    bounded 10 agent-fleet ps 2>/dev/null | awk '
+  AGENTS_OK=0
+  if ! command -v agent-fleet >/dev/null 2>&1; then
+    AGENTS_OK=1
+    return 0
+  fi
+  if bounded 10 agent-fleet ps > "$raw" 2>/dev/null; then
+    AGENTS_OK=1
+    awk '
       /^HOSTS/ || /^RESOURCE/ || /^QUOTA/ { exit }
       /^agent:/ {
         name = $1
@@ -207,20 +238,25 @@ collect_live_agents() {
         sub(/^.*\//, "", name)
         if (name != "") print name
       }
-    ' | sort -u > "$out" || true
+    ' "$raw" | sort -u > "$out" || true
   fi
+  return 0
 }
 
 collect_merged_prs() {
   out="$1"
   slug="$2"
   : > "$out"
+  GH_OK=0
   [ -n "$slug" ] || return 0
   if command -v gh >/dev/null 2>&1; then
-    bounded 30 gh pr list -R "$slug" --state merged --limit 1000 \
+    if bounded 30 gh pr list -R "$slug" --state merged --limit 1000 \
       --json headRefName,headRefOid,number \
-      -q '.[] | "\(.headRefName)\t\(.headRefOid)\t\(.number)"' 2>/dev/null > "$out" || true
+      -q '.[] | "\(.headRefName)\t\(.headRefOid)\t\(.number)"' 2>/dev/null > "$out"; then
+      GH_OK=1
+    fi
   fi
+  return 0
 }
 
 collect_worktrees() {
@@ -315,6 +351,7 @@ merged_reason() {
   tip="$1"
   prs_file="$2"
   [ "$HAS_ORIGIN_MAIN" = "1" ] || return 1
+  [ "$FETCH_OK" = "1" ] || return 1
   [ -n "$tip" ] || return 1
   case "$tip" in
     0000000000000000000000000000000000000000) return 1 ;;
@@ -344,8 +381,10 @@ merged_reason() {
 }
 
 add_plan() {
-  # kind, target, extra, bytes, reason
-  printf '%s%s%s%s%s%s%s%s%s\n' "$1" "$US" "$2" "$US" "$3" "$US" "$4" "$US" "$5" >> "$PLAN_FILE"
+  # kind, target, extra, bytes, reason, then optional kind-specific revalidation metadata.
+  printf '%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n' \
+    "$1" "$US" "$2" "$US" "$3" "$US" "$4" "$US" "$5" "$US" \
+    "${6:-}" "$US" "${7:-}" "$US" "${8:-}" >> "$PLAN_FILE"
   sz=$(fmt_bytes "$4")
   printf 'STALE %s %s — %s (%s)\n' "$1" "$2" "$5" "$sz"
   PLAN_COUNT=$((PLAN_COUNT + 1))
@@ -393,29 +432,58 @@ path_list_has() {
   awk -v p="$1" '$0 == p || index($0, p "/") == 1 { found = 1; exit } END { exit !found }' "$2"
 }
 
-proc_env_targets_dir() {
-  # A cargo process usually keeps its cwd in the checkout, not in CARGO_TARGET_DIR.
-  # On procfs, look for an exact target or one of its parents in that environment variable.
-  dir_phys="$1"
-  [ -d "/proc/$$" ] || return 1
+collect_cargo_target_envs() {
+  # pid<TAB>physical CARGO_TARGET_DIR, collected in one /proc pass.
+  out="$1"
+  : > "$out"
+  ENV_SCAN_OK=0
+  [ -d "/proc/$$" ] || return 0
+  [ -r "/proc/$$/environ" ] && ENV_SCAN_OK=1
   for env_file in /proc/[0-9]*/environ; do
     [ -r "$env_file" ] || continue
     pid=${env_file#/proc/}
     pid=${pid%/environ}
     case "$pid" in ''|*[!0-9]*|"$$") continue ;; esac
-    if tr '\0' '\n' 2>/dev/null < "$env_file" | awk -v dir="$dir_phys" '
-      /^CARGO_TARGET_DIR=/ {
-        value = substr($0, length("CARGO_TARGET_DIR=") + 1)
-        sub(/\/+$/, "", value)
-        if (value != "" && (value == dir || index(dir, value "/") == 1)) found = 1
-      }
-      END { exit !found }
-    '; then
-      comm=$(awk -F '\t' -v p="$pid" '$1 == p { print $4; exit }' "$PS_FILE")
-      printf 'pid %s (%s)\n' "$pid" "${comm:-unknown}"
-      return 0
-    fi
+    value=$(tr '\0' '\n' 2>/dev/null < "$env_file" | sed -n 's/^CARGO_TARGET_DIR=//p' | head -n 1)
+    [ -n "$value" ] || continue
+    value=${value%/}
+    [ -n "$value" ] || value=/
+    case "$value" in
+      /*) env_target="$value" ;;
+      *)
+        env_cwd=$(awk -F '\t' -v p="$pid" '$1 == p { print $4; exit }' "$CWDS_FILE")
+        [ -n "$env_cwd" ] || continue
+        env_target="$env_cwd/$value"
+        ;;
+    esac
+    env_target=$(phys_path "$env_target")
+    printf '%s\t%s\n' "$pid" "$env_target" >> "$out"
   done
+  return 0
+}
+
+proc_env_targets_dir() {
+  # True when a collected cargo/rustc process environment names this target or a nested parent/child.
+  dir_phys="$1"
+  [ -f "$ENV_TARGETS_FILE" ] || return 1
+  while IFS="$(printf '\t')" read -r env_pid env_target; do
+    [ -n "$env_pid" ] || continue
+    env_hit=0
+    case "$dir_phys" in
+      "$env_target"|"$env_target"/*) env_hit=1 ;;
+    esac
+    case "$env_target" in
+      "$dir_phys"/*) env_hit=1 ;;
+    esac
+    [ "$env_hit" -eq 1 ] || continue
+    env_comm=$(awk -F '\t' -v p="$env_pid" '$1 == p { print $4; exit }' "$PS_FILE")
+    case "$env_comm" in
+      cargo|rustc|cargo-clippy|clippy-driver|rustdoc)
+        printf 'pid %s (%s)\n' "$env_pid" "$env_comm"
+        return 0
+        ;;
+    esac
+  done < "$ENV_TARGETS_FILE"
   return 1
 }
 
@@ -441,6 +509,20 @@ proc_args_in_dir() {
   ' "$PS_FILE"
 }
 
+owned_temp_entry_name() {
+  case "$1" in
+    appbook-dev-clean.*) return 0 ;;
+    appbook-chrome-*)
+      suffix=${1#appbook-chrome-}
+      case "$suffix" in
+        ''|*[!0-9]*) return 1 ;;
+        *) return 0 ;;
+      esac
+      ;;
+  esac
+  return 1
+}
+
 collect_open_paths() {
   # Every path a process holds open, plus every cwd. Best-effort across procfs and lsof.
   out="$1"
@@ -463,6 +545,9 @@ collect_open_paths() {
   fi
   if [ -s "$out" ]; then
     awk '!seen[$0]++' "$out" > "$out.dedup" && mv "$out.dedup" "$out"
+    if [ -d "/proc/$$" ] && [ "${CWDS_OK:-0}" != "1" ]; then
+      return 1
+    fi
     return 0
   fi
   return 1
@@ -483,8 +568,35 @@ pid_in_own_lineage() {
   return 1
 }
 
+process_start_token() {
+  p="$1"
+  if [ -r "/proc/$p/stat" ]; then
+    sed 's/^.*) //' "/proc/$p/stat" 2>/dev/null | awk 'NF >= 20 { print $20 }'
+  else
+    ps -p "$p" -o lstart= 2>/dev/null | awk 'NF { gsub(/[ \t]+/, "_"); print; exit }'
+  fi
+}
+
+process_has_tty() {
+  tty=$(ps -p "$1" -o tty= 2>/dev/null | awk 'NR == 1 { print $1 }')
+  [ -n "$tty" ] && [ "$tty" != "?" ] && [ "$tty" != "??" ]
+}
+
+process_is_fleet_runtime() {
+  comm=$(awk -F '\t' -v p="$1" '$1 == p { print $4; exit }' "$PS_FILE")
+  case "$comm" in
+    agent-fleet|claude|devin|Devin|agy|codex) return 0 ;;
+  esac
+  return 1
+}
+
 stop_process_gracefully() {
   pid="$1"
+  planned_start="$2"
+  current_start=$(process_start_token "$pid")
+  if [ -z "$planned_start" ] || [ -z "$current_start" ] || [ "$planned_start" != "$current_start" ]; then
+    return 2
+  fi
   kill -TERM "$pid" 2>/dev/null || return 1
   n=0
   while [ "$n" -lt 30 ]; do
@@ -494,16 +606,7 @@ stop_process_gracefully() {
     sleep 0.1 2>/dev/null || sleep 1
     n=$((n + 1))
   done
-  kill -KILL "$pid" 2>/dev/null || return 1
-  n=0
-  while [ "$n" -lt 20 ]; do
-    if ! pid_alive "$pid"; then
-      return 0
-    fi
-    sleep 0.1 2>/dev/null || sleep 1
-    n=$((n + 1))
-  done
-  ! pid_alive "$pid"
+  return 1
 }
 
 is_cargo_target_dir() {
@@ -523,22 +626,732 @@ collect_ghost_candidates() {
     }
   ' "$CWDS_FILE" >> "$out"
   awk -F '\t' -v root="$root" '
-    index($5, root "/") > 0 {
-      at = index($5, root "/")
-      rest = substr($5, at + length(root) + 1)
-      split(rest, token, /[ \t;]/)
-      name = token[1]
-      while (substr(name, 1, 1) == "\"" || substr(name, 1, 1) == sprintf("%c", 39)) name = substr(name, 2)
-      while (length(name) > 0) {
-        ch = substr(name, length(name), 1)
-        if (ch != "\"" && ch != sprintf("%c", 39) && ch != ",") break
-        name = substr(name, 1, length(name) - 1)
+    {
+      ntokens = split($5, token, /[ \t]+/)
+      for (i = 1; i <= ntokens; i++) {
+        name = token[i]
+        while (substr(name, 1, 1) == "\"" || substr(name, 1, 1) == sprintf("%c", 39)) name = substr(name, 2)
+        while (length(name) > 0) {
+          ch = substr(name, length(name), 1)
+          if (ch != "\"" && ch != sprintf("%c", 39)) break
+          name = substr(name, 1, length(name) - 1)
+        }
+        if (index(name, root "/") != 1) continue
+        rest = substr(name, length(root) + 2)
+        split(rest, part, "/")
+        if (part[1] != "" && (rest == part[1] || substr(rest, length(part[1]) + 1, 1) == "/")) {
+          printf "%s\t%s\targv\n", $1, part[1]
+          break
+        }
       }
-      split(name, part, "/")
-      if (part[1] != "") printf "%s\t%s\targv\n", $1, part[1]
     }
   ' "$PS_FILE" >> "$out"
   awk '!seen[$0]++' "$out" > "$out.dedup" 2>/dev/null && mv "$out.dedup" "$out" || true
+}
+
+prunable_has_gate_copy() {
+  # True when a pruned-looking registration's checkout was moved into gate-tmp:
+  # a gate entry points at metadata whose own gitdir back-reference names this path.
+  ph_wt="$1"
+  ph_gate=$(gate_tmp_base)
+  [ -d "$ph_gate" ] || return 1
+  ph_common=$(git -C "$REPO_ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+  ph_common=$(phys_path "$ph_common")
+  [ -n "$ph_common" ] || return 1
+  ph_wt_phys=$(phys_path "$ph_wt")
+  for ph_gitfile in "$ph_gate"/*/.git; do
+    [ -f "$ph_gitfile" ] || continue
+    ph_entry=${ph_gitfile%/.git}
+    if ! ph_gd=$(gate_gitdir_phys "$ph_entry"); then
+      continue
+    fi
+    case "$ph_gd" in
+      "$ph_common"/worktrees/*) ;;
+      *) continue ;;
+    esac
+    [ -f "$ph_gd/gitdir" ] || continue
+    ph_registered=$(head -n 1 "$ph_gd/gitdir" 2>/dev/null | tr -d '\r')
+    ph_registered=${ph_registered%/.git}
+    [ -n "$ph_registered" ] || continue
+    if [ "$(phys_path "$ph_registered")" = "$ph_wt_phys" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+gate_gitdir_phys() {
+  # Print the physical gitdir named by a worktree's .git file.
+  gg_entry="$1"
+  [ -f "$gg_entry/.git" ] || return 1
+  gg_gd=$(sed -n 's/^gitdir:[[:space:]]*//p' "$gg_entry/.git" | head -n 1)
+  [ -n "$gg_gd" ] || return 1
+  case "$gg_gd" in
+    /*) gg_abs="$gg_gd" ;;
+    *) gg_abs="$gg_entry/$gg_gd" ;;
+  esac
+  case "$gg_abs" in
+    */../*|*/./*|*'/..'|*'/.') return 1 ;;
+  esac
+  phys_path "$gg_abs"
+}
+
+gate_git_check_verdict() {
+  # Prints why a gate-tmp git checkout cannot be removed; success means proved ours,
+  # clean, and merged. Age and liveness are checked separately before calling this.
+  gc_entry="$1"
+  gc_common="$2"
+  gc_prs="$3"
+  if ! gc_gd_phys=$(gate_gitdir_phys "$gc_entry"); then
+    printf 'not provably ours\n'
+    return 1
+  fi
+  case "$gc_gd_phys" in
+    "$gc_common"/worktrees/*) ;;
+    *)
+      printf 'not provably ours\n'
+      return 1
+      ;;
+  esac
+  if [ ! -d "$gc_gd_phys" ]; then
+    printf 'git metadata unreadable\n'
+    return 1
+  fi
+  if ! gc_status=$(git --no-optional-locks -c status.showUntrackedFiles=normal -C "$gc_entry" status --porcelain --ignore-submodules=none 2>/dev/null); then
+    printf 'status unreadable\n'
+    return 1
+  fi
+  if printf '%s\n' "$gc_status" | awk 'NF { found=1; exit } END { exit !found }'; then
+    printf 'uncommitted work\n'
+    return 1
+  fi
+  gc_head=$(git -C "$gc_entry" rev-parse HEAD 2>/dev/null || true)
+  if ! merged_reason "$gc_head" "$gc_prs" >/dev/null 2>&1; then
+    printf 'unmerged or unpushed\n'
+    return 1
+  fi
+  return 0
+}
+
+revalidation_keep() {
+  printf 'KEEP %s %s recheck: %s\n' "$1" "$2" "$3"
+}
+
+basic_entry_verdict() {
+  # Prints why a path no longer matches its age-based plan; success means unchanged enough.
+  be_path="$1"
+  be_min_age="$2"
+  if [ ! -e "$be_path" ]; then
+    printf 'already gone\n'
+    return 1
+  fi
+  if [ -L "$be_path" ]; then
+    printf 'now a symlink\n'
+    return 1
+  fi
+  be_newest=$(newest_mtime "$be_path")
+  if [ "$be_newest" -le 0 ]; then
+    printf 'age unreadable\n'
+    return 1
+  fi
+  be_now=$(date +%s)
+  if [ $((be_now - be_newest)) -lt "$be_min_age" ]; then
+    printf 'modified since plan\n'
+    return 1
+  fi
+  return 0
+}
+
+any_process_hold_reason() {
+  # Prints a reason and returns 0 when a path is held, or when that cannot be disproved.
+  aph_path=$(phys_path "$1")
+  if [ "$OPEN_PATHS_OK" = "1" ] && path_list_has "$aph_path" "$OPEN_PATHS"; then
+    printf 'open file\n'
+    return 0
+  fi
+  if [ "$PS_OK" != "1" ]; then
+    printf 'process table unreadable\n'
+    return 0
+  fi
+  if [ "$CWDS_OK" != "1" ]; then
+    printf 'process cwd table unreadable\n'
+    return 0
+  fi
+  if [ "$OPEN_PATHS_OK" != "1" ]; then
+    printf 'open files unreadable\n'
+    return 0
+  fi
+  if aph_hit=$(proc_in_dir "$aph_path" "$CWDS_FILE") && [ -n "$aph_hit" ]; then
+    printf '%s\n' "$aph_hit"
+    return 0
+  fi
+  if aph_hit=$(proc_args_in_dir "$aph_path") && [ -n "$aph_hit" ]; then
+    printf '%s\n' "$aph_hit"
+    return 0
+  fi
+  return 1
+}
+
+cargo_target_hold_reason() {
+  # Prints a reason and returns 0 when cargo/rustc may use this target directory.
+  cth_path=$(phys_path "$1")
+  if [ "$OPEN_PATHS_OK" = "1" ] && path_list_has "$cth_path" "$OPEN_PATHS"; then
+    printf 'open file\n'
+    return 0
+  fi
+  if [ "$PS_OK" != "1" ]; then
+    printf 'process table unreadable\n'
+    return 0
+  fi
+  if [ "$CWDS_OK" != "1" ]; then
+    printf 'process cwd table unreadable\n'
+    return 0
+  fi
+  if [ "$OPEN_PATHS_OK" != "1" ]; then
+    printf 'open files unreadable\n'
+    return 0
+  fi
+  if [ "$ENV_SCAN_OK" != "1" ]; then
+    printf 'cargo target environments unreadable\n'
+    return 0
+  fi
+  if cth_hit=$(proc_env_targets_dir "$cth_path") && [ -n "$cth_hit" ]; then
+    printf '%s\n' "$cth_hit"
+    return 0
+  fi
+  if cth_hit=$(cargo_in_dir "$cth_path" "$CWDS_FILE" "$PS_FILE") && [ -n "$cth_hit" ]; then
+    printf '%s\n' "$cth_hit"
+    return 0
+  fi
+  return 1
+}
+
+branch_checked_out_now() {
+  git -C "$REPO_ROOT" worktree list --porcelain 2>/dev/null | awk -v wanted="$1" '
+    /^worktree / { wt = substr($0, 10); br = ""; next }
+    /^branch / {
+      br = substr($0, 8)
+      sub(/^refs\/heads\//, "", br)
+      if (br == wanted) { print wt; exit }
+    }
+  '
+}
+
+validate_worktree_still() {
+  vw_path="$1"
+  vw_planned_head="$2"
+  vw_planned_branch="$3"
+  [ -d "$vw_path" ] || {
+    printf 'already gone\n'
+    return 1
+  }
+  vw_phys=$(phys_path "$vw_path")
+  if ! grep -qxF "$vw_phys" "$APPLY_SEEN_WTS" 2>/dev/null && ! grep -qxF "$vw_path" "$APPLY_SEEN_WTS" 2>/dev/null; then
+    printf 'no longer a registered worktree\n'
+    return 1
+  fi
+  vw_head=$(git -C "$vw_path" rev-parse HEAD 2>/dev/null || true)
+  if [ -z "$vw_head" ]; then
+    printf 'git metadata unreadable\n'
+    return 1
+  fi
+  if [ "$vw_head" != "$vw_planned_head" ]; then
+    printf 'HEAD changed since plan\n'
+    return 1
+  fi
+  vw_branch=$(git -C "$vw_path" symbolic-ref --short -q HEAD 2>/dev/null || true)
+  if [ "$vw_branch" != "$vw_planned_branch" ]; then
+    printf 'branch changed since plan\n'
+    return 1
+  fi
+  vw_gd=$(git -C "$vw_path" rev-parse --path-format=absolute --git-dir 2>/dev/null || true)
+  vw_common=$(git -C "$vw_path" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+  if [ -n "$vw_gd" ] && [ "$vw_gd" = "$vw_common" ]; then
+    printf 'now the main checkout\n'
+    return 1
+  fi
+  if awk -v w="$vw_path" 'BEGIN { FS = "\037" } $1 == w && $5 == 1 { found=1; exit } END { exit !found }' "$WTS_FILE"; then
+    printf 'worktree locked since plan\n'
+    return 1
+  fi
+  if [ "$AGENTS_OK" != "1" ]; then
+    printf 'live agents unknown\n'
+    return 1
+  fi
+  if [ "$PS_OK" != "1" ]; then
+    printf 'process table unreadable\n'
+    return 1
+  fi
+  if [ "$CWDS_OK" != "1" ]; then
+    printf 'process cwd table unreadable\n'
+    return 1
+  fi
+  vw_name=$(basename "$vw_path")
+  if vw_agent=$(live_agent_for "$vw_name" "$vw_branch" "$AGENTS_FILE"); then
+    printf 'live agent %s\n' "$vw_agent"
+    return 1
+  fi
+  if ! vw_status=$(git --no-optional-locks -c status.showUntrackedFiles=normal -C "$vw_path" status --porcelain --ignore-submodules=none 2>/dev/null); then
+    printf 'status unreadable\n'
+    return 1
+  fi
+  if printf '%s\n' "$vw_status" | awk 'NF { found=1; exit } END { exit !found }'; then
+    printf 'uncommitted work since plan\n'
+    return 1
+  fi
+  if vw_hit=$(proc_in_dir "$vw_phys" "$CWDS_FILE") && [ -n "$vw_hit" ]; then
+    printf 'active process %s\n' "$vw_hit"
+    return 1
+  fi
+  if ! merged_reason "$vw_head" "$PRS_FILE" >/dev/null 2>&1; then
+    printf 'no longer merged\n'
+    return 1
+  fi
+  return 0
+}
+
+validate_branch_still() {
+  vb_name="$1"
+  vb_planned_tip="$2"
+  if ! vb_tip=$(git -C "$REPO_ROOT" rev-parse --verify "refs/heads/$vb_name" 2>/dev/null); then
+    printf 'already gone\n'
+    return 1
+  fi
+  if [ "$vb_tip" != "$vb_planned_tip" ]; then
+    printf 'tip changed since plan\n'
+    return 1
+  fi
+  if vb_wt=$(branch_checked_out_now "$vb_name") && [ -n "$vb_wt" ]; then
+    printf 'checked out in %s\n' "$vb_wt"
+    return 1
+  fi
+  if ! merged_reason "$vb_tip" "$PRS_FILE" >/dev/null 2>&1; then
+    printf 'no longer merged\n'
+    return 1
+  fi
+  return 0
+}
+
+validate_husk_still() {
+  vh_path="$1"
+  [ -d "$vh_path" ] || {
+    printf 'already gone\n'
+    return 1
+  }
+  if [ -n "$(find "$vh_path" \( -type f -o -type l \) 2>/dev/null | head -n 1)" ]; then
+    printf 'no longer empty\n'
+    return 1
+  fi
+  if [ "$AGENTS_OK" != "1" ]; then
+    printf 'live agents unknown\n'
+    return 1
+  fi
+  if [ "$PS_OK" != "1" ] || [ "$CWDS_OK" != "1" ]; then
+    printf 'process table unreadable\n'
+    return 1
+  fi
+  vh_name=$(basename "$vh_path")
+  if vh_agent=$(live_agent_for "$vh_name" "" "$AGENTS_FILE"); then
+    printf 'live agent %s\n' "$vh_agent"
+    return 1
+  fi
+  if vh_hit=$(proc_in_dir "$(phys_path "$vh_path")" "$CWDS_FILE") && [ -n "$vh_hit" ]; then
+    printf 'active process %s\n' "$vh_hit"
+    return 1
+  fi
+  return 0
+}
+
+validate_process_still() {
+  vp_pid="$1"
+  vp_tree="$2"
+  vp_start="$3"
+  case "$vp_pid" in
+    ''|*[!0-9]*)
+      printf 'invalid pid\n'
+      return 1
+      ;;
+  esac
+  [ ! -e "$vp_tree" ] || {
+    printf 'worktree path exists again\n'
+    return 1
+  }
+  vp_root=${vp_tree%/*}
+  vp_tree_name=$(basename "$vp_tree")
+  vp_ties="$APPLY_STATE/ghost-ties.tsv"
+  collect_ghost_candidates "$vp_root" "$vp_ties"
+  if ! awk -F '\t' -v p="$vp_pid" -v n="$vp_tree_name" '$1 == p && $2 == n { found=1; exit } END { exit !found }' "$vp_ties"; then
+    printf 'no longer tied to removed worktree\n'
+    return 1
+  fi
+  if ! pid_alive "$vp_pid"; then
+    printf 'already gone\n'
+    return 1
+  fi
+  vp_uid=$(ps -p "$vp_pid" -o uid= 2>/dev/null | awk 'NR == 1 { print $1 }')
+  if [ -z "$vp_uid" ]; then
+    printf 'owner unreadable\n'
+    return 1
+  fi
+  if [ "$vp_uid" != "$(id -u)" ]; then
+    printf 'owned by another user\n'
+    return 1
+  fi
+  if [ "$AGENTS_OK" != "1" ]; then
+    printf 'live agents unknown\n'
+    return 1
+  fi
+  if [ "$PS_OK" != "1" ]; then
+    printf 'process table unreadable\n'
+    return 1
+  fi
+  vp_name=$(basename "$vp_tree")
+  if vp_agent=$(live_agent_for "$vp_name" "" "$AGENTS_FILE"); then
+    printf 'live agent %s\n' "$vp_agent"
+    return 1
+  fi
+  if pid_in_own_lineage "$vp_pid"; then
+    printf 'part of this clean command\n'
+    return 1
+  fi
+  if process_is_fleet_runtime "$vp_pid"; then
+    printf 'fleet or agent runtime\n'
+    return 1
+  fi
+  if process_has_tty "$vp_pid"; then
+    printf 'has a controlling terminal\n'
+    return 1
+  fi
+  vp_current_start=$(process_start_token "$vp_pid")
+  if [ -z "$vp_current_start" ]; then
+    printf 'start time unreadable\n'
+    return 1
+  fi
+  if [ "$vp_current_start" != "$vp_start" ]; then
+    printf 'pid reused since plan\n'
+    return 1
+  fi
+  return 0
+}
+
+validate_target_still() {
+  vt_path="$1"
+  vt_wt="$2"
+  vt_branch="$3"
+  vt_name="$4"
+  [ -d "$vt_path" ] || {
+    printf 'already gone\n'
+    return 1
+  }
+  if [ "$AGENTS_OK" != "1" ]; then
+    printf 'live agents unknown\n'
+    return 1
+  fi
+  if vt_agent=$(live_agent_for "$vt_name" "$vt_branch" "$AGENTS_FILE"); then
+    printf 'live agent %s\n' "$vt_agent"
+    return 1
+  fi
+  vt_phys=$(phys_path "$vt_path")
+  if [ "$OPEN_PATHS_OK" = "1" ] && path_list_has "$vt_phys" "$OPEN_PATHS"; then
+    printf 'open file\n'
+    return 1
+  fi
+  if [ "$PS_OK" != "1" ]; then
+    printf 'process table unreadable\n'
+    return 1
+  fi
+  if [ "$CWDS_OK" != "1" ]; then
+    printf 'process cwd table unreadable\n'
+    return 1
+  fi
+  if [ "$OPEN_PATHS_OK" != "1" ]; then
+    printf 'open files unreadable\n'
+    return 1
+  fi
+  if [ "$ENV_SCAN_OK" != "1" ]; then
+    printf 'cargo target environments unreadable\n'
+    return 1
+  fi
+  if vt_hit=$(proc_env_targets_dir "$vt_phys") && [ -n "$vt_hit" ]; then
+    printf '%s\n' "$vt_hit"
+    return 1
+  fi
+  if vt_hit=$(cargo_in_dir "$(phys_path "$vt_wt")" "$CWDS_FILE" "$PS_FILE") && [ -n "$vt_hit" ]; then
+    printf '%s\n' "$vt_hit"
+    return 1
+  fi
+  return 0
+}
+
+validate_chrome_still() {
+  vc_path="$1"
+  vc_pinned="$2"
+  [ -e "$vc_path" ] || {
+    printf 'already gone\n'
+    return 1
+  }
+  [ ! -L "$vc_path" ] || {
+    printf 'now a symlink\n'
+    return 1
+  }
+  if [ "$(pinned_chrome_version)" != "$vc_pinned" ]; then
+    printf 'pinned Chrome version changed\n'
+    return 1
+  fi
+  if vc_hold=$(any_process_hold_reason "$vc_path"); then
+    printf '%s\n' "$vc_hold"
+    return 1
+  fi
+  return 0
+}
+
+validate_shared_target_still() {
+  vs_path="$1"
+  vs_min_age="$2"
+  if vs_reason=$(basic_entry_verdict "$vs_path" "$vs_min_age"); then
+    :
+  else
+    printf '%s\n' "$vs_reason"
+    return 1
+  fi
+  if ! is_cargo_target_dir "$vs_path"; then
+    printf 'no longer a cargo target directory\n'
+    return 1
+  fi
+  if vs_hold=$(cargo_target_hold_reason "$vs_path"); then
+    printf '%s\n' "$vs_hold"
+    return 1
+  fi
+  return 0
+}
+
+validate_cache_item_still() {
+  vi_path="$1"
+  vi_min_age="$2"
+  if vi_reason=$(basic_entry_verdict "$vi_path" "$vi_min_age"); then
+    :
+  else
+    printf '%s\n' "$vi_reason"
+    return 1
+  fi
+  if vi_hold=$(any_process_hold_reason "$vi_path"); then
+    printf '%s\n' "$vi_hold"
+    return 1
+  fi
+  if [ ! -e "$vi_path/.git" ]; then
+    printf 'git metadata disappeared\n'
+    return 1
+  fi
+  if ! vi_verdict=$(cache_git_entry_verdict "$vi_path"); then
+    printf '%s\n' "$vi_verdict"
+    return 1
+  fi
+  return 0
+}
+
+validate_temp_victim_still() {
+  vv_path="$1"
+  vv_min_age="$2"
+  vv_name=$(basename "$vv_path")
+  if ! owned_temp_entry_name "$vv_name"; then
+    printf 'unexpected name\n'
+    return 1
+  fi
+  if vv_reason=$(basic_entry_verdict "$vv_path" "$vv_min_age"); then
+    :
+  else
+    printf '%s\n' "$vv_reason"
+    return 1
+  fi
+  if vv_hold=$(any_process_hold_reason "$vv_path"); then
+    printf '%s\n' "$vv_hold"
+    return 1
+  fi
+  return 0
+}
+
+validate_gate_victim_still() {
+  vg_path="$1"
+  vg_min_age="$2"
+  vg_common="$3"
+  vg_phys=$(phys_path "$vg_path")
+  if grep -qxF "$vg_phys" "$APPLY_SEEN_WTS" 2>/dev/null || grep -qxF "$vg_path" "$APPLY_SEEN_WTS" 2>/dev/null; then
+    printf 'registered as a worktree since plan\n'
+    return 1
+  fi
+  if vg_reason=$(basic_entry_verdict "$vg_path" "$vg_min_age"); then
+    :
+  else
+    printf '%s\n' "$vg_reason"
+    return 1
+  fi
+  if vg_hold=$(any_process_hold_reason "$vg_path"); then
+    printf 'gate-tmp entry held by process (%s)\n' "$vg_hold"
+    return 1
+  fi
+  if ! vg_gd=$(gate_gitdir_phys "$vg_path"); then
+    printf 'not provably ours\n'
+    return 1
+  fi
+  case "$vg_gd" in
+    "$vg_common"/worktrees/*) ;;
+    *)
+      printf 'not provably ours\n'
+      return 1
+      ;;
+  esac
+  if [ ! -d "$vg_gd" ]; then
+    printf 'git metadata unreadable\n'
+    return 1
+  fi
+  vg_newest=$(newest_mtime "$vg_path")
+  for vg_meta in "$vg_gd/index" "$vg_gd/logs/HEAD"; do
+    vg_meta_newest=$(newest_mtime "$vg_meta")
+    if [ "$vg_meta_newest" -gt "$vg_newest" ]; then
+      vg_newest="$vg_meta_newest"
+    fi
+  done
+  vg_now=$(date +%s)
+  if [ $((vg_now - vg_newest)) -lt "$vg_min_age" ]; then
+    printf 'git metadata changed since plan\n'
+    return 1
+  fi
+  if ! vg_verdict=$(gate_git_check_verdict "$vg_path" "$vg_common" "$PRS_FILE"); then
+    printf '%s\n' "$vg_verdict"
+    return 1
+  fi
+  return 0
+}
+
+validate_lock_still() {
+  vl_path="$1"
+  vl_planned_pid="$2"
+  [ -e "$vl_path" ] || {
+    printf 'already gone\n'
+    return 1
+  }
+  vl_pid_src=""
+  if [ -f "$vl_path/owner" ]; then
+    vl_pid_src="$vl_path/owner"
+  elif [ -f "$vl_path/pid" ]; then
+    vl_pid_src="$vl_path/pid"
+  elif [ -f "$vl_path" ]; then
+    vl_pid_src="$vl_path"
+  else
+    printf 'no holder pid\n'
+    return 1
+  fi
+  vl_pid=$(head -n 1 "$vl_pid_src" 2>/dev/null | tr -d ' \t\r\n')
+  case "$vl_pid" in
+    ''|*[!0-9]*|0*)
+      printf 'unreadable holder pid\n'
+      return 1
+      ;;
+  esac
+  if [ "$vl_pid" != "$vl_planned_pid" ]; then
+    printf 'holder pid changed\n'
+    return 1
+  fi
+  if [ "$PS_OK" != "1" ]; then
+    printf 'process table unreadable\n'
+    return 1
+  fi
+  if pid_alive "$vl_pid"; then
+    printf 'holder pid %s is alive\n' "$vl_pid"
+    return 1
+  fi
+  return 0
+}
+
+refresh_apply_state() {
+  APPLY_STATE="$TMP_WORK/apply-state"
+  mkdir -p "$APPLY_STATE"
+  PS_FILE="$APPLY_STATE/ps.tsv"
+  CWDS_FILE="$APPLY_STATE/cwds.tsv"
+  AGENTS_FILE="$APPLY_STATE/agents.txt"
+  PRS_FILE="$APPLY_STATE/prs.tsv"
+  WTS_FILE="$APPLY_STATE/worktrees.tsv"
+  OPEN_PATHS="$APPLY_STATE/open_paths.txt"
+  APPLY_SEEN_WTS="$APPLY_STATE/seen_wts.txt"
+  APPLY_REMOTE_REFS="$APPLY_STATE/remote_refs.txt"
+  : > "$APPLY_SEEN_WTS"
+  : > "$APPLY_REMOTE_REFS"
+  if [ -n "$origin_url" ]; then
+    FETCH_OK=0
+    if bounded 30 git -C "$REPO_ROOT" fetch -q --no-prune origin 2>/dev/null; then
+      FETCH_OK=1
+    fi
+  fi
+  if [ "$FETCH_OK" = "1" ] \
+    && apply_prune_probe=$(git -C "$REPO_ROOT" remote prune origin --dry-run 2>/dev/null); then
+    printf '%s\n' "$apply_prune_probe" | awk '/\[would prune\]/ { print $NF }' > "$APPLY_REMOTE_REFS"
+  fi
+  if git -C "$REPO_ROOT" rev-parse --verify origin/main >/dev/null 2>&1; then
+    HAS_ORIGIN_MAIN=1
+  else
+    HAS_ORIGIN_MAIN=0
+  fi
+  collect_ps "$PS_FILE"
+  collect_proc_cwds "$CWDS_FILE" "$PS_FILE"
+  collect_live_agents "$AGENTS_FILE"
+  collect_merged_prs "$PRS_FILE" "$slug"
+  collect_worktrees "$WTS_FILE"
+  awk 'BEGIN { FS = sprintf("%c", 31) } NF { print $1 }' "$WTS_FILE" |
+    while IFS= read -r awt; do
+      [ -n "$awt" ] && phys_path "$awt" >> "$APPLY_SEEN_WTS"
+    done
+  OPEN_PATHS_OK=0
+  if collect_open_paths "$OPEN_PATHS"; then
+    OPEN_PATHS_OK=1
+  fi
+  ENV_TARGETS_FILE="$APPLY_STATE/cargo_target_envs.tsv"
+  collect_cargo_target_envs "$ENV_TARGETS_FILE"
+}
+
+cache_git_entry_verdict() {
+  # Prints the keep reason for a cache git checkout; returns 0 only when it is a clean,
+  # fully pushed clone or worktree of this repository.
+  entry="$1"
+  if ! git -C "$entry" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    printf 'git metadata unreadable\n'
+    return 1
+  fi
+  entry_origin=$(git -C "$entry" remote get-url origin 2>/dev/null || true)
+  if [ -z "$entry_origin" ] || [ "$(url_slug "$entry_origin")" != "$slug" ]; then
+    printf 'not provably ours\n'
+    return 1
+  fi
+  if ! status_out=$(git --no-optional-locks -c status.showUntrackedFiles=normal -C "$entry" status --porcelain --ignore-submodules=none 2>/dev/null); then
+    printf 'status unreadable\n'
+    return 1
+  fi
+  if printf '%s\n' "$status_out" | awk 'NF { found=1; exit } END { exit !found }'; then
+    printf 'uncommitted work\n'
+    return 1
+  fi
+  if ! stash_out=$(git -C "$entry" stash list 2>/dev/null); then
+    printf 'stash unreadable\n'
+    return 1
+  fi
+  if [ -n "$stash_out" ]; then
+    printf 'stashed work\n'
+    return 1
+  fi
+  if ! unpushed_count=$(git -C "$entry" rev-list --count --all --not --remotes 2>/dev/null); then
+    printf 'unpushed state unreadable\n'
+    return 1
+  fi
+  case "$unpushed_count" in
+    ''|*[!0-9]*)
+      printf 'unpushed state unreadable\n'
+      return 1
+      ;;
+  esac
+  if [ "$unpushed_count" -gt 0 ]; then
+    printf 'unpushed work\n'
+    return 1
+  fi
+  return 0
 }
 
 cmd_clean() {
@@ -567,7 +1380,10 @@ cmd_clean() {
   STALE_WTS="$TMP_WORK/stale_wts.txt"
   KEPT_WT_BRANCHES="$TMP_WORK/kept_branches.txt"
   STALE_WT_BRANCHES="$TMP_WORK/stale_branches.tsv"
+  PRUNE_WTS="$TMP_WORK/prunable_worktrees.txt"
   PLAN_FILE="$TMP_WORK/plan.tsv"
+  ENV_TARGETS_FILE="$TMP_WORK/cargo_target_envs.tsv"
+  : > "$PRUNE_WTS"
   : > "$SEEN_WTS"
   : > "$STALE_WTS"
   : > "$KEPT_WT_BRANCHES"
@@ -579,8 +1395,11 @@ cmd_clean() {
 
   # Fetch origin quietly if configured so origin/main is fresh (ignore offline errors).
   origin_url=$(git -C "$REPO_ROOT" remote get-url origin 2>/dev/null || true)
+  FETCH_OK=0
   if [ -n "$origin_url" ]; then
-    bounded 30 git -C "$REPO_ROOT" fetch -q --no-prune origin 2>/dev/null || true
+    if bounded 30 git -C "$REPO_ROOT" fetch -q --no-prune origin 2>/dev/null; then
+      FETCH_OK=1
+    fi
   fi
   if git -C "$REPO_ROOT" rev-parse --verify origin/main >/dev/null 2>&1; then
     HAS_ORIGIN_MAIN=1
@@ -588,13 +1407,22 @@ cmd_clean() {
     HAS_ORIGIN_MAIN=0
   fi
 
-  slug=$(printf '%s\n' "$origin_url" | sed -n 's/\.git$//; s#.*[:/]\([^/:][^/:]*/[^/][^/]*\)$#\1#p')
+  slug=$(url_slug "$origin_url")
 
   collect_ps "$PS_FILE"
   collect_proc_cwds "$CWDS_FILE" "$PS_FILE"
   collect_live_agents "$AGENTS_FILE"
   collect_merged_prs "$PRS_FILE" "$slug"
+  if [ -n "$slug" ] && [ "$GH_OK" != "1" ]; then
+    printf 'KEEP merged-pull-request lookup unknown\n'
+  fi
   collect_worktrees "$WTS_FILE"
+  OPEN_PATHS="$TMP_WORK/open_paths.txt"
+  OPEN_PATHS_OK=0
+  if collect_open_paths "$OPEN_PATHS"; then
+    OPEN_PATHS_OK=1
+  fi
+  collect_cargo_target_envs "$ENV_TARGETS_FILE"
 
   # ── 1. Worktrees of this repo ──────────────────────────────────────────────────────────────
   while IFS="$US" read -r wt head branch is_main locked prunable; do
@@ -603,7 +1431,7 @@ cmd_clean() {
     printf '%s\n' "$wt_phys" >> "$SEEN_WTS"
 
     if [ "$prunable" = "1" ] || [ ! -d "$wt" ]; then
-      add_plan "worktree-prune" "$wt" "" "0" "worktree directory missing"
+      printf '%s\n' "$wt" >> "$PRUNE_WTS"
       continue
     fi
 
@@ -629,13 +1457,23 @@ cmd_clean() {
     fi
 
     wt_name=$(basename "$wt")
+    if [ "$AGENTS_OK" != "1" ]; then
+      printf 'KEEP %s live agents unknown\n' "$wt"
+      [ -n "$branch" ] && printf '%s\n' "$branch" >> "$KEPT_WT_BRANCHES"
+      continue
+    fi
+    if [ "$PS_OK" != "1" ]; then
+      printf 'KEEP %s process table unreadable\n' "$wt"
+      [ -n "$branch" ] && printf '%s\n' "$branch" >> "$KEPT_WT_BRANCHES"
+      continue
+    fi
     if agent=$(live_agent_for "$wt_name" "$branch" "$AGENTS_FILE"); then
       printf 'KEEP %s live agent %s\n' "$wt" "$agent"
       [ -n "$branch" ] && printf '%s\n' "$branch" >> "$KEPT_WT_BRANCHES"
       continue
     fi
 
-    if status_out=$(git -c status.showUntrackedFiles=normal -C "$wt" status --porcelain --ignore-submodules=none 2>/dev/null); then
+    if status_out=$(git --no-optional-locks -c status.showUntrackedFiles=normal -C "$wt" status --porcelain --ignore-submodules=none 2>/dev/null); then
       dirty_n=$(printf '%s\n' "$status_out" | awk 'NF { n++ } END { print n + 0 }')
       if [ "$dirty_n" -gt 0 ]; then
         if [ "$dirty_n" -eq 1 ]; then
@@ -652,6 +1490,11 @@ cmd_clean() {
       continue
     fi
 
+    if [ "$CWDS_OK" != "1" ]; then
+      printf 'KEEP %s process cwd table unreadable\n' "$wt"
+      [ -n "$branch" ] && printf '%s\n' "$branch" >> "$KEPT_WT_BRANCHES"
+      continue
+    fi
     if proc_hit=$(proc_in_dir "$wt_phys" "$CWDS_FILE") && [ -n "$proc_hit" ]; then
       printf 'KEEP %s active process %s\n' "$wt" "$proc_hit"
       [ -n "$branch" ] && printf '%s\n' "$branch" >> "$KEPT_WT_BRANCHES"
@@ -660,7 +1503,7 @@ cmd_clean() {
 
     if reason=$(merged_reason "$head" "$PRS_FILE"); then
       bytes=$(dir_bytes "$wt")
-      add_plan "worktree" "$wt" "$wt_phys" "$bytes" "$reason"
+      add_plan "worktree" "$wt" "$wt_phys" "$bytes" "$reason" "$head" "$branch" "$wt_name"
       printf '%s\n' "$wt_phys" >> "$STALE_WTS"
       if [ -n "$branch" ] && [ "$branch" != "main" ] && [ "$branch" != "master" ]; then
         printf '%s%s%s\n' "$branch" "$US" "$wt_phys" >> "$STALE_WT_BRANCHES"
@@ -668,6 +1511,8 @@ cmd_clean() {
     else
       if [ "$HAS_ORIGIN_MAIN" != "1" ]; then
         printf 'KEEP %s origin/main not found\n' "$wt"
+      elif [ "$FETCH_OK" != "1" ]; then
+        printf 'KEEP %s merge status unknown\n' "$wt"
       elif [ -n "$branch" ]; then
         printf 'KEEP %s unmerged (%s)\n' "$wt" "$branch"
       else
@@ -699,8 +1544,20 @@ cmd_clean() {
         continue
       fi
       d_name=$(basename "$d")
+      if [ "$AGENTS_OK" != "1" ]; then
+        printf 'KEEP %s live agents unknown\n' "$d"
+        continue
+      fi
+      if [ "$PS_OK" != "1" ]; then
+        printf 'KEEP %s process table unreadable\n' "$d"
+        continue
+      fi
       if agent=$(live_agent_for "$d_name" "" "$AGENTS_FILE"); then
         printf 'KEEP %s live agent %s\n' "$d" "$agent"
+        continue
+      fi
+      if [ "$CWDS_OK" != "1" ]; then
+        printf 'KEEP %s process cwd table unreadable\n' "$d"
         continue
       fi
       if proc_hit=$(proc_in_dir "$d_phys" "$CWDS_FILE") && [ -n "$proc_hit" ]; then
@@ -730,13 +1587,17 @@ cmd_clean() {
     if reason=$(merged_reason "$tip" "$PRS_FILE"); then
       wt_tied=$(awk -v b="$br" 'BEGIN { FS = "\037" } $1 == b { print $2; exit }' "$STALE_WT_BRANCHES")
       if [ -n "$wt_tied" ]; then
-        add_plan "branch" "$br" "$wt_tied" "0" "$reason; worktree removed"
+        add_plan "branch" "$br" "$wt_tied" "0" "$reason; worktree removed" "$tip"
       else
-        add_plan "branch" "$br" "" "0" "$reason"
+        add_plan "branch" "$br" "" "0" "$reason" "$tip"
       fi
     else
       if [ "$HAS_ORIGIN_MAIN" = "1" ]; then
-        printf 'KEEP branch %s unmerged\n' "$br"
+        if [ "$FETCH_OK" != "1" ]; then
+          printf 'KEEP branch %s merge status unknown\n' "$br"
+        else
+          printf 'KEEP branch %s unmerged\n' "$br"
+        fi
       fi
     fi
   done < "$BRANCHES_FILE"
@@ -752,8 +1613,35 @@ cmd_clean() {
       continue
     fi
     wt_name=$(basename "$wt")
+    if [ "$AGENTS_OK" != "1" ]; then
+      printf 'KEEP %s/target live agents unknown\n' "$wt"
+      continue
+    fi
+    if [ "$PS_OK" != "1" ]; then
+      printf 'KEEP %s/target process table unreadable\n' "$wt"
+      continue
+    fi
     if agent=$(live_agent_for "$wt_name" "$branch" "$AGENTS_FILE"); then
       printf 'KEEP %s/target live agent %s\n' "$wt" "$agent"
+      continue
+    fi
+    if [ "$CWDS_OK" != "1" ]; then
+      printf 'KEEP %s/target process cwd table unreadable\n' "$wt"
+      continue
+    fi
+    if [ "$ENV_SCAN_OK" != "1" ]; then
+      printf 'KEEP %s/target cargo target environments unreadable\n' "$wt"
+      continue
+    fi
+    if [ "$OPEN_PATHS_OK" = "1" ] && path_list_has "$(phys_path "$wt/target")" "$OPEN_PATHS"; then
+      printf 'KEEP %s/target running cargo/rustc open file\n' "$wt"
+      continue
+    elif [ "$OPEN_PATHS_OK" != "1" ]; then
+      printf 'KEEP %s/target open files unreadable\n' "$wt"
+      continue
+    fi
+    if build_hit=$(proc_env_targets_dir "$(phys_path "$wt/target")") && [ -n "$build_hit" ]; then
+      printf 'KEEP %s/target running cargo/rustc %s\n' "$wt" "$build_hit"
       continue
     fi
     if build_hit=$(cargo_in_dir "$wt_phys" "$CWDS_FILE" "$PS_FILE") && [ -n "$build_hit" ]; then
@@ -762,9 +1650,9 @@ cmd_clean() {
     fi
     bytes=$(dir_bytes "$wt/target")
     if [ "$is_main" = "1" ]; then
-      add_plan "target" "$wt/target" "" "$bytes" "rebuildable cargo target/ (main checkout)"
+      add_plan "target" "$wt/target" "" "$bytes" "rebuildable cargo target/ (main checkout)" "$wt" "$branch" "$wt_name"
     else
-      add_plan "target" "$wt/target" "" "$bytes" "rebuildable cargo target/"
+      add_plan "target" "$wt/target" "" "$bytes" "rebuildable cargo target/" "$wt" "$branch" "$wt_name"
     fi
   done < "$WTS_FILE"
 
@@ -782,13 +1670,12 @@ cmd_clean() {
           printf 'KEEP %s pinned Chrome version (%s)\n' "$entry" "$pinned_ver"
           continue
         fi
-        entry_phys=$(phys_path "$entry")
-        if awk -F '\t' -v p="$entry_phys" 'index($5, p) > 0 { found = 1; exit } END { exit !found }' "$PS_FILE"; then
-          printf 'KEEP %s Chrome process running\n' "$entry"
+        if chrome_hold=$(any_process_hold_reason "$entry"); then
+          printf 'KEEP %s Chrome process running or unreadable (%s)\n' "$entry" "$chrome_hold"
           continue
         fi
         bytes=$(dir_bytes "$entry")
-        add_plan "chrome" "$entry" "" "$bytes" "old Chrome for Testing build (pinned $pinned_ver)"
+        add_plan "chrome" "$entry" "" "$bytes" "old Chrome for Testing build (pinned $pinned_ver)" "$pinned_ver"
       done
     fi
   fi
@@ -797,10 +1684,18 @@ cmd_clean() {
   GHOST_MIN_AGE=${APPBOOK_GHOST_MIN_AGE:-600}
   case "$GHOST_MIN_AGE" in ''|*[!0-9]*) GHOST_MIN_AGE=600 ;; esac
   if [ -n "$herdr_dir" ]; then
+    if [ "$AGENTS_OK" != "1" ] || [ "$PS_OK" != "1" ]; then
+      printf 'KEEP ghost-processes process or agent table unreadable\n'
+      herdr_dir=""
+    fi
+  fi
+  if [ -n "$herdr_dir" ]; then
     ghost_root=$(phys_path "$herdr_dir")
     GHOST_CANDIDATES="$TMP_WORK/ghost_candidates.tsv"
     PLANNED_GHOSTS="$TMP_WORK/planned_ghosts.txt"
+    GHOST_STARTS="$TMP_WORK/ghost_starts.tsv"
     : > "$PLANNED_GHOSTS"
+    : > "$GHOST_STARTS"
     collect_ghost_candidates "$ghost_root" "$GHOST_CANDIDATES"
     while IFS="$(printf '\t')" read -r pid ghost_name ghost_source; do
       [ -n "$pid" ] || continue
@@ -829,6 +1724,14 @@ cmd_clean() {
         printf 'KEEP process %s part of this clean command\n' "$pid"
         continue
       fi
+      if process_is_fleet_runtime "$pid"; then
+        printf 'KEEP process %s fleet or agent runtime\n' "$pid"
+        continue
+      fi
+      if process_has_tty "$pid"; then
+        printf 'KEEP process %s has a controlling terminal\n' "$pid"
+        continue
+      fi
       elapsed=$(awk -F '\t' -v p="$pid" '$1 == p { print $3; exit }' "$PS_FILE")
       age=$(elapsed_seconds "$elapsed")
       case "$age" in ''|*[!0-9]*) age=0 ;; esac
@@ -836,17 +1739,18 @@ cmd_clean() {
         printf 'KEEP process %s too recent to retire safely\n' "$pid"
         continue
       fi
+      start_token=$(process_start_token "$pid")
+      if [ -z "$start_token" ]; then
+        printf 'KEEP process %s start time unreadable\n' "$pid"
+        continue
+      fi
       printf '%s\n' "$pid" >> "$PLANNED_GHOSTS"
-      add_plan "process" "$pid" "$ghost_tree" "0" "$ghost_source belongs to removed worktree $ghost_tree"
+      printf '%s\t%s\n' "$pid" "$start_token" >> "$GHOST_STARTS"
+      add_plan "process" "$pid" "$ghost_tree" "0" "$ghost_source belongs to removed worktree $ghost_tree" "$start_token"
     done < "$GHOST_CANDIDATES"
   fi
 
   # ── 6. Old browser and appbook temporary entries nothing holds ────────────────────────────
-  OPEN_PATHS="$TMP_WORK/open_paths.txt"
-  OPEN_PATHS_OK=0
-  if collect_open_paths "$OPEN_PATHS"; then
-    OPEN_PATHS_OK=1
-  fi
   tmp_root=${APPBOOK_TMP_ROOT:-/tmp}
   [ "$tmp_root" = "/" ] || tmp_root=${tmp_root%/}
   TMP_MIN_AGE=${APPBOOK_TMP_MIN_AGE:-86400}
@@ -857,8 +1761,12 @@ cmd_clean() {
     : > "$TMP_CANDIDATES"
     : > "$TMP_SWEEP"
     now=$(date +%s)
-    for entry in "$tmp_root"/appbook-chrome-* "$tmp_root"/appbook-dev-clean.* "$tmp_root"/.com.google.Chrome.* "$tmp_root"/.org.chromium.Chromium.*; do
+    young_count=0
+    young_bytes=0
+    for entry in "$tmp_root"/appbook-chrome-* "$tmp_root"/appbook-dev-clean.*; do
       [ -e "$entry" ] || continue
+      [ "$entry" != "$TMP_WORK" ] || continue
+      owned_temp_entry_name "$(basename "$entry")" || continue
       if [ -L "$entry" ]; then
         printf 'KEEP %s symlink temp entry\n' "$entry"
         continue
@@ -870,8 +1778,20 @@ cmd_clean() {
       fi
       if [ $((now - newest)) -ge "$TMP_MIN_AGE" ]; then
         printf '%s\n' "$entry" >> "$TMP_CANDIDATES"
+      else
+        young_count=$((young_count + 1))
+        young_bytes=$(add_bytes "$young_bytes" "$(dir_bytes "$entry")")
       fi
     done
+    if [ "$young_count" -gt 0 ]; then
+      if [ "$young_count" -eq 1 ]; then
+        young_word="entry"
+      else
+        young_word="entries"
+      fi
+      printf 'KEEP %s %s young appbook browser/temp %s younger than %ss (%s)\n' \
+        "$tmp_root" "$young_count" "$young_word" "$TMP_MIN_AGE" "$(fmt_bytes "$young_bytes")"
+    fi
     if [ -s "$TMP_CANDIDATES" ]; then
       if [ "$OPEN_PATHS_OK" != "1" ]; then
         while IFS= read -r entry; do
@@ -882,14 +1802,7 @@ cmd_clean() {
         tmp_bytes=0
         while IFS= read -r entry; do
           [ -n "$entry" ] || continue
-          entry_phys=$(phys_path "$entry")
-          held_by=""
-          if path_list_has "$entry_phys" "$OPEN_PATHS"; then
-            held_by="open file"
-          elif proc_hit=$(proc_args_in_dir "$entry_phys") && [ -n "$proc_hit" ]; then
-            held_by="$proc_hit"
-          fi
-          if [ -n "$held_by" ]; then
+          if held_by=$(any_process_hold_reason "$entry"); then
             printf 'KEEP %s held by process (%s)\n' "$entry" "$held_by"
             continue
           fi
@@ -903,7 +1816,7 @@ cmd_clean() {
           else
             tmp_reason="$tmp_count browser/temp entries untouched for ${TMP_MIN_AGE}s; no process holds them"
           fi
-          add_plan "temp-group" "$tmp_root" "$TMP_SWEEP" "$tmp_bytes" "$tmp_reason"
+          add_plan "temp-group" "$tmp_root" "$TMP_SWEEP" "$tmp_bytes" "$tmp_reason" "$TMP_MIN_AGE"
         fi
       fi
     fi
@@ -954,33 +1867,64 @@ cmd_clean() {
       if [ $((now - newest)) -lt "$TARGET_MIN_AGE" ]; then
         continue
       fi
-      held_by=""
-      if [ "$OPEN_PATHS_OK" = "1" ] && path_list_has "$target_dir" "$OPEN_PATHS"; then
-        held_by="open file"
-      elif proc_hit=$(proc_env_targets_dir "$target_dir") && [ -n "$proc_hit" ]; then
-        held_by="$proc_hit"
-      elif [ "$OPEN_PATHS_OK" != "1" ]; then
-        held_by="open files unreadable"
-      elif proc_hit=$(proc_args_in_dir "$target_dir") && [ -n "$proc_hit" ]; then
-        held_by="$proc_hit"
-      fi
-      if [ -n "$held_by" ]; then
+      if held_by=$(cargo_target_hold_reason "$target_dir"); then
         printf 'KEEP %s shared cargo target held by process (%s)\n' "$target_dir" "$held_by"
         continue
       fi
       bytes=$(dir_bytes "$target_dir")
-      add_plan "shared-target" "$target_dir" "" "$bytes" "shared cargo target untouched for ${TARGET_MIN_AGE}s and rebuildable"
+      add_plan "shared-target" "$target_dir" "" "$bytes" "shared cargo target untouched for ${TARGET_MIN_AGE}s and rebuildable" "$TARGET_MIN_AGE"
     done < "$SHARED_DIRS"
   fi
 
-  # ── 8. Stale merge-gate temporary entries ─────────────────────────────────────────────────
-  if [ -n "${APPBOOK_GATE_TMP:-}" ]; then
-    gate_base="$APPBOOK_GATE_TMP"
-    gate_owned_all=1
-  else
-    gate_base="$(cache_base_dir)/gate-tmp"
-    gate_owned_all=0
+  # ── 8. Hand-made appbook cache entries ────────────────────────────────────────────────────
+  CACHE_ITEM_MIN_AGE=${APPBOOK_CACHE_ITEM_MIN_AGE:-7200}
+  case "$CACHE_ITEM_MIN_AGE" in ''|*[!0-9]*) CACHE_ITEM_MIN_AGE=7200 ;; esac
+  cache_base=$(cache_base_dir)
+  if [ -d "$cache_base" ]; then
+    now=$(date +%s)
+    for entry in "$cache_base"/appbook-*; do
+      [ -e "$entry" ] || [ -L "$entry" ] || continue
+      if [ -L "$entry" ]; then
+        printf 'KEEP %s symlink cache entry\n' "$entry"
+        continue
+      fi
+      if [ ! -e "$entry/.git" ]; then
+        printf 'KEEP %s not provably ours\n' "$entry"
+        continue
+      fi
+      newest=$(newest_mtime "$entry")
+      if [ "$newest" -le 0 ]; then
+        printf 'KEEP %s age unreadable\n' "$entry"
+        continue
+      fi
+      if [ $((now - newest)) -lt "$CACHE_ITEM_MIN_AGE" ]; then
+        continue
+      fi
+      entry_phys=$(phys_path "$entry")
+      entry_is_shared_target=0
+      while IFS= read -r shared_base; do
+        [ -n "$shared_base" ] || continue
+        shared_base_phys=$(phys_path "$shared_base")
+        case "$entry_phys" in
+          "$shared_base_phys"|"$shared_base_phys"/*) entry_is_shared_target=1; break ;;
+        esac
+      done < "$SHARED_BASES"
+      [ "$entry_is_shared_target" -eq 0 ] || continue
+      if held_by=$(any_process_hold_reason "$entry"); then
+        printf 'KEEP %s cache entry held by process (%s)\n' "$entry" "$held_by"
+        continue
+      fi
+      if verdict=$(cache_git_entry_verdict "$entry"); then
+        bytes=$(dir_bytes "$entry")
+        add_plan "cache-item" "$entry" "" "$bytes" "clean and fully pushed appbook cache checkout untouched for ${CACHE_ITEM_MIN_AGE}s" "$CACHE_ITEM_MIN_AGE"
+      else
+        printf 'KEEP %s %s\n' "$entry" "$verdict"
+      fi
+    done
   fi
+
+  # ── 9. Stale merge-gate temporary entries ─────────────────────────────────────────────────
+  gate_base=$(gate_tmp_base)
   GATE_MIN_AGE=${APPBOOK_GATE_TMP_MIN_AGE:-86400}
   case "$GATE_MIN_AGE" in ''|*[!0-9]*) GATE_MIN_AGE=86400 ;; esac
   gate_base=${gate_base%/}
@@ -1023,66 +1967,41 @@ cmd_clean() {
         if [ $((now - newest)) -lt "$GATE_MIN_AGE" ]; then
           continue
         fi
-        held_by=""
-        if [ "$OPEN_PATHS_OK" = "1" ] && path_list_has "$entry_phys" "$OPEN_PATHS"; then
-          held_by="open file"
-        elif [ "$OPEN_PATHS_OK" != "1" ]; then
-          held_by="open files unreadable"
-        elif proc_hit=$(proc_in_dir "$entry_phys" "$CWDS_FILE") && [ -n "$proc_hit" ]; then
-          held_by="$proc_hit"
-        elif proc_hit=$(proc_args_in_dir "$entry_phys") && [ -n "$proc_hit" ]; then
-          held_by="$proc_hit"
-        fi
-        if [ -n "$held_by" ]; then
+        if held_by=$(any_process_hold_reason "$entry"); then
           printf 'KEEP %s gate-tmp entry held by process (%s)\n' "$entry" "$held_by"
           continue
         fi
 
-        if [ -f "$entry/.git" ]; then
-          gd=$(sed -n 's/^gitdir:[[:space:]]*//p' "$entry/.git" | head -n 1)
-          case "$gd" in
-            /*) gd_abs="$gd" ;;
-            *) gd_abs="$entry/$gd" ;;
-          esac
-          gd_phys=$(phys_path "$gd_abs")
-          case "$gd_phys" in
-            "$git_common"/worktrees/*) ;;
-            *)
-              printf 'KEEP %s ownership unknown\n' "$entry"
-              continue
-              ;;
-          esac
-          if [ ! -d "$gd_phys" ]; then
-            printf 'KEEP %s git metadata unreadable\n' "$entry"
-            continue
-          fi
-          for meta in "$gd_phys/index" "$gd_phys/logs/HEAD"; do
-            meta_newest=$(newest_mtime "$meta")
-            if [ "$meta_newest" -gt "$newest" ]; then
-              newest="$meta_newest"
-            fi
-          done
-          if [ $((now - newest)) -lt "$GATE_MIN_AGE" ]; then
-            continue
-          fi
-          if ! status_out=$(git -c status.showUntrackedFiles=normal -C "$entry" status --porcelain --ignore-submodules=none 2>/dev/null); then
-            printf 'KEEP %s status unreadable\n' "$entry"
-            continue
-          fi
-          if printf '%s\n' "$status_out" | awk 'NF { found=1; exit } END { exit !found }'; then
-            printf 'KEEP %s uncommitted work\n' "$entry"
-            continue
-          fi
-          gate_head=$(git -C "$entry" rev-parse HEAD 2>/dev/null || true)
-          if ! merged_reason "$gate_head" "$PRS_FILE" >/dev/null 2>&1; then
-            printf 'KEEP %s unmerged or unpushed\n' "$entry"
-            continue
-          fi
-        elif [ "$gate_owned_all" != "1" ]; then
-          printf 'KEEP %s ownership unknown\n' "$entry"
+        if ! gd_phys=$(gate_gitdir_phys "$entry"); then
+          printf 'KEEP %s not provably ours\n' "$entry"
           continue
         fi
-        printf '%s\n' "$entry" >> "$GATE_SWEEP"
+        case "$gd_phys" in
+          "$git_common"/worktrees/*) ;;
+          *)
+            printf 'KEEP %s not provably ours\n' "$entry"
+            continue
+            ;;
+        esac
+        if [ ! -d "$gd_phys" ]; then
+          printf 'KEEP %s git metadata unreadable\n' "$entry"
+          continue
+        fi
+        for meta in "$gd_phys/index" "$gd_phys/logs/HEAD"; do
+          meta_newest=$(newest_mtime "$meta")
+          if [ "$meta_newest" -gt "$newest" ]; then
+            newest="$meta_newest"
+          fi
+        done
+        if [ $((now - newest)) -lt "$GATE_MIN_AGE" ]; then
+          continue
+        fi
+        if gate_verdict=$(gate_git_check_verdict "$entry" "$git_common" "$PRS_FILE"); then
+          printf '%s\n' "$entry" >> "$GATE_SWEEP"
+        else
+          printf 'KEEP %s %s\n' "$entry" "$gate_verdict"
+          continue
+        fi
       done
       if [ -s "$GATE_SWEEP" ]; then
         gate_count=$(awk 'END { print NR + 0 }' "$GATE_SWEEP")
@@ -1095,35 +2014,42 @@ cmd_clean() {
         else
           gate_reason="$gate_count merge-gate temp entries untouched for ${GATE_MIN_AGE}s; no process holds them"
         fi
-        add_plan "gate-tmp-group" "$gate_base" "$GATE_SWEEP" "$gate_bytes" "$gate_reason"
+        add_plan "gate-tmp-group" "$gate_base" "$GATE_SWEEP" "$gate_bytes" "$gate_reason" "$GATE_MIN_AGE" "$git_common"
       fi
     fi
   fi
 
-  # ── 9. Remote-tracking refs whose upstream branch is gone ─────────────────────────────────
+  # Prune missing-worktree registrations only after any gate-tmp copies had their chance.
+  while IFS= read -r prune_wt; do
+    [ -n "$prune_wt" ] || continue
+    add_plan "worktree-prune" "$prune_wt" "" "0" "worktree directory missing"
+  done < "$PRUNE_WTS"
+
+  # ── 10. Remote-tracking refs whose upstream branch is gone ─────────────────────────────────
   if [ -n "$origin_url" ]; then
     origin_name="origin"
-    if prune_probe=$(git -C "$REPO_ROOT" remote prune "$origin_name" --dry-run 2>/dev/null); then
+    if [ "$FETCH_OK" != "1" ]; then
+      printf 'KEEP remote-tracking refs fetch failed\n'
+    elif prune_probe=$(git -C "$REPO_ROOT" remote prune "$origin_name" --dry-run 2>/dev/null); then
       REMOTE_REFS_FILE="$TMP_WORK/remote_refs.txt"
-      : > "$REMOTE_REFS_FILE"
-      printf '%s\n' "$prune_probe" | awk '/\[would prune\]/ { print $NF }' | while IFS= read -r ref; do
+      printf '%s\n' "$prune_probe" | awk '/\[would prune\]/ { print $NF }' > "$REMOTE_REFS_FILE"
+      while IFS= read -r ref; do
+        [ -n "$ref" ] || continue
         case "$ref" in
           "$origin_name"/*) ;;
           *) continue ;;
         esac
         ref_oid=$(git -C "$REPO_ROOT" rev-parse --verify "refs/remotes/$ref" 2>/dev/null || true)
-        [ -n "$ref_oid" ] && printf '%s\t%s\n' "$ref" "$ref_oid" >> "$REMOTE_REFS_FILE"
-      done
-      stale_remote_count=$(awk 'END { print NR + 0 }' "$REMOTE_REFS_FILE")
-      if [ "$stale_remote_count" -gt 0 ]; then
-        add_plan "remote-refs" "origin" "$REMOTE_REFS_FILE" "0" "$stale_remote_count remote-tracking refs no longer exist on origin"
-      fi
+        if [ -n "$ref_oid" ]; then
+          add_plan "remote-ref" "$ref" "$ref_oid" "0" "no longer exists on $origin_name"
+        fi
+      done < "$REMOTE_REFS_FILE"
     else
       printf 'KEEP remote-tracking refs origin unreachable\n'
     fi
   fi
 
-  # ── 10. Locks whose holder PID is dead ─────────────────────────────────────────────────────
+  # ── 11. Locks whose holder PID is dead ─────────────────────────────────────────────────────
   LOCKS_FILE="$TMP_WORK/locks.txt"
   : > "$LOCKS_FILE"
   if [ -n "${APPBOOK_LOCK_DIR:-}" ]; then
@@ -1147,6 +2073,10 @@ cmd_clean() {
   fi
   while IFS= read -r lk; do
     [ -n "$lk" ] || continue
+    if [ "$PS_OK" != "1" ]; then
+      printf 'KEEP %s process table unreadable\n' "$lk"
+      continue
+    fi
     pid_src=""
     if [ -f "$lk/owner" ]; then
       pid_src="$lk/owner"
@@ -1169,7 +2099,7 @@ cmd_clean() {
       printf 'KEEP %s held by pid %s\n' "$lk" "$pid"
     else
       bytes=$(dir_bytes "$lk")
-      add_plan "lock" "$lk" "" "$bytes" "holder pid $pid is gone"
+      add_plan "lock" "$lk" "" "$bytes" "holder pid $pid is gone" "$pid"
     fi
   done < "$LOCKS_FILE"
 
@@ -1205,29 +2135,45 @@ cmd_clean() {
     fi
   fi
 
-  FAILED_WTS="$TMP_WORK/failed_wts.txt"
-  : > "$FAILED_WTS"
+  refresh_apply_state
+
   PRUNED=0
   OK=0
   FAIL=0
   FREED_BYTES=0
 
-  while IFS="$US" read -r kind target extra bytes reason; do
+  while IFS="$US" read -r kind target extra bytes reason meta1 meta2 meta3; do
     [ -n "$kind" ] || continue
     case "$kind" in
       worktree)
-        if git -C "$REPO_ROOT" worktree remove "$target" >/dev/null 2>&1; then
-          OK=$((OK + 1))
-          FREED_BYTES=$(add_bytes "$FREED_BYTES" "$bytes")
-          printf 'REMOVED worktree %s (%s)\n' "$target" "$(fmt_bytes "$bytes")"
+        if wt_recheck=$(validate_worktree_still "$target" "$meta1" "$meta2"); then
+          if git -C "$REPO_ROOT" worktree remove "$target" >/dev/null 2>&1; then
+            OK=$((OK + 1))
+            FREED_BYTES=$(add_bytes "$FREED_BYTES" "$bytes")
+            printf 'REMOVED worktree %s (%s)\n' "$target" "$(fmt_bytes "$bytes")"
+          else
+            FAIL=$((FAIL + 1))
+            printf 'FAILED worktree %s\n' "$target" >&2
+          fi
         else
-          FAIL=$((FAIL + 1))
-          printf '%s\n' "$extra" >> "$FAILED_WTS"
-          printf 'FAILED worktree %s\n' "$target" >&2
+          revalidation_keep "$kind" "$target" "$wt_recheck"
         fi
         ;;
       worktree-prune)
-        if [ "$PRUNED" -eq 0 ]; then
+        wp_valid=0
+        if [ ! -d "$target" ] \
+          && awk -v w="$target" 'BEGIN { FS = "\037" } $1 == w && $6 == 1 { found=1; exit } END { exit !found }' "$WTS_FILE"; then
+          wp_valid=1
+        fi
+        if prunable_has_gate_copy "$target"; then
+          wp_valid=0
+          wp_reason="moved gate-tmp checkout remains"
+        else
+          wp_reason="missing worktree changed since plan"
+        fi
+        if [ "$wp_valid" != "1" ]; then
+          revalidation_keep "$kind" "$target" "$wp_reason"
+        elif [ "$PRUNED" -eq 0 ]; then
           if git -C "$REPO_ROOT" worktree prune >/dev/null 2>&1; then
             PRUNED=1
             OK=$((OK + 1))
@@ -1238,105 +2184,160 @@ cmd_clean() {
           fi
         else
           OK=$((OK + 1))
+          printf 'REMOVED worktree-prune %s (0 B)\n' "$target"
         fi
         ;;
       husk)
-        if find "$target" -depth -type d -empty -delete 2>/dev/null && [ ! -e "$target" ]; then
-          OK=$((OK + 1))
-          FREED_BYTES=$(add_bytes "$FREED_BYTES" "$bytes")
-          printf 'REMOVED husk %s (%s)\n' "$target" "$(fmt_bytes "$bytes")"
+        if husk_recheck=$(validate_husk_still "$target"); then
+          if find "$target" -depth -type d -empty -delete 2>/dev/null && [ ! -e "$target" ]; then
+            OK=$((OK + 1))
+            FREED_BYTES=$(add_bytes "$FREED_BYTES" "$bytes")
+            printf 'REMOVED husk %s (%s)\n' "$target" "$(fmt_bytes "$bytes")"
+          else
+            FAIL=$((FAIL + 1))
+            printf 'FAILED husk %s\n' "$target" >&2
+          fi
         else
-          FAIL=$((FAIL + 1))
-          printf 'FAILED husk %s\n' "$target" >&2
+          revalidation_keep "$kind" "$target" "$husk_recheck"
         fi
         ;;
       branch)
-        if [ -n "$extra" ] && grep -qxF "$extra" "$FAILED_WTS" 2>/dev/null; then
-          FAIL=$((FAIL + 1))
-          printf 'FAILED branch %s (worktree removal failed)\n' "$target" >&2
-          continue
-        fi
-        if git -C "$REPO_ROOT" branch -D "$target" >/dev/null 2>&1; then
-          OK=$((OK + 1))
-          printf 'REMOVED branch %s (0 B)\n' "$target"
+        if branch_recheck=$(validate_branch_still "$target" "$meta1"); then
+          if git -C "$REPO_ROOT" branch -D "$target" >/dev/null 2>&1; then
+            OK=$((OK + 1))
+            printf 'REMOVED branch %s (0 B)\n' "$target"
+          else
+            FAIL=$((FAIL + 1))
+            printf 'FAILED branch %s\n' "$target" >&2
+          fi
         else
-          FAIL=$((FAIL + 1))
-          printf 'FAILED branch %s\n' "$target" >&2
+          revalidation_keep "$kind" "$target" "$branch_recheck"
         fi
         ;;
       process)
-        case "$target" in
-          ''|*[!0-9]*)
-            FAIL=$((FAIL + 1))
-            printf 'FAILED process %s (invalid pid)\n' "$target" >&2
-            ;;
-          *)
-            if stop_process_gracefully "$target"; then
+        if process_recheck=$(validate_process_still "$target" "$extra" "$meta1"); then
+          stop_status=0
+          stop_process_gracefully "$target" "$meta1" || stop_status=$?
+          case "$stop_status" in
+            0)
               OK=$((OK + 1))
               printf 'REMOVED process %s (0 B)\n' "$target"
-            else
-              FAIL=$((FAIL + 1))
-              printf 'FAILED process %s\n' "$target" >&2
-            fi
-            ;;
-        esac
+              ;;
+            2)
+              revalidation_keep "$kind" "$target" "pid reused before TERM"
+              ;;
+            *)
+              revalidation_keep "$kind" "$target" "did not exit after TERM"
+              ;;
+          esac
+        else
+          revalidation_keep "$kind" "$target" "$process_recheck"
+        fi
         ;;
       temp-group|gate-tmp-group)
         group_fail=0
+        group_removed=0
+        group_freed=0
         while IFS= read -r victim; do
           [ -n "$victim" ] || continue
-          victim_name=$(basename "$victim")
           case "$victim" in
             "$target"/*) ;;
-            *) group_fail=1; printf 'FAILED temp-group %s (outside root)\n' "$victim" >&2; continue ;;
+            *)
+              group_fail=1
+              printf 'FAILED %s %s (outside root)\n' "$kind" "$victim" >&2
+              continue
+              ;;
           esac
+          victim_recheck=""
           if [ "$kind" = "temp-group" ]; then
-            case "$victim_name" in
-              appbook-chrome-*|appbook-dev-clean.*|.com.google.Chrome.*|.org.chromium.Chromium.*) ;;
-              *) group_fail=1; printf 'FAILED temp-group %s (unexpected shape)\n' "$victim" >&2; continue ;;
-            esac
-          fi
-          if [ -L "$victim" ]; then
-            group_fail=1
-            printf 'FAILED temp-group %s (symlink)\n' "$victim" >&2
-            continue
-          fi
-          if ! rm -rf -- "$victim" 2>/dev/null || [ -e "$victim" ]; then
-            group_fail=1
-            printf 'FAILED temp-group %s\n' "$victim" >&2
-          fi
-        done < "$extra"
-        if [ "$group_fail" -eq 0 ]; then
-          OK=$((OK + 1))
-          FREED_BYTES=$(add_bytes "$FREED_BYTES" "$bytes")
-          printf 'REMOVED %s %s (%s)\n' "$kind" "$target" "$(fmt_bytes "$bytes")"
-        else
-          FAIL=$((FAIL + 1))
-        fi
-        ;;
-      remote-refs)
-        remote_fail=0
-        while IFS="$(printf '\t')" read -r ref ref_oid; do
-          [ -n "$ref" ] || continue
-          case "$ref" in
-            "$target"/*) ;;
-            *) remote_fail=1; printf 'FAILED remote-refs %s (unexpected ref)\n' "$ref" >&2; continue ;;
-          esac
-          if ! git -C "$REPO_ROOT" update-ref -d "refs/remotes/$ref" "$ref_oid" >/dev/null 2>&1; then
-            if git -C "$REPO_ROOT" show-ref --verify --quiet "refs/remotes/$ref"; then
-              remote_fail=1
-              printf 'FAILED remote-refs %s\n' "$ref" >&2
+            if victim_recheck=$(validate_temp_victim_still "$victim" "$meta1"); then
+              victim_valid=1
+            else
+              victim_valid=0
+            fi
+          else
+            if victim_recheck=$(validate_gate_victim_still "$victim" "$meta1" "$meta2"); then
+              victim_valid=1
+            else
+              victim_valid=0
             fi
           fi
+          if [ "$victim_valid" != "1" ]; then
+            revalidation_keep "$kind" "$victim" "$victim_recheck"
+            continue
+          fi
+          victim_bytes=$(dir_bytes "$victim")
+          if ! rm -rf -- "$victim" 2>/dev/null || [ -e "$victim" ]; then
+            group_fail=1
+            printf 'FAILED %s %s\n' "$kind" "$victim" >&2
+          else
+            group_removed=$((group_removed + 1))
+            group_freed=$(add_bytes "$group_freed" "$victim_bytes")
+          fi
         done < "$extra"
-        if [ "$remote_fail" -eq 0 ]; then
+        if [ "$group_removed" -gt 0 ]; then
           OK=$((OK + 1))
-          printf 'REMOVED remote-refs %s (0 B)\n' "$target"
-        else
+          FREED_BYTES=$(add_bytes "$FREED_BYTES" "$group_freed")
+          printf 'REMOVED %s %s (%s)\n' "$kind" "$target" "$(fmt_bytes "$group_freed")"
+        fi
+        if [ "$group_fail" -gt 0 ]; then
           FAIL=$((FAIL + 1))
         fi
         ;;
-      target|chrome|lock|shared-target)
+      remote-ref)
+        ref_valid=0
+        ref_reason="changed since plan"
+        if [ "$FETCH_OK" != "1" ]; then
+          ref_reason="fetch failed"
+        elif ! grep -qxF "$target" "$APPLY_REMOTE_REFS" 2>/dev/null; then
+          ref_reason="upstream state changed since plan"
+        elif git -C "$REPO_ROOT" show-ref --verify --quiet "refs/remotes/$target"; then
+          ref_valid=1
+        else
+          ref_reason="already gone"
+        fi
+        if [ "$ref_valid" = "1" ] \
+          && git -C "$REPO_ROOT" update-ref -d "refs/remotes/$target" "$extra" >/dev/null 2>&1; then
+          OK=$((OK + 1))
+          printf 'REMOVED remote-ref %s (0 B)\n' "$target"
+        else
+          revalidation_keep "$kind" "$target" "$ref_reason"
+        fi
+        ;;
+      target|chrome|lock|shared-target|cache-item)
+        simple_valid=0
+        simple_recheck=""
+        case "$kind" in
+          target)
+            if simple_recheck=$(validate_target_still "$target" "$meta1" "$meta2" "$meta3"); then
+              simple_valid=1
+            fi
+            ;;
+          chrome)
+            if simple_recheck=$(validate_chrome_still "$target" "$meta1"); then
+              simple_valid=1
+            fi
+            ;;
+          lock)
+            if simple_recheck=$(validate_lock_still "$target" "$meta1"); then
+              simple_valid=1
+            fi
+            ;;
+          shared-target)
+            if simple_recheck=$(validate_shared_target_still "$target" "$meta1"); then
+              simple_valid=1
+            fi
+            ;;
+          cache-item)
+            if simple_recheck=$(validate_cache_item_still "$target" "$meta1"); then
+              simple_valid=1
+            fi
+            ;;
+        esac
+        if [ "$simple_valid" != "1" ]; then
+          revalidation_keep "$kind" "$target" "$simple_recheck"
+          continue
+        fi
         if rm -rf -- "$target" 2>/dev/null && [ ! -e "$target" ]; then
           OK=$((OK + 1))
           FREED_BYTES=$(add_bytes "$FREED_BYTES" "$bytes")

@@ -112,6 +112,58 @@ fn run_dev(
     run_dev_with_env(cwd, stub_bin, home, chrome_cache, lock_dir, args, &[])
 }
 
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
+fn command_exists(name: &str) -> bool {
+    Command::new("sh")
+        .args(["-c", &format!("command -v {name} >/dev/null 2>&1")])
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn run_dev_pty(
+    cwd: &Path,
+    stub_bin: &Path,
+    home: &Path,
+    chrome_cache: &Path,
+    lock_dir: &Path,
+    answer: &str,
+    mutation: &str,
+) -> Output {
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let path_env = format!("{}:{base_path}", stub_bin.display());
+    let expect_script = r#"
+set timeout 20
+spawn -noecho $env(TEST_DEV) clean
+expect "Apply "
+exec sh -c $env(TEST_MUTATION)
+if {$env(TEST_ANSWER) eq "yes"} { send "yes\r" } else { send "\r" }
+expect eof
+catch wait result
+exit [lindex $result 3]
+"#;
+    let mut cmd = Command::new("expect");
+    cmd.current_dir(cwd)
+        .args(["-c", expect_script])
+        .env("PATH", path_env)
+        .env("HOME", home)
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("APPBOOK_CHROME_CACHE_DIR", chrome_cache)
+        .env("APPBOOK_LOCK_DIR", lock_dir)
+        .env("APPBOOK_TMP_ROOT", home.join("tmp-root"))
+        .env("APPBOOK_GATE_TMP", home.join("gate-tmp"))
+        .env("APPBOOK_SHARED_TARGET_DIRS", home.join("shared-targets"))
+        .env("APPBOOK_WORKTREES_DIR", home.join("worktrees"))
+        .env("TEST_DEV", repo_dev_script())
+        .env("TEST_ANSWER", answer)
+        .env("TEST_MUTATION", mutation);
+    cmd.output().expect("failed to execute ./dev in a pty")
+}
+
 fn test_dirs(root: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
     let home = root.join("home");
     let stub_bin = root.join("bin");
@@ -600,6 +652,104 @@ fn dev_clean_end_to_end_dry_run_and_apply() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn dev_clean_terminal_default_no_and_rechecks_changed_items() {
+    if !command_exists("expect") || !command_exists("bash") {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let (_origin, main) = init_test_repo(&root);
+    let (home, stub_bin, chrome_cache, lock_dir) = test_dirs(&root);
+
+    fs::create_dir_all(main.join("target")).unwrap();
+    fs::write(main.join("target/build.bin"), b"build").unwrap();
+    let wt = root.join("wt-recheck");
+    run_git(
+        &main,
+        &["worktree", "add", "-b", "wt-recheck", wt.to_str().unwrap()],
+    );
+    let dead_lock = lock_dir.join("recheck.lock");
+    fs::create_dir_all(&dead_lock).unwrap();
+    fs::write(dead_lock.join("pid"), "99999999\n").unwrap();
+    let tmp_root = home.join("tmp-root");
+    let old_profile = tmp_root.join("appbook-chrome-2000001");
+    fs::create_dir_all(&old_profile).unwrap();
+    fs::write(old_profile.join("old-state"), b"old").unwrap();
+    age_tree(&old_profile, 2 * 86400);
+
+    let no = run_dev_pty(&main, &stub_bin, &home, &chrome_cache, &lock_dir, "no", ":");
+    let no_out = String::from_utf8_lossy(&no.stdout);
+    assert!(
+        no.status.success(),
+        "terminal dry run failed:\n{no_out}\n{}",
+        String::from_utf8_lossy(&no.stderr)
+    );
+    assert!(
+        no_out.contains("Not applied"),
+        "empty terminal answer must default to no:\n{no_out}"
+    );
+    assert!(main.join("target").exists());
+    assert!(wt.exists());
+    assert!(dead_lock.exists());
+
+    let mutation = format!(
+        "printf changed > {}; printf '1\\n' > {}; printf new > {}; ( cd {} && bash -c 'exec -a cargo sleep 3' >/dev/null 2>&1 ) & sleep 0.2",
+        shell_quote(wt.join("changed.txt").to_str().unwrap()),
+        shell_quote(dead_lock.join("pid").to_str().unwrap()),
+        shell_quote(old_profile.join("new-state").to_str().unwrap()),
+        shell_quote(main.to_str().unwrap())
+    );
+    let yes = run_dev_pty(
+        &main,
+        &stub_bin,
+        &home,
+        &chrome_cache,
+        &lock_dir,
+        "yes",
+        &mutation,
+    );
+    let yes_out = String::from_utf8_lossy(&yes.stdout);
+    assert!(
+        yes.status.success(),
+        "terminal apply failed:\n{yes_out}\n{}",
+        String::from_utf8_lossy(&yes.stderr)
+    );
+    assert!(
+        yes_out.contains(&format!("KEEP target {}/target recheck:", main.display())),
+        "target was not revalidated:\n{yes_out}"
+    );
+    assert!(
+        yes_out.contains(&format!(
+            "KEEP worktree {} recheck: uncommitted work since plan",
+            wt.display()
+        )),
+        "dirty worktree was not revalidated:\n{yes_out}"
+    );
+    assert!(
+        yes_out.contains(&format!(
+            "KEEP lock {} recheck: holder pid changed",
+            dead_lock.display()
+        )),
+        "lock was not revalidated:\n{yes_out}"
+    );
+    assert!(
+        yes_out.contains(&format!(
+            "KEEP temp-group {} recheck: modified since plan",
+            old_profile.display()
+        )),
+        "browser temp group was not revalidated:\n{yes_out}"
+    );
+    assert!(
+        main.join("target").exists(),
+        "target removed while cargo ran"
+    );
+    assert!(wt.join("changed.txt").exists(), "dirty worktree removed");
+    assert!(dead_lock.exists(), "lock with a live holder removed");
+    assert!(old_profile.exists(), "modified browser profile removed");
+}
+
 #[test]
 fn dev_clean_skips_target_when_cargo_is_running_in_worktree() {
     let tmp = tempfile::tempdir().unwrap();
@@ -665,7 +815,7 @@ fn dev_clean_sweeps_old_browser_temp_and_keeps_held_entries() {
     let tmp_root = home.join("tmp-root");
     fs::create_dir_all(&tmp_root).unwrap();
 
-    let old_profile = tmp_root.join("appbook-chrome-old");
+    let old_profile = tmp_root.join("appbook-chrome-1000001");
     fs::create_dir_all(&old_profile).unwrap();
     fs::write(old_profile.join("Local State"), b"old").unwrap();
     age_tree(&old_profile, 2 * 86400);
@@ -673,18 +823,22 @@ fn dev_clean_sweeps_old_browser_temp_and_keeps_held_entries() {
     let old_chrome_file = tmp_root.join(".com.google.Chrome.old000");
     fs::write(&old_chrome_file, b"old").unwrap();
     age_tree(&old_chrome_file, 2 * 86400);
+    let old_chromium_file = tmp_root.join(".org.chromium.Chromium.old000");
+    fs::write(&old_chromium_file, b"old").unwrap();
+    age_tree(&old_chromium_file, 2 * 86400);
 
-    let held_profile = tmp_root.join("appbook-chrome-held");
+    let held_profile = tmp_root.join("appbook-chrome-1000002");
     fs::create_dir_all(&held_profile).unwrap();
     fs::write(held_profile.join("open-file"), b"held").unwrap();
     age_tree(&held_profile, 2 * 86400);
     let _held_open = fs::File::open(held_profile.join("open-file")).unwrap();
 
-    let linked = tmp_root.join("appbook-chrome-linked");
+    let linked = tmp_root.join("appbook-chrome-1000003");
     symlink(&held_profile, &linked).unwrap();
 
-    let fresh_profile = tmp_root.join("appbook-chrome-fresh");
+    let fresh_profile = tmp_root.join("appbook-chrome-1000004");
     fs::create_dir_all(&fresh_profile).unwrap();
+    fs::write(fresh_profile.join("young-file"), b"young").unwrap();
 
     let dry = run_dev(
         &main,
@@ -716,6 +870,13 @@ fn dev_clean_sweeps_old_browser_temp_and_keeps_held_entries() {
         !dry_out.contains(&format!("STALE temp-group {}", fresh_profile.display())),
         "fresh profile must not be stale:\n{dry_out}"
     );
+    assert!(
+        dry_out.contains(&format!(
+            "KEEP {} 1 young appbook browser/temp entry younger than 86400s",
+            tmp_root.display()
+        )),
+        "missing young browser/temp KEEP group:\n{dry_out}"
+    );
     assert!(old_profile.exists());
     assert!(old_chrome_file.exists());
 
@@ -735,8 +896,12 @@ fn dev_clean_sweeps_old_browser_temp_and_keeps_held_entries() {
     );
     assert!(!old_profile.exists(), "old browser profile was not removed");
     assert!(
-        !old_chrome_file.exists(),
-        "old browser temp file was not removed"
+        old_chrome_file.exists(),
+        "a browser temp file without the appbook prefix must not be swept"
+    );
+    assert!(
+        old_chromium_file.exists(),
+        "a Chromium temp file without the appbook prefix must not be swept"
     );
     assert!(held_profile.exists(), "held browser profile must survive");
     assert!(linked.exists(), "symlinked entry must survive");
@@ -761,12 +926,32 @@ fn dev_clean_sweeps_idle_shared_targets_and_keeps_held_targets() {
     fs::write(held.join("debug/open.o"), b"held").unwrap();
     age_tree(&held, 8 * 86400);
     let _held_build = KillOnDrop(
-        Command::new("sleep")
-            .arg("60")
+        Command::new("/bin/sh")
+            .arg0("cargo")
+            .args(["-c", "sleep 60; :"])
             .env("CARGO_TARGET_DIR", &held)
             .current_dir(&main)
             .spawn()
             .expect("failed to spawn fake shared-target build"),
+    );
+
+    let held_args = shared.join("wt-held-args");
+    fs::create_dir_all(held_args.join("debug")).unwrap();
+    fs::write(held_args.join("debug/arg.o"), b"held").unwrap();
+    age_tree(&held_args, 8 * 86400);
+    let _held_args_build = KillOnDrop(
+        Command::new("/bin/sh")
+            .arg0("cargo")
+            .args([
+                "-c",
+                "sleep 60",
+                "cargo",
+                "--target-dir",
+                held_args.to_str().unwrap(),
+            ])
+            .current_dir(&main)
+            .spawn()
+            .expect("failed to spawn fake argument shared-target build"),
     );
 
     let fresh = shared.join("wt-fresh");
@@ -797,8 +982,19 @@ fn dev_clean_sweeps_idle_shared_targets_and_keeps_held_targets() {
         )),
         "missing held shared target KEEP:\n{stdout}"
     );
+    assert!(
+        stdout.contains(&format!(
+            "KEEP {} shared cargo target held by process",
+            held_args.display()
+        )),
+        "missing argument-held shared target KEEP:\n{stdout}"
+    );
     assert!(!idle.exists(), "idle shared target was not removed");
     assert!(held.exists(), "held shared target must survive");
+    assert!(
+        held_args.exists(),
+        "argument-held shared target must survive"
+    );
     assert!(fresh.exists(), "fresh shared target must survive");
 }
 
@@ -851,9 +1047,13 @@ fn dev_clean_sweeps_gate_tmp_by_liveness_and_keeps_unreadable_git() {
     let gate = home.join("gate-tmp");
     fs::create_dir_all(&gate).unwrap();
 
-    let stale = gate.join("gate.stale00");
-    fs::create_dir_all(&stale).unwrap();
-    fs::write(stale.join("artifact"), b"stale").unwrap();
+    let original = gate.join("gate.original");
+    run_git(
+        &main,
+        &["worktree", "add", "--detach", original.to_str().unwrap()],
+    );
+    let stale = gate.join("gate.moved00");
+    fs::rename(&original, &stale).unwrap();
     age_tree(&stale, 2 * 86400);
 
     let held = gate.join("gate.held00");
@@ -876,13 +1076,14 @@ fn dev_clean_sweeps_gate_tmp_by_liveness_and_keeps_unreadable_git() {
     fs::write(dangling.join("artifact"), b"unknown").unwrap();
     age_tree(&dangling, 2 * 86400);
 
-    let out = run_dev(
+    let out = run_dev_with_env(
         &main,
         &stub_bin,
         &home,
         &chrome_cache,
         &lock_dir,
         &["clean", "--yes"],
+        &[("APPBOOK_GATE_TMP_MIN_AGE", "0")],
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -908,7 +1109,10 @@ fn dev_clean_sweeps_gate_tmp_by_liveness_and_keeps_unreadable_git() {
         )),
         "missing unreadable git KEEP:\n{stdout}"
     );
-    assert!(!stale.exists(), "stale gate temp entry was not removed");
+    assert!(
+        !stale.exists(),
+        "stale gate temp entry was not removed:\n{stdout}"
+    );
     assert!(held.exists(), "held gate temp entry must survive");
     assert!(dangling.exists(), "unverifiable git checkout must survive");
 }
@@ -940,10 +1144,123 @@ fn dev_clean_keeps_unowned_entries_in_the_legacy_gate_tmp_root() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(
-        stdout.contains(&format!("KEEP {} ownership unknown", unknown.display())),
+        stdout.contains(&format!("KEEP {} not provably ours", unknown.display())),
         "missing ownership KEEP:\n{stdout}"
     );
     assert!(unknown.exists(), "an unowned gate-tmp entry was removed");
+}
+
+#[test]
+fn dev_clean_sweeps_only_safe_appbook_cache_checkouts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let (origin, main) = init_test_repo(&root);
+    let (home, stub_bin, chrome_cache, lock_dir) = test_dirs(&root);
+    let cache = home.join(".cache");
+    fs::create_dir_all(&cache).unwrap();
+
+    let clone_cache = |name: &str| -> PathBuf {
+        let dest = cache.join(name);
+        run_git(
+            &root,
+            &["clone", origin.to_str().unwrap(), dest.to_str().unwrap()],
+        );
+        run_git(&dest, &["config", "user.email", "test@example.com"]);
+        run_git(&dest, &["config", "user.name", "Test User"]);
+        dest
+    };
+
+    let clean = clone_cache("appbook-accept");
+    let dirty = clone_cache("appbook-dirty");
+    fs::write(dirty.join("dirty.txt"), "dirty\n").unwrap();
+    let unpushed = clone_cache("appbook-unpushed");
+    fs::write(unpushed.join("unpushed.txt"), "unpushed\n").unwrap();
+    run_git(&unpushed, &["add", "unpushed.txt"]);
+    run_git(&unpushed, &["commit", "-m", "unpushed"]);
+    let stashed = clone_cache("appbook-stashed");
+    fs::write(stashed.join("src/thumbs.rs"), "changed\n").unwrap();
+    run_git(&stashed, &["stash", "push", "-m", "saved"]);
+    let held = clone_cache("appbook-held");
+    fs::write(held.join("held-open.txt"), "held\n").unwrap();
+    let _held_open = fs::File::open(held.join("held-open.txt")).unwrap();
+    let fresh = clone_cache("appbook-fresh");
+
+    let plain_dir = cache.join("appbook-ref");
+    fs::create_dir_all(&plain_dir).unwrap();
+    fs::write(plain_dir.join("note"), b"hand made").unwrap();
+    let plain_file = cache.join("appbook-notes.out");
+    fs::write(&plain_file, b"hand made log").unwrap();
+    let fresh_plain = cache.join("appbook-fresh-plain");
+    fs::create_dir_all(&fresh_plain).unwrap();
+    fs::write(fresh_plain.join("note"), b"still not ours").unwrap();
+
+    for path in [&clean, &dirty, &unpushed, &stashed, &held, &plain_dir] {
+        age_tree(path, 3 * 3600);
+    }
+    age_tree(&plain_file, 3 * 3600);
+
+    let out = run_dev(
+        &main,
+        &stub_bin,
+        &home,
+        &chrome_cache,
+        &lock_dir,
+        &["clean", "--yes"],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "clean failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains(&format!("STALE cache-item {} ", clean.display())),
+        "missing clean cache checkout plan:\n{stdout}"
+    );
+    for (path, reason) in [
+        (&dirty, "uncommitted work"),
+        (&unpushed, "unpushed work"),
+        (&stashed, "stashed work"),
+        (&plain_dir, "not provably ours"),
+    ] {
+        assert!(
+            stdout.contains(&format!("KEEP {} {}", path.display(), reason)),
+            "missing {reason} KEEP for {}:\n{stdout}",
+            path.display()
+        );
+    }
+    assert!(
+        stdout.contains(&format!("KEEP {} not provably ours", plain_file.display())),
+        "missing plain-file KEEP:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("KEEP {} not provably ours", fresh_plain.display())),
+        "missing fresh plain-entry KEEP:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "KEEP {} cache entry held by process",
+            held.display()
+        )),
+        "missing held cache KEEP:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains(&format!("STALE cache-item {} ", fresh.display())),
+        "fresh cache checkout must not be planned:\n{stdout}"
+    );
+    assert!(!clean.exists(), "safe cache checkout was not removed");
+    for path in [
+        &dirty,
+        &unpushed,
+        &stashed,
+        &held,
+        &fresh,
+        &plain_dir,
+        &fresh_plain,
+    ] {
+        assert!(path.exists(), "{} was removed", path.display());
+    }
+    assert!(plain_file.exists(), "plain cache file was removed");
 }
 
 #[test]
@@ -977,9 +1294,7 @@ fn dev_clean_prunes_stale_remote_tracking_refs() {
         String::from_utf8_lossy(&dry.stderr)
     );
     assert!(
-        dry_out.contains(
-            "STALE remote-refs origin — 1 remote-tracking refs no longer exist on origin"
-        ),
+        dry_out.contains("STALE remote-ref origin/gone-upstream — no longer exists on origin"),
         "missing remote ref plan:\n{dry_out}"
     );
 
@@ -1047,9 +1362,20 @@ fn dev_clean_stops_old_ghost_processes_and_keeps_live_agents() {
         ])
         .spawn()
         .unwrap();
+    let term_tree = worktrees.join("dv-term");
+    fs::create_dir_all(&term_tree).unwrap();
+    let term_child = Command::new("/bin/sh")
+        .args(["-c", "trap '' TERM; while :; do sleep 1; done"])
+        .current_dir(&term_tree)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let _term_guard = KillOnDrop(term_child);
     let _live_guard = KillOnDrop(live_child);
     fs::remove_dir_all(&gone_tree).unwrap();
     fs::remove_dir_all(&live_tree).unwrap();
+    fs::remove_dir_all(&term_tree).unwrap();
 
     let recent = run_dev(
         &main,
@@ -1094,6 +1420,17 @@ fn dev_clean_stops_old_ghost_processes_and_keeps_live_agents() {
         apply_out.contains("live agent dv-live"),
         "missing live-agent process KEEP:\n{apply_out}"
     );
+    assert!(
+        apply_out.contains(&format!(
+            "KEEP process {} recheck: did not exit after TERM",
+            _term_guard.0.id()
+        )),
+        "TERM-only cleanup escalated or hid the survivor:\n{apply_out}"
+    );
+    assert!(
+        pid_alive(_term_guard.0.id()),
+        "a process ignoring TERM was killed anyway"
+    );
 
     for child in [&mut gone_child, &mut argv_child] {
         for _ in 0..30 {
@@ -1111,6 +1448,134 @@ fn dev_clean_stops_old_ghost_processes_and_keeps_live_agents() {
     assert!(
         pid_alive(_live_guard.0.id()),
         "live agent process was stopped"
+    );
+}
+
+#[test]
+fn dev_clean_failed_inventory_tools_keep_dependents() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let (_origin, main) = init_test_repo(&root);
+    let (home, stub_bin, chrome_cache, lock_dir) = test_dirs(&root);
+    let wt = root.join("wt-inventory");
+    run_git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-inventory",
+            wt.to_str().unwrap(),
+        ],
+    );
+    write_executable(&stub_bin.join("gh"), "#!/bin/sh\nexit 1\n");
+    write_executable(&stub_bin.join("agent-fleet"), "#!/bin/sh\nexit 1\n");
+
+    let out = run_dev(
+        &main,
+        &stub_bin,
+        &home,
+        &chrome_cache,
+        &lock_dir,
+        &["clean", "--yes"],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "clean failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains("KEEP merged-pull-request lookup unknown"),
+        "missing gh failure KEEP:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("KEEP {} live agents unknown", wt.display())),
+        "missing agent-fleet failure KEEP:\n{stdout}"
+    );
+    assert!(
+        wt.exists(),
+        "worktree removed while agent state was unknown"
+    );
+}
+
+#[test]
+fn dev_clean_failed_ps_and_fetch_keep_merge_dependents() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let (_origin, main) = init_test_repo(&root);
+    let (home, stub_bin, chrome_cache, lock_dir) = test_dirs(&root);
+    let wt = root.join("wt-fetch-unknown");
+    run_git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-fetch-unknown",
+            wt.to_str().unwrap(),
+        ],
+    );
+    write_executable(&stub_bin.join("ps"), "#!/bin/sh\nexit 1\n");
+    let out = run_dev(
+        &main,
+        &stub_bin,
+        &home,
+        &chrome_cache,
+        &lock_dir,
+        &["clean", "--yes"],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "clean failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains(&format!("KEEP {} process table unreadable", wt.display())),
+        "missing ps failure KEEP:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("process table unreadable"),
+        "dead-lock cleanup acted while ps failed:\n{stdout}"
+    );
+    assert!(wt.exists(), "worktree removed while processes were unknown");
+
+    fs::remove_file(stub_bin.join("ps")).unwrap();
+    run_git(
+        &main,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            root.join("missing-origin.git").to_str().unwrap(),
+        ],
+    );
+    let out = run_dev(
+        &main,
+        &stub_bin,
+        &home,
+        &chrome_cache,
+        &lock_dir,
+        &["clean", "--yes"],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "clean failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains(&format!("KEEP {} merge status unknown", wt.display())),
+        "missing fetch failure KEEP:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("KEEP remote-tracking refs fetch failed"),
+        "remote refs were pruned while fetch failed:\n{stdout}"
+    );
+    assert!(
+        wt.exists(),
+        "worktree removed while merge state was unknown"
     );
 }
 
