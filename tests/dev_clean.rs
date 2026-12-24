@@ -2313,3 +2313,452 @@ fn dev_clean_child_reading_stdin_does_not_swallow_remaining_plan() {
         "all 4 planned actions must run even when a child reads stdin:\n{stdout}"
     );
 }
+
+#[test]
+fn dev_clean_refuses_non_appbook_or_missing_origin_outside_test_root() {
+    let sb = CleanSandbox::new();
+    // Stub `id` so `real_user_home` is empty; HOME remains sandboxed in `sb.home` even when
+    // APPBOOK_CLEAN_TEST_ROOT is unset, keeping the test safe and offline.
+    sb.write_stub("id", "#!/bin/sh\nexit 1\n");
+
+    make_cargo_target(&sb.main.join("target"), 8_192);
+    run_git(&sb.main, &["branch", "br-merged-origin-guard"]);
+
+    // 1. Origin slug `someone/other` -> REFUSED (exit 2) for both plan and --yes without test root.
+    let other_origin = sb.root.join("someone/other.git");
+    fs::create_dir_all(&other_origin).unwrap();
+    run_git(&other_origin, &["init", "--bare", "-b", "main"]);
+    run_git(
+        &sb.main,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            other_origin.to_str().unwrap(),
+        ],
+    );
+    run_git(&sb.main, &["push", "-u", "origin", "main"]);
+
+    for args in [&["clean"][..], &["clean", "--yes"][..]] {
+        let out = sb.run_in(&sb.main, args, &[], &["APPBOOK_CLEAN_TEST_ROOT"]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "non-appbook origin must exit 2 for {args:?}:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("REFUSED ") && stdout.contains("not an */appbook repository"),
+            "non-appbook origin must print REFUSED with reason:\n{stdout}"
+        );
+        assert!(!stdout.contains("STALE ") && !stdout.contains("REMOVED "));
+        assert!(sb.main.join("target").exists());
+        assert!(branch_exists(&sb.main, "br-merged-origin-guard"));
+    }
+
+    // 2. Origin ending in `my-appbook` (not `/appbook`) -> also REFUSED.
+    let almost_origin = sb.root.join("someone/my-appbook.git");
+    fs::create_dir_all(&almost_origin).unwrap();
+    run_git(&almost_origin, &["init", "--bare", "-b", "main"]);
+    run_git(
+        &sb.main,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            almost_origin.to_str().unwrap(),
+        ],
+    );
+    let out_almost = sb.run_in(&sb.main, &["clean"], &[], &["APPBOOK_CLEAN_TEST_ROOT"]);
+    assert_eq!(out_almost.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out_almost.stdout).contains("REFUSED "));
+
+    // 3. Missing origin remote -> REFUSED (exit 2) for both plan and --yes.
+    run_git(&sb.main, &["remote", "remove", "origin"]);
+    for args in [&["clean"][..], &["clean", "--yes"][..]] {
+        let out = sb.run_in(&sb.main, args, &[], &["APPBOOK_CLEAN_TEST_ROOT"]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "missing origin must exit 2 for {args:?}:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("REFUSED ")
+                && stdout.contains("origin remote is missing or unreadable"),
+            "missing origin must print REFUSED with reason:\n{stdout}"
+        );
+        assert!(sb.main.join("target").exists());
+        assert!(branch_exists(&sb.main, "br-merged-origin-guard"));
+    }
+
+    // 4. Valid APPBOOK_CLEAN_TEST_ROOT lifts the origin slug requirement.
+    run_git(
+        &sb.main,
+        &["remote", "add", "origin", other_origin.to_str().unwrap()],
+    );
+    let out_sandbox = sb.run(&["clean"]);
+    let stdout_sandbox = String::from_utf8_lossy(&out_sandbox.stdout);
+    assert!(
+        out_sandbox.status.success(),
+        "valid APPBOOK_CLEAN_TEST_ROOT must lift origin guard:\n{stdout_sandbox}"
+    );
+    assert!(!stdout_sandbox.contains("REFUSED "));
+
+    // 5. An */appbook origin passes without APPBOOK_CLEAN_TEST_ROOT (dry run only).
+    let appbook_origin = sb.root.join("org/appbook.git");
+    fs::create_dir_all(&appbook_origin).unwrap();
+    run_git(&appbook_origin, &["init", "--bare", "-b", "main"]);
+    run_git(
+        &sb.main,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            appbook_origin.to_str().unwrap(),
+        ],
+    );
+    run_git(&sb.main, &["push", "-u", "origin", "main"]);
+    let out_ok = sb.run_in(&sb.main, &["clean"], &[], &["APPBOOK_CLEAN_TEST_ROOT"]);
+    let stdout_ok = String::from_utf8_lossy(&out_ok.stdout);
+    assert!(
+        out_ok.status.success(),
+        "*/appbook origin must be allowed:\n{stdout_ok}"
+    );
+    assert!(!stdout_ok.contains("REFUSED "));
+}
+
+#[test]
+fn dev_clean_remote_ref_apply_deletes_only_planned_refs_and_keeps_tags() {
+    let sb = CleanSandbox::new();
+
+    // Create three remote-tracking refs:
+    // - origin/gone-planned: deleted on origin before plan -> should be removed by apply.
+    // - origin/gone-unplanned: deleted on origin AFTER plan, before apply -> must NOT be removed.
+    // - origin/returned: deleted on origin before plan, recreated before apply -> must be KEPT.
+    for name in ["gone-planned", "gone-unplanned", "returned"] {
+        run_git(&sb.main, &["checkout", "-b", name]);
+        fs::write(sb.main.join(format!("{name}.txt")), format!("{name}\n")).unwrap();
+        run_git(&sb.main, &["add", &format!("{name}.txt")]);
+        run_git(&sb.main, &["commit", "-m", name]);
+        run_git(&sb.main, &["push", "-u", "origin", name]);
+        run_git(&sb.main, &["checkout", "main"]);
+        run_git(&sb.main, &["branch", "-D", name]);
+    }
+    let returned_sha = run_git(&sb.origin, &["rev-parse", "refs/heads/returned"]);
+    run_git(&sb.origin, &["branch", "-D", "gone-planned"]);
+    run_git(&sb.origin, &["branch", "-D", "returned"]);
+
+    // Local tag pointing at a commit held by nothing else + aggressive prune config.
+    run_git(&sb.main, &["checkout", "-b", "tag-only-commit"]);
+    fs::write(sb.main.join("tagged.txt"), "precious\n").unwrap();
+    run_git(&sb.main, &["add", "tagged.txt"]);
+    run_git(&sb.main, &["commit", "-m", "tagged commit"]);
+    run_git(&sb.main, &["tag", "v-local-only"]);
+    run_git(&sb.main, &["checkout", "main"]);
+    run_git(&sb.main, &["branch", "-D", "tag-only-commit"]);
+
+    run_git(&sb.main, &["config", "fetch.pruneTags", "true"]);
+    run_git(&sb.main, &["config", "remote.origin.pruneTags", "true"]);
+    run_git(&sb.main, &["config", "fetch.prune", "true"]);
+
+    let ref_exists = |full_ref: &str| {
+        Command::new("git")
+            .current_dir(&sb.main)
+            .args(["show-ref", "--verify", "--quiet", full_ref])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+
+    // Dry run must leave tags and all remote-tracking refs intact even with fetch.prune*=true.
+    let dry = sb.run(&["clean"]);
+    let dry_out = String::from_utf8_lossy(&dry.stdout);
+    assert!(dry.status.success(), "dry failed:\n{dry_out}");
+    assert!(dry_out.contains("STALE remote-ref origin/gone-planned"));
+    assert!(dry_out.contains("STALE remote-ref origin/returned"));
+    assert!(!dry_out.contains("STALE remote-ref origin/gone-unplanned"));
+    assert!(ref_exists("refs/tags/v-local-only"));
+    assert!(ref_exists("refs/remotes/origin/gone-planned"));
+    assert!(ref_exists("refs/remotes/origin/gone-unplanned"));
+    assert!(ref_exists("refs/remotes/origin/returned"));
+
+    // Wrap git so that between plan's probe and apply's probe:
+    // - `gone-unplanned` disappears on origin (must NOT be deleted since it was not planned)
+    // - `returned` reappears on origin (must be KEPT on recheck)
+    let real_git = String::from_utf8_lossy(
+        &Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    let sentinel = sb.root.join("probe-seen");
+    sb.write_stub(
+        "git",
+        &format!(
+            "#!/bin/sh\ncase \" $* \" in\n  *\" remote prune origin --dry-run \"*)\n    if [ -f \"{sentinel}\" ]; then\n      {real_git} -C \"{origin}\" branch -D gone-unplanned >/dev/null 2>&1 || true\n      {real_git} -C \"{origin}\" branch returned {returned_sha} >/dev/null 2>&1 || true\n    else\n      : > \"{sentinel}\"\n    fi\n    ;;\nesac\nexec {real_git} \"$@\"\n",
+            sentinel = sentinel.display(),
+            origin = sb.origin.display(),
+        ),
+    );
+
+    let out = sb.run(&["clean", "--yes"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "apply failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("REMOVED remote-ref origin/gone-planned (0 B)"));
+    assert!(
+        stdout.contains("KEEP remote-ref origin/returned recheck: upstream ref returned"),
+        "returned remote ref must be kept on recheck:\n{stdout}"
+    );
+    assert!(!ref_exists("refs/remotes/origin/gone-planned"));
+    assert!(
+        ref_exists("refs/remotes/origin/gone-unplanned"),
+        "unplanned remote-tracking ref must not be deleted by apply"
+    );
+    assert!(
+        ref_exists("refs/remotes/origin/returned"),
+        "returned remote-tracking ref must remain"
+    );
+    assert!(
+        ref_exists("refs/tags/v-local-only"),
+        "local tag must NEVER be pruned even with fetch.pruneTags=true"
+    );
+}
+
+#[test]
+fn dev_clean_shared_targets_skip_any_git_checkout_up_to_cache_root() {
+    let sb = CleanSandbox::new();
+    let cache = sb.dot_cache();
+    fs::create_dir_all(&cache).unwrap();
+
+    // 1. Separate clone at ~/.cache/appbook-target-fix (not a registered worktree of sb.main)
+    //    with a 9-day-old target/ containing a user note.
+    let cache_clone = cache.join("appbook-target-fix");
+    run_git(
+        &sb.root,
+        &[
+            "clone",
+            sb.origin.to_str().unwrap(),
+            cache_clone.to_str().unwrap(),
+        ],
+    );
+    make_cargo_target(&cache_clone.join("target"), 8_192);
+    fs::write(cache_clone.join("target/debug/note.txt"), b"keep my note").unwrap();
+    age_tree(&cache_clone.join("target"), 9 * 86400);
+
+    // 2. Non-git base containing a worktree-style checkout (`.git` file) with a 9-day-old target/.
+    let nested_base = cache.join("appbook-target-parent");
+    let other_wt = nested_base.join("other-wt");
+    fs::create_dir_all(&other_wt).unwrap();
+    fs::write(
+        other_wt.join(".git"),
+        "gitdir: /nonexistent/worktrees/other\n",
+    )
+    .unwrap();
+    make_cargo_target(&other_wt.join("target"), 8_192);
+    fs::write(other_wt.join("target/debug/keep.txt"), b"keep").unwrap();
+    age_tree(&other_wt.join("target"), 9 * 86400);
+
+    // 3. Fixed base ~/.cache/appbook/target where parent ~/.cache/appbook has a `.git` folder.
+    let appbook_parent = cache.join("appbook");
+    fs::create_dir_all(appbook_parent.join(".git")).unwrap();
+    make_cargo_target(&appbook_parent.join("target"), 8_192);
+    age_tree(&appbook_parent.join("target"), 9 * 86400);
+
+    let out = sb.run(&["clean", "--yes"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(
+        stdout.contains(&format!(
+            "KEEP {} inside a git checkout",
+            cache_clone.display()
+        )),
+        "cache clone base must be skipped with 'inside a git checkout':\n{stdout}"
+    );
+    assert!(stdout.contains(&format!(
+        "LEAVE {} — appbook cache entry",
+        cache_clone.display()
+    )));
+    assert!(
+        stdout.contains(&format!(
+            "KEEP {} inside a git checkout",
+            other_wt.display()
+        )),
+        "nested .git-file checkout must be skipped with 'inside a git checkout':\n{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "KEEP {}/target inside a git checkout",
+            appbook_parent.display()
+        )),
+        "base whose parent under cache has .git must be skipped:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("STALE shared-target "),
+        "no target inside any git checkout may be planned as shared-target:\n{stdout}"
+    );
+    assert!(cache_clone.join("target/debug/note.txt").exists());
+    assert!(other_wt.join("target/debug/keep.txt").exists());
+    assert!(appbook_parent.join("target").exists());
+}
+
+#[test]
+fn dev_clean_retire_folder_gone_with_nonzero_exit_and_retire_deleting_branch() {
+    // Subcase A: retire removes the folder, then fails with exit 1 and prints a last line.
+    let sb_a = CleanSandbox::new();
+    let wt_a = sb_a.root.join("wt-hub-err");
+    run_git(
+        &sb_a.main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-hub-err",
+            wt_a.to_str().unwrap(),
+        ],
+    );
+    let main_a = sb_a.main.display();
+    sb_a.write_stub(
+        "agent-fleet",
+        &format!(
+            "#!/bin/sh\ncase \"${{1:-}}\" in\n  ps) printf 'AGENT STATE\\n' ;;\n  retire)\n    git -C \"{main_a}\" worktree remove \"$3\"\n    printf 'hub unreachable\\n' >&2\n    exit 1\n    ;;\nesac\n"
+        ),
+    );
+
+    let out_a = sb_a.run(&["clean", "--yes"]);
+    let stdout_a = String::from_utf8_lossy(&out_a.stdout);
+    assert!(out_a.status.success(), "subcase A failed:\n{stdout_a}");
+    assert!(
+        stdout_a.contains(&format!("REMOVED worktree {} (", wt_a.display()))
+            && stdout_a.contains("retire said: hub unreachable"),
+        "gone folder with non-zero retire must be REMOVED with 'retire said:':\n{stdout_a}"
+    );
+    assert!(!stdout_a.contains(&format!("KEEP worktree {}", wt_a.display())));
+    assert!(stdout_a.contains("REMOVED branch wt-hub-err (0 B)"));
+    assert!(stdout_a.contains("Freed: 2/2 actions"));
+    assert!(
+        !stdout_a.contains("0 B (0 bytes)"),
+        "bytes of removed worktree must be counted:\n{stdout_a}"
+    );
+    assert!(!wt_a.exists() && !branch_exists(&sb_a.main, "wt-hub-err"));
+
+    // Subcase B: retire removes the worktree AND also deletes its branch.
+    let sb_b = CleanSandbox::new();
+    let wt_b = sb_b.root.join("wt-drops-branch");
+    run_git(
+        &sb_b.main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-drops-branch",
+            wt_b.to_str().unwrap(),
+        ],
+    );
+    let main_b = sb_b.main.display();
+    sb_b.write_stub(
+        "agent-fleet",
+        &format!(
+            "#!/bin/sh\ncase \"${{1:-}}\" in\n  ps) printf 'AGENT STATE\\n' ;;\n  retire)\n    git -C \"{main_b}\" worktree remove \"$3\"\n    git -C \"{main_b}\" branch -D wt-drops-branch >/dev/null 2>&1\n    ;;\nesac\n"
+        ),
+    );
+
+    let out_b = sb_b.run(&["clean", "--yes"]);
+    let stdout_b = String::from_utf8_lossy(&out_b.stdout);
+    assert!(out_b.status.success(), "subcase B failed:\n{stdout_b}");
+    assert!(stdout_b.contains(&format!("REMOVED worktree {} (", wt_b.display())));
+    assert!(
+        stdout_b.contains("REMOVED branch wt-drops-branch (0 B) — already removed with worktree"),
+        "planned branch deleted by retire in this run must count as done:\n{stdout_b}"
+    );
+    assert!(!stdout_b.contains("KEEP branch wt-drops-branch"));
+    assert!(
+        stdout_b.contains("Freed: 2/2 actions"),
+        "both worktree and branch must count as done:\n{stdout_b}"
+    );
+    assert!(!wt_b.exists() && !branch_exists(&sb_b.main, "wt-drops-branch"));
+}
+
+#[test]
+fn dev_clean_merge_proof_uses_full_refs_remotes_origin_main() {
+    let sb = CleanSandbox::new();
+
+    // Unmerged feature branch not on refs/remotes/origin/main.
+    run_git(&sb.main, &["checkout", "-b", "feat-unmerged"]);
+    fs::write(sb.main.join("feat.txt"), "unmerged work\n").unwrap();
+    run_git(&sb.main, &["add", "feat.txt"]);
+    run_git(&sb.main, &["commit", "-m", "unmerged feature"]);
+    let feat_sha = run_git(&sb.main, &["rev-parse", "HEAD"]);
+    run_git(&sb.main, &["checkout", "main"]);
+
+    // Second unmerged branch whose patch is cherry-picked onto a LOCAL branch named `origin/main`
+    // (never pushed to refs/remotes/origin/main).
+    run_git(&sb.main, &["checkout", "-b", "feat-cherry-spoof"]);
+    fs::write(sb.main.join("cherry_spoof.txt"), "spoof\n").unwrap();
+    run_git(&sb.main, &["add", "cherry_spoof.txt"]);
+    run_git(&sb.main, &["commit", "-m", "cherry spoof"]);
+    let spoof_sha = run_git(&sb.main, &["rev-parse", "HEAD"]);
+
+    // Create a local branch literally called `origin/main` containing both unmerged commits.
+    run_git(&sb.main, &["checkout", "-b", "origin/main", &feat_sha]);
+    run_git(&sb.main, &["cherry-pick", &spoof_sha]);
+    run_git(&sb.main, &["checkout", "main"]);
+
+    let out = sb.run(&["clean", "--yes"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(
+        stdout.contains("KEEP branch feat-unmerged unmerged"),
+        "local branch named origin/main must not fool merge-base:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("KEEP branch feat-cherry-spoof unmerged"),
+        "local branch named origin/main must not fool cherry/rev-list:\n{stdout}"
+    );
+    assert!(!stdout.contains("STALE branch feat-unmerged"));
+    assert!(!stdout.contains("STALE branch feat-cherry-spoof"));
+    assert!(branch_exists(&sb.main, "feat-unmerged"));
+    assert!(branch_exists(&sb.main, "feat-cherry-spoof"));
+
+    // Existence check: removing refs/remotes/origin/main while local refs/heads/origin/main
+    // remains must report `origin/main not found` (HAS_ORIGIN_MAIN=0).
+    let no_main_origin = sb.root.join("no-main-origin.git");
+    fs::create_dir_all(&no_main_origin).unwrap();
+    run_git(&no_main_origin, &["init", "--bare", "-b", "other"]);
+    run_git(
+        &sb.main,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            no_main_origin.to_str().unwrap(),
+        ],
+    );
+    run_git(&sb.main, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    let wt_check = sb.root.join("wt-no-origin-main");
+    run_git(
+        &sb.main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-no-origin-main",
+            wt_check.to_str().unwrap(),
+        ],
+    );
+    let out2 = sb.run(&["clean", "--yes"]);
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(out2.status.success(), "clean failed:\n{stdout2}");
+    assert!(
+        stdout2.contains(&format!("KEEP {} origin/main not found", wt_check.display())),
+        "local branch origin/main must not satisfy refs/remotes/origin/main existence check:\n{stdout2}"
+    );
+    assert!(wt_check.exists());
+}

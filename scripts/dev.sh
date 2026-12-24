@@ -7,7 +7,7 @@
 #                         3. target/ in every idle worktree and main checkout
 #                         4. old Chrome for Testing builds except the version pinned in src/thumbs.rs
 #                         5. stale appbook temp entries (24 h), shared cargo targets (7 d), dead locks
-#                         6. stale remote-tracking refs (`git fetch --prune origin` on apply only)
+#                         6. stale remote-tracking refs (`git branch -d -r` on apply only)
 #                         7. names (never deletes/stops) leftover processes, cache checkouts, gate-tmp entries
 #                         Prints every action, reason, bytes, and total. On a terminal it asks
 #                         before applying; --yes skips the question. Piped without --yes it removes nothing.
@@ -49,6 +49,20 @@ inside_registered_worktree() {
   while IFS= read -r irw_wt; do
     if [ -n "$irw_wt" ] && path_contains "$irw_wt" "$irw_p"; then return 0; fi
   done < "$SEEN_WTS"
+  return 1
+}
+
+inside_git_checkout_up_to() {
+  igc_cur=$(phys_path "$1")
+  igc_stop=$(phys_path "$2")
+  path_contains "$igc_stop" "$igc_cur" || return 1
+  while :; do
+    if [ -e "$igc_cur/.git" ] || [ -L "$igc_cur/.git" ]; then return 0; fi
+    [ "$igc_cur" = "$igc_stop" ] && break
+    igc_next=$(dirname "$igc_cur")
+    [ "$igc_next" = "$igc_cur" ] && break
+    igc_cur="$igc_next"
+  done
   return 1
 }
 
@@ -391,7 +405,7 @@ collect_git_snapshot() {
   FETCH_OK=0; FETCH_ERR=""; PRUNE_PROBE_OK=0
   if [ -n "$origin_url" ]; then
     fetch_err_file="$SNAP_DIR/fetch.err"
-    if bounded 30 git -C "$REPO_ROOT" fetch -q --no-prune origin </dev/null >/dev/null 2>"$fetch_err_file"; then
+    if bounded 30 git -C "$REPO_ROOT" -c fetch.pruneTags=false -c remote.origin.pruneTags=false -c fetch.prune=false fetch -q --no-prune origin </dev/null >/dev/null 2>"$fetch_err_file"; then
       FETCH_OK=1
     else
       FETCH_ERR=$(awk 'NF { print; exit }' "$fetch_err_file" 2>/dev/null || true)
@@ -401,7 +415,7 @@ collect_git_snapshot() {
       printf '%s\n' "$cs_probe" | awk '/\[would prune\]/ { print $NF }' > "$REMOTE_REFS_FILE"
     fi
   fi
-  if git -C "$REPO_ROOT" rev-parse --verify origin/main </dev/null >/dev/null 2>&1; then HAS_ORIGIN_MAIN=1; else HAS_ORIGIN_MAIN=0; fi
+  if git -C "$REPO_ROOT" rev-parse --verify refs/remotes/origin/main </dev/null >/dev/null 2>&1; then HAS_ORIGIN_MAIN=1; else HAS_ORIGIN_MAIN=0; fi
 
   collect_merged_prs "$PRS_FILE"
   refresh_worktrees
@@ -489,12 +503,12 @@ check_merged() {
   cm_tip="$1"; MERGE_REASON=""
   [ "$HAS_ORIGIN_MAIN" = "1" ] && [ "$FETCH_OK" = "1" ] && [ -n "$cm_tip" ] || return 1
   case "$cm_tip" in 0000000000000000000000000000000000000000) return 1 ;; esac
-  if git -C "$REPO_ROOT" merge-base --is-ancestor "$cm_tip" origin/main 2>/dev/null; then
+  if git -C "$REPO_ROOT" merge-base --is-ancestor "$cm_tip" refs/remotes/origin/main 2>/dev/null; then
     MERGE_REASON="tip is on origin/main"; return 0
   fi
-  if cm_merges=$(git -C "$REPO_ROOT" rev-list --merges "origin/main..$cm_tip" 2>/dev/null) \
+  if cm_merges=$(git -C "$REPO_ROOT" rev-list --merges "refs/remotes/origin/main..$cm_tip" 2>/dev/null) \
     && [ -z "$cm_merges" ] \
-    && cm_ch=$(git -C "$REPO_ROOT" cherry origin/main "$cm_tip" 2>/dev/null) \
+    && cm_ch=$(git -C "$REPO_ROOT" cherry refs/remotes/origin/main "$cm_tip" 2>/dev/null) \
     && [ -n "$cm_ch" ] && printf '%s\n' "$cm_ch" | grep -q '^-' && ! printf '%s\n' "$cm_ch" | grep -q '^+'; then
     MERGE_REASON="every commit is in origin/main"; return 0
   fi
@@ -644,6 +658,7 @@ judge_shared_target() {
   [ -e "$jst_p" ] || { set_keep "already gone"; return 1; }
   [ ! -L "$jst_p" ] || { set_keep "symlink"; return 1; }
   inside_registered_worktree "$jst_p" && { set_keep "inside registered worktree"; return 1; }
+  inside_git_checkout_up_to "$jst_p" "$(dot_cache_dir)" && { set_keep "inside a git checkout"; return 1; }
   is_cargo_target_dir "$jst_p" || { set_keep "not a cargo target directory"; return 1; }
   jst_m=$(newest_mtime "$jst_p"); [ "$jst_m" -gt 0 ] || { set_keep "age unreadable"; return 1; }
   jst_age=$(( $(date +%s) - jst_m ))
@@ -850,14 +865,17 @@ plan_shared_targets() {
   while IFS= read -r base; do
     [ -n "$base" ] && [ -d "$base" ] && [ ! -L "$base" ] || continue
     inside_registered_worktree "$base" && continue
+    if inside_git_checkout_up_to "$base" "$dc"; then printf 'KEEP %s inside a git checkout\n' "$base"; continue; fi
     if is_cargo_target_dir "$base"; then phys_path "$base" >> "$raw_sdirs"; continue; fi
     for c1 in "$base"/*; do
       [ -d "$c1" ] && [ ! -L "$c1" ] || continue
       inside_registered_worktree "$c1" && continue
+      if inside_git_checkout_up_to "$c1" "$dc"; then printf 'KEEP %s inside a git checkout\n' "$c1"; continue; fi
       if is_cargo_target_dir "$c1"; then phys_path "$c1" >> "$raw_sdirs"; continue; fi
       for c2 in "$c1"/*; do
         [ -d "$c2" ] && [ ! -L "$c2" ] || continue
         inside_registered_worktree "$c2" && continue
+        if inside_git_checkout_up_to "$c2" "$dc"; then printf 'KEEP %s inside a git checkout\n' "$c2"; continue; fi
         if is_cargo_target_dir "$c2"; then phys_path "$c2" >> "$raw_sdirs"; fi
       done
     done
@@ -956,7 +974,8 @@ recheck_keep() { printf 'KEEP %s %s recheck: %s\n' "$1" "$2" "$3"; }
 
 apply_plan() {
   collect_git_snapshot "$TMP_WORK/apply-state"
-  REFS_PRUNED=0; OK=0; FAIL=0; FREED_BYTES=0
+  RETIRED_WTS="$TMP_WORK/retired_wts.txt"; : > "$RETIRED_WTS"
+  OK=0; FAIL=0; FREED_BYTES=0
 
   exec 3< "$PLAN_FILE"
   while IFS="$US" read -r kind target extra bytes _ meta1 meta2 meta3 <&3; do
@@ -968,16 +987,20 @@ apply_plan() {
         if judge_worktree "$target" "$meta1" "$meta2"; then
           if command -v agent-fleet >/dev/null 2>&1; then
             wt_out_file="$TMP_WORK/retire.out"
-            if agent-fleet retire --worktree "$target" </dev/null >"$wt_out_file" 2>&1; then
-              if [ ! -e "$target" ]; then
-                OK=$((OK + 1)); FREED_BYTES=$(add_bytes "$FREED_BYTES" "$bytes")
+            wt_rc=0
+            agent-fleet retire --worktree "$target" </dev/null >"$wt_out_file" 2>&1 || wt_rc=$?
+            wt_last=$(awk 'NF { last = $0 } END { print last }' "$wt_out_file" 2>/dev/null || true)
+            if [ ! -e "$target" ]; then
+              OK=$((OK + 1)); FREED_BYTES=$(add_bytes "$FREED_BYTES" "$bytes")
+              printf '%s\n' "$extra" >> "$RETIRED_WTS"
+              if [ "$wt_rc" -eq 0 ]; then
                 printf 'REMOVED worktree %s (%s)\n' "$target" "$(fmt_bytes "$bytes")"
               else
-                wt_last=$(awk 'NF { last = $0 } END { print last }' "$wt_out_file" 2>/dev/null || true)
-                recheck_keep "$kind" "$target" "${wt_last:-retire exited 0 but folder still exists}"
+                printf 'REMOVED worktree %s (%s) — retire said: %s\n' "$target" "$(fmt_bytes "$bytes")" "${wt_last:-exit $wt_rc}"
               fi
+            elif [ "$wt_rc" -eq 0 ]; then
+              recheck_keep "$kind" "$target" "${wt_last:-retire exited 0 but folder still exists}"
             else
-              wt_last=$(awk 'NF { last = $0 } END { print last }' "$wt_out_file" 2>/dev/null || true)
               recheck_keep "$kind" "$target" "${wt_last:-retire refused}"
             fi
           else
@@ -997,6 +1020,8 @@ apply_plan() {
               *) FAIL=$((FAIL + 1)); printf 'FAILED branch %s\n' "$target" >&2 ;;
             esac
           fi
+        elif [ "$VERDICT_REASON" = "already gone" ] && [ -n "$extra" ] && grep -qxF "$extra" "$RETIRED_WTS" 2>/dev/null; then
+          OK=$((OK + 1)); printf 'REMOVED branch %s (0 B) — already removed with worktree\n' "$target"
         else recheck_keep "$kind" "$target" "$VERDICT_REASON"; fi
         ;;
       temp-group)
@@ -1018,16 +1043,16 @@ apply_plan() {
         ;;
       remote-ref)
         if [ "$FETCH_OK" != "1" ]; then recheck_keep "$kind" "$target" "fetch failed"
-        elif [ "$REFS_PRUNED" -eq 0 ]; then
-          if bounded 30 git -C "$REPO_ROOT" fetch -q --prune origin </dev/null 2>/dev/null; then
-            REFS_PRUNED=1
-            if ! git -C "$REPO_ROOT" show-ref --verify --quiet "refs/remotes/$target" </dev/null 2>/dev/null; then
-              OK=$((OK + 1)); printf 'REMOVED remote-ref %s (0 B)\n' "$target"
-            else recheck_keep "$kind" "$target" "upstream ref returned"; fi
-          else FAIL=$((FAIL + 1)); printf 'FAILED remote-ref %s\n' "$target" >&2; fi
+        elif [ "$PRUNE_PROBE_OK" != "1" ]; then recheck_keep "$kind" "$target" "origin unreachable"
         elif ! git -C "$REPO_ROOT" show-ref --verify --quiet "refs/remotes/$target" </dev/null 2>/dev/null; then
+          recheck_keep "$kind" "$target" "already gone"
+        elif ! grep -qxF "$target" "$REMOTE_REFS_FILE" 2>/dev/null; then
+          recheck_keep "$kind" "$target" "upstream ref returned"
+        elif git -C "$REPO_ROOT" branch -d -r "$target" </dev/null >/dev/null 2>&1; then
           OK=$((OK + 1)); printf 'REMOVED remote-ref %s (0 B)\n' "$target"
-        else recheck_keep "$kind" "$target" "upstream ref returned"; fi
+        else
+          FAIL=$((FAIL + 1)); printf 'FAILED remote-ref %s\n' "$target" >&2
+        fi
         ;;
       target|chrome|lock|shared-target)
         refresh_worktrees
@@ -1061,6 +1086,21 @@ cmd_clean() {
 
   REPO_ROOT=$(resolve_repo_root)
   check_sandbox_guard
+  origin_url=$(git -C "$REPO_ROOT" remote get-url origin </dev/null 2>/dev/null || true)
+  slug=$(url_slug "$origin_url")
+  if [ -z "$TEST_ROOT" ]; then
+    case "$slug" in
+      */appbook) ;;
+      *)
+        if [ -z "$origin_url" ]; then
+          refuse_clean "origin remote is missing or unreadable (expected */appbook)"
+        else
+          refuse_clean "origin remote ($origin_url) is not an */appbook repository"
+        fi
+        ;;
+    esac
+  fi
+
   tw_base=${TMPDIR:-/tmp}; [ "$tw_base" = "/" ] || tw_base=${tw_base%/}
   TMP_WORK=$(mktemp -d "${tw_base}/appbook-dev-clean.XXXXXX")
   TMP_WORK_PHYS=$(phys_path "$TMP_WORK")
@@ -1074,8 +1114,6 @@ cmd_clean() {
   : > "$PLAN_FILE"; : > "$STALE_WTS"; : > "$KEPT_WT_BRANCHES"; : > "$MISSING_WT_BRANCHES"; : > "$STALE_WT_BRANCHES"
   PLAN_COUNT=0; PLAN_BYTES=0
 
-  origin_url=$(git -C "$REPO_ROOT" remote get-url origin 2>/dev/null || true)
-  slug=$(url_slug "$origin_url")
   HERDR_DIR=$(worktrees_root)
 
   collect_snapshot "$TMP_WORK/plan-state"
