@@ -1436,14 +1436,6 @@ fn compare_html_is_short_redirect_stub_for_books_with_competitors() {
 fn store_sets_map_languages_to_countries_and_name_fallback_in_title() {
     let t = tmp();
     let dir = t.path();
-    for loc in [
-        "en", "en-GB", "en-AU", "en-001", "de", "de-CH", "german", "es-419", "pt-PT", "sv", "da",
-        "cs", "uk", "zh",
-    ] {
-        let p = dir.join("frames").join(loc);
-        fs::create_dir_all(&p).unwrap();
-        fs::write(p.join("01.jpg"), "").unwrap();
-    }
     let parse_sets = |yaml_text: &str| -> Vec<serde_json::Value> {
         let d = design_book(&yaml(yaml_text), dir);
         let marker = "<script type=\"application/json\" id=\"cmp-data\">";
@@ -1453,9 +1445,127 @@ fn store_sets_map_languages_to_countries_and_name_fallback_in_title() {
         v["sets"].as_array().unwrap().clone()
     };
 
-    // Matching countries present: each bare language maps to its own country without fallback note
-    let matched = parse_sets(
-        "app:\n  name: Demo\nmarket:\n  countries: [US, SE, DK, CZ, UA, CN]\n  locales: [en, sv, da, cs, uk, zh]\nparts:\n  store:\n    frames: frames/{locale}/*.jpg\ncompetitors:\n  - name: Rival\n    app_store_id: ''\n",
+    // Table test: (folder, locale, countries) -> (country, optional "beside XX" note)
+    // Covers every example across all four reviews.
+    type Case<'a> = (&'a str, &'a str, &'a [&'a str], &'a str, Option<&'a str>);
+    let cases: &[Case<'_>] = &[
+        // Review 1: language -> country mapping and primary-country fallback
+        (
+            "en",
+            "en",
+            &["US", "SE", "DK", "CZ", "UA", "CN"],
+            "us",
+            None,
+        ),
+        (
+            "sv",
+            "sv",
+            &["US", "SE", "DK", "CZ", "UA", "CN"],
+            "se",
+            None,
+        ),
+        (
+            "da",
+            "da",
+            &["US", "SE", "DK", "CZ", "UA", "CN"],
+            "dk",
+            None,
+        ),
+        (
+            "cs",
+            "cs",
+            &["US", "SE", "DK", "CZ", "UA", "CN"],
+            "cz",
+            None,
+        ),
+        (
+            "uk",
+            "uk",
+            &["US", "SE", "DK", "CZ", "UA", "CN"],
+            "ua",
+            None,
+        ),
+        (
+            "zh",
+            "zh",
+            &["US", "SE", "DK", "CZ", "UA", "CN"],
+            "cn",
+            None,
+        ),
+        ("sv", "sv", &["US", "DE"], "us", Some("beside US")),
+        // Review 2: missing named region carries "beside XX" even on language hit
+        ("de", "de", &["US", "GB", "DE"], "de", None),
+        (
+            "de-CH",
+            "de-CH",
+            &["US", "GB", "DE"],
+            "de",
+            Some("beside DE"),
+        ),
+        ("pt-PT", "pt-PT", &["US", "BR"], "br", Some("beside BR")),
+        ("de-CH", "de-CH", &["US", "CH"], "ch", None),
+        // Review 3: parts.store.dirs folder region, 3-digit regions, es-419 LatAm before ES
+        ("en-GB", "en", &["US", "GB", "ES", "MX"], "gb", None),
+        ("en-AU", "en", &["US", "ES"], "us", Some("beside US")),
+        ("german", "de", &["US", "GB", "DE"], "de", None),
+        ("es-419", "es-419", &["US", "GB", "ES", "MX"], "mx", None),
+        ("es-419", "es-419", &["US", "AR", "ES"], "ar", None),
+        ("es-419", "es-419", &["US", "ES"], "es", Some("beside ES")),
+        ("en-001", "en-001", &["US", "GB"], "us", Some("beside US")),
+        // Review 4: regional locale reusing bare language folder, en_GB, and nested folder paths
+        ("en", "en-GB", &["US", "GB"], "gb", None),
+        ("de", "de-CH", &["DE", "CH"], "ch", None),
+        ("pt", "pt-PT", &["BR", "PT"], "pt", None),
+        ("de", "de-CH", &["US", "DE"], "de", Some("beside DE")),
+        ("en_GB", "en", &["US", "GB"], "gb", None),
+        ("en-GB/iphone", "en", &["US", "GB"], "gb", None),
+        ("ios/en-GB/iphone", "en", &["US", "GB"], "gb", None),
+        ("en-US", "en-GB", &["US", "GB"], "us", None),
+        ("en-AU", "en-GB", &["US", "GB"], "gb", None),
+    ];
+
+    for &(folder, loc, ccs, want_cc, want_note) in cases {
+        let p = dir.join("frames").join(folder);
+        fs::create_dir_all(&p).unwrap();
+        fs::write(p.join("01.jpg"), "").unwrap();
+        let cc_list = ccs.join(", ");
+        let dirs_block = if folder == loc {
+            String::new()
+        } else {
+            format!("    dirs:\n      \"{loc}\": \"{folder}\"\n")
+        };
+        let yaml_text = format!(
+            "app:\n  name: Demo\nmarket:\n  countries: [{cc_list}]\n  locales: [\"{loc}\"]\nparts:\n  store:\n    frames: frames/{{locale}}/*.jpg\n{dirs_block}competitors:\n  - name: Rival\n    app_store_id: ''\n"
+        );
+        let sets = parse_sets(&yaml_text);
+        let set_id = format!("store-{}", loc.to_ascii_lowercase().replace('_', "-"));
+        let s = sets
+            .iter()
+            .find(|x| x["id"].as_str() == Some(set_id.as_str()))
+            .unwrap_or_else(|| {
+                panic!("missing set {set_id} for folder={folder} loc={loc}: {sets:?}")
+            });
+        assert_eq!(
+            s["cc"].as_str(),
+            Some(want_cc),
+            "folder={folder} loc={loc} ccs={ccs:?}: {s}"
+        );
+        let label = s["label"].as_str().unwrap();
+        match want_note {
+            Some(note) => assert!(
+                label.ends_with(&format!(" · {note}")),
+                "expected '{note}' in label for folder={folder} loc={loc} ccs={ccs:?}, got '{label}'"
+            ),
+            None => assert!(
+                !label.contains("beside"),
+                "unexpected fallback note for folder={folder} loc={loc} ccs={ccs:?}, got '{label}'"
+            ),
+        }
+    }
+
+    // Equal folder labels must never yield duplicate set titles: show the locale too
+    let dup_shared = parse_sets(
+        "app:\n  name: Demo\nmarket:\n  countries: [US, GB]\n  locales: [en, en-GB]\nparts:\n  store:\n    frames: frames/{locale}/*.jpg\n    dirs:\n      en-GB: en\ncompetitors:\n  - name: Rival\n    app_store_id: ''\n",
     );
     let find = |sets: &[serde_json::Value], id: &str| {
         sets.iter()
@@ -1463,112 +1573,31 @@ fn store_sets_map_languages_to_countries_and_name_fallback_in_title() {
             .unwrap_or_else(|| panic!("missing set {id}"))
             .clone()
     };
-    for (id, want_cc) in [
-        ("store-en", "us"),
-        ("store-sv", "se"),
-        ("store-da", "dk"),
-        ("store-cs", "cz"),
-        ("store-uk", "ua"),
-        ("store-zh", "cn"),
-    ] {
-        let s = find(&matched, id);
-        assert_eq!(s["cc"], serde_json::json!(want_cc), "{id}: {s}");
-        assert!(
-            !s["label"].as_str().unwrap().contains("beside"),
-            "{id} should not carry fallback label: {s}"
-        );
-    }
-
-    // No matching country in the book: falls back to primary country and names it in the title
-    let fallback = parse_sets(
-        "app:\n  name: Demo\nmarket:\n  countries: [US, DE]\n  locales: [en, sv]\nparts:\n  store:\n    frames: frames/{locale}/*.jpg\ncompetitors:\n  - name: Rival\n    app_store_id: ''\n",
-    );
-    let sv = find(&fallback, "store-sv");
-    assert_eq!(sv["cc"], serde_json::json!("us"));
+    let s_en = find(&dup_shared, "store-en");
+    let s_gb = find(&dup_shared, "store-en-gb");
+    assert_eq!(s_en["cc"], serde_json::json!("us"));
+    assert_eq!(s_gb["cc"], serde_json::json!("gb"));
+    assert_eq!(s_en["label"], serde_json::json!("Store · English (en)"));
     assert_eq!(
-        sv["label"],
-        serde_json::json!("Store · Svenska (sv) · beside US")
+        s_gb["label"],
+        serde_json::json!("Store · English (en) · en-GB")
     );
+    assert_ne!(s_en["label"], s_gb["label"]);
 
-    // A named region missing from the book is not a match even when the language hits another country
-    let de_ch_sets = parse_sets(
-        "app:\n  name: Demo\nmarket:\n  countries: [US, GB, DE]\n  locales: [en, de, de-CH]\nparts:\n  store:\n    frames: frames/{locale}/*.jpg\ncompetitors:\n  - name: Rival\n    app_store_id: ''\n",
+    let dup_both = parse_sets(
+        "app:\n  name: Demo\nmarket:\n  countries: [US, GB]\n  locales: [en-US, en-GB]\nparts:\n  store:\n    frames: frames/{locale}/*.jpg\n    dirs:\n      en-US: en\n      en-GB: en\ncompetitors:\n  - name: Rival\n    app_store_id: ''\n",
     );
-    let de = find(&de_ch_sets, "store-de");
-    assert_eq!(de["cc"], serde_json::json!("de"));
-    assert_eq!(de["label"], serde_json::json!("Store · Deutsch (de)"));
-    let de_ch = find(&de_ch_sets, "store-de-ch");
-    assert_eq!(de_ch["cc"], serde_json::json!("de"));
+    let s_us2 = find(&dup_both, "store-en-us");
+    let s_gb2 = find(&dup_both, "store-en-gb");
+    assert_eq!(s_us2["cc"], serde_json::json!("us"));
+    assert_eq!(s_gb2["cc"], serde_json::json!("gb"));
     assert_eq!(
-        de_ch["label"],
-        serde_json::json!("Store · Deutsch (de-CH) · beside DE")
+        s_us2["label"],
+        serde_json::json!("Store · English (en) · en-US")
     );
-
-    let pt_pt_sets = parse_sets(
-        "app:\n  name: Demo\nmarket:\n  countries: [US, BR]\n  locales: [en, pt-PT]\nparts:\n  store:\n    frames: frames/{locale}/*.jpg\ncompetitors:\n  - name: Rival\n    app_store_id: ''\n",
-    );
-    let pt_pt = find(&pt_pt_sets, "store-pt-pt");
-    assert_eq!(pt_pt["cc"], serde_json::json!("br"));
     assert_eq!(
-        pt_pt["label"],
-        serde_json::json!("Store · Português (pt-PT) · beside BR")
+        s_gb2["label"],
+        serde_json::json!("Store · English (en) · en-GB")
     );
-
-    // When the named region IS in the book, it is a direct match with no "beside" note
-    let ch_exact = parse_sets(
-        "app:\n  name: Demo\nmarket:\n  countries: [US, CH]\n  locales: [de-CH]\nparts:\n  store:\n    frames: frames/{locale}/*.jpg\ncompetitors:\n  - name: Rival\n    app_store_id: ''\n",
-    );
-    let de_ch_exact = find(&ch_exact, "store-de-ch");
-    assert_eq!(de_ch_exact["cc"], serde_json::json!("ch"));
-    assert_eq!(
-        de_ch_exact["label"],
-        serde_json::json!("Store · Deutsch (de-CH)")
-    );
-
-    // parts.store.dirs folder resolves country first (en -> en-GB gives GB, en -> en-AU notes beside US,
-    // non-locale folder like de -> german falls back to locale de); es-419 matches LatAm before ES.
-    let dirs_and_419 = parse_sets(
-        "app:\n  name: Demo\nmarket:\n  countries: [US, GB, DE, ES, MX]\n  locales: [en, de, es-419, en-001]\nparts:\n  store:\n    frames: frames/{locale}/*.jpg\n    dirs:\n      en: en-GB\n      de: german\ncompetitors:\n  - name: Rival\n    app_store_id: ''\n",
-    );
-    let en_gb = find(&dirs_and_419, "store-en");
-    assert_eq!(en_gb["cc"], serde_json::json!("gb"));
-    assert_eq!(en_gb["label"], serde_json::json!("Store · English (en-GB)"));
-
-    let de_dir = find(&dirs_and_419, "store-de");
-    assert_eq!(de_dir["cc"], serde_json::json!("de"));
-    assert_eq!(
-        de_dir["label"],
-        serde_json::json!("Store · Deutsch (german)")
-    );
-
-    let es_419_latam = find(&dirs_and_419, "store-es-419");
-    assert_eq!(es_419_latam["cc"], serde_json::json!("mx"));
-    assert_eq!(
-        es_419_latam["label"],
-        serde_json::json!("Store · Español (es-419)")
-    );
-
-    let en_001 = find(&dirs_and_419, "store-en-001");
-    assert_eq!(en_001["cc"], serde_json::json!("us"));
-    assert_eq!(
-        en_001["label"],
-        serde_json::json!("Store · English (en-001) · beside US")
-    );
-
-    // es-419 with only ES (no LatAm country) carries "beside ES"; dir en-AU carries "beside US"
-    let es_419_fallback = parse_sets(
-        "app:\n  name: Demo\nmarket:\n  countries: [US, ES]\n  locales: [en, es-419]\nparts:\n  store:\n    frames: frames/{locale}/*.jpg\n    dirs:\n      en: en-AU\ncompetitors:\n  - name: Rival\n    app_store_id: ''\n",
-    );
-    let es_419_es = find(&es_419_fallback, "store-es-419");
-    assert_eq!(es_419_es["cc"], serde_json::json!("es"));
-    assert_eq!(
-        es_419_es["label"],
-        serde_json::json!("Store · Español (es-419) · beside ES")
-    );
-    let en_au = find(&es_419_fallback, "store-en");
-    assert_eq!(en_au["cc"], serde_json::json!("us"));
-    assert_eq!(
-        en_au["label"],
-        serde_json::json!("Store · English (en-AU) · beside US")
-    );
+    assert_ne!(s_us2["label"], s_gb2["label"]);
 }

@@ -573,32 +573,60 @@ struct PanelSet {
     frames: Vec<MockFrame>,
 }
 
-fn resolve_locale_country(loc: &str, ccs: &[String]) -> Option<(String, bool)> {
-    let low = loc.to_ascii_lowercase();
-    let has = |code: &str| ccs.iter().find(|c| c.eq_ignore_ascii_case(code)).cloned();
-    let mut named_region = false;
-    if let Some((_, sub)) = low.split_once('-') {
-        let region = sub.rsplit('-').next().unwrap_or(sub);
-        if region.len() == 2 && region.bytes().all(|b| b.is_ascii_alphabetic()) {
-            named_region = true;
-            if let Some(hit) = has(region) {
-                return Some((hit, true));
-            }
-        } else if region.len() == 3 && region.bytes().all(|b| b.is_ascii_digit()) {
-            named_region = true;
-            if region == "419" {
-                for cand in ["mx", "ar", "co", "cl", "pe"] {
-                    if let Some(hit) = has(cand) {
-                        return Some((hit, true));
-                    }
-                }
-            }
+fn extract_locale_tag(raw: &str) -> Option<String> {
+    for seg in raw.split(['/', '\\']).filter(|s| !s.is_empty()) {
+        let norm = seg.to_ascii_lowercase().replace('_', "-");
+        let parts: Vec<&str> = norm.split('-').collect();
+        let lang = parts[0];
+        let lang_ok = (lang.len() == 2 && lang.bytes().all(|b| b.is_ascii_alphabetic()))
+            || lang == "fil"
+            || (parts.len() >= 2
+                && lang.len() == 3
+                && lang.bytes().all(|b| b.is_ascii_alphabetic()));
+        if !lang_ok {
+            continue;
+        }
+        let rest_ok = parts[1..].iter().all(|p| {
+            (p.len() == 2 && p.bytes().all(|b| b.is_ascii_alphabetic()))
+                || (p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit()))
+                || (p.len() == 4 && p.bytes().all(|b| b.is_ascii_alphabetic()))
+        });
+        if rest_ok {
+            return Some(norm);
         }
     }
-    let lang = low.split('-').next().unwrap_or(&low);
-    let preferred: &[&str] = if low.starts_with("zh-hant") {
+    None
+}
+
+fn locale_region(tag: &str) -> Option<&str> {
+    tag.split('-').skip(1).find(|p| {
+        (p.len() == 2 && p.bytes().all(|b| b.is_ascii_alphabetic()))
+            || (p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+fn match_region(region: &str, ccs: &[String]) -> Option<String> {
+    let has = |code: &str| ccs.iter().find(|c| c.eq_ignore_ascii_case(code)).cloned();
+    if region == "419" {
+        for cand in ["mx", "ar", "co", "cl", "pe"] {
+            if let Some(hit) = has(cand) {
+                return Some(hit);
+            }
+        }
+        None
+    } else if region.len() == 2 {
+        has(region)
+    } else {
+        None
+    }
+}
+
+fn match_language(tag: &str, ccs: &[String]) -> Option<String> {
+    let has = |code: &str| ccs.iter().find(|c| c.eq_ignore_ascii_case(code)).cloned();
+    let lang = tag.split('-').next().unwrap_or(tag);
+    let preferred: &[&str] = if tag.starts_with("zh-hant") {
         &["tw", "hk", "cn", "sg"]
-    } else if low.starts_with("zh-hans") {
+    } else if tag.starts_with("zh-hans") {
         &["cn", "sg", "tw", "hk"]
     } else {
         match lang {
@@ -649,20 +677,38 @@ fn resolve_locale_country(loc: &str, ccs: &[String]) -> Option<(String, bool)> {
     };
     for cand in preferred {
         if let Some(hit) = has(cand) {
-            return Some((hit, !named_region));
+            return Some(hit);
         }
     }
     None
 }
 
-fn country_for_locale(dir_tag: &str, loc: &str, ccs: &[String]) -> (String, bool) {
-    resolve_locale_country(dir_tag, ccs)
-        .or_else(|| {
-            (dir_tag != loc)
-                .then(|| resolve_locale_country(loc, ccs))
-                .flatten()
-        })
-        .unwrap_or_else(|| (ccs.first().cloned().unwrap_or_else(|| "us".into()), false))
+fn country_for_locale(folder: &str, loc: &str, ccs: &[String]) -> (String, bool) {
+    let dir_tag = extract_locale_tag(folder);
+    let loc_tag = extract_locale_tag(loc);
+    let dir_region = dir_tag.as_deref().and_then(locale_region);
+    let loc_region = loc_tag.as_deref().and_then(locale_region);
+
+    if let Some(r) = dir_region {
+        if let Some(hit) = match_region(r, ccs) {
+            return (hit, true);
+        }
+    }
+    if let Some(r) = loc_region {
+        if let Some(hit) = match_region(r, ccs) {
+            return (hit, true);
+        }
+    }
+    let any_named_region = dir_region.is_some() || loc_region.is_some();
+    for tag in [dir_tag.as_deref(), loc_tag.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(hit) = match_language(tag, ccs) {
+            return (hit, !any_named_region);
+        }
+    }
+    (ccs.first().cloned().unwrap_or_else(|| "us".into()), false)
 }
 
 fn competitor_store_screenshots(
@@ -3644,6 +3690,10 @@ fn store_part(
         };
         format!("{} ({}{})", locale_label(loc), dir_name(loc), suffix)
     };
+    let mut title_counts = BTreeMap::<String, usize>::new();
+    for loc in &locales {
+        *title_counts.entry(title(loc)).or_insert(0) += 1;
+    }
     let mut panel_sets = Vec::new();
     let mut secs = String::new();
     let flat_glob_re = regex::Regex::new(r"(?:^|[\\/])\*\.(jpe?g|png|webp)$").unwrap();
@@ -3695,10 +3745,17 @@ fn store_part(
         let cmp_btn = if allow_compare && !files.is_empty() {
             let set_id = format!("store-{}", slug(loc));
             let (cc, matched) = country_for_locale(&d, loc, &ccs);
-            let label = if matched {
-                format!("Store · {name}")
+            let panel_name = if title_counts.get(&name).copied().unwrap_or(0) > 1
+                && !d.eq_ignore_ascii_case(loc)
+            {
+                format!("{name} · {loc}")
             } else {
-                format!("Store · {name} · beside {}", cc.to_uppercase())
+                name.clone()
+            };
+            let label = if matched {
+                format!("Store · {panel_name}")
+            } else {
+                format!("Store · {panel_name} · beside {}", cc.to_uppercase())
             };
             panel_sets.push(PanelSet {
                 id: set_id.clone(),
