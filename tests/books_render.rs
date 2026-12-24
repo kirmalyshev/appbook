@@ -1520,6 +1520,10 @@ fn store_sets_map_languages_to_countries_and_name_fallback_in_title() {
         ("en_GB", "en", &["US", "GB"], "gb", None),
         ("en-GB/iphone", "en", &["US", "GB"], "gb", None),
         ("ios/en-GB/iphone", "en", &["US", "GB"], "gb", None),
+        ("en/en-GB", "en", &["US", "GB"], "gb", None),
+        ("ui/en-GB", "en", &["US", "GB"], "gb", None),
+        ("tv/en-GB", "en", &["US", "GB"], "gb", None),
+        ("my/de", "de", &["US", "MY", "DE"], "de", None),
         ("en-US", "en-GB", &["US", "GB"], "us", None),
         ("en-AU", "en-GB", &["US", "GB"], "gb", None),
     ];

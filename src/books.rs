@@ -573,29 +573,36 @@ struct PanelSet {
     frames: Vec<MockFrame>,
 }
 
-fn extract_locale_tag(raw: &str) -> Option<String> {
-    for seg in raw.split(['/', '\\']).filter(|s| !s.is_empty()) {
-        let norm = seg.to_ascii_lowercase().replace('_', "-");
-        let parts: Vec<&str> = norm.split('-').collect();
-        let lang = parts[0];
-        let lang_ok = (lang.len() == 2 && lang.bytes().all(|b| b.is_ascii_alphabetic()))
-            || lang == "fil"
-            || (parts.len() >= 2
-                && lang.len() == 3
-                && lang.bytes().all(|b| b.is_ascii_alphabetic()));
-        if !lang_ok {
-            continue;
-        }
-        let rest_ok = parts[1..].iter().all(|p| {
-            (p.len() == 2 && p.bytes().all(|b| b.is_ascii_alphabetic()))
-                || (p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit()))
-                || (p.len() == 4 && p.bytes().all(|b| b.is_ascii_alphabetic()))
-        });
-        if rest_ok {
-            return Some(norm);
-        }
+fn parse_locale_segment(seg: &str) -> Option<String> {
+    let norm = seg.to_ascii_lowercase().replace('_', "-");
+    let parts: Vec<&str> = norm.split('-').collect();
+    let lang = parts[0];
+    let lang_ok = (lang.len() == 2 && lang.bytes().all(|b| b.is_ascii_alphabetic()))
+        || lang == "fil"
+        || (parts.len() >= 2 && lang.len() == 3 && lang.bytes().all(|b| b.is_ascii_alphabetic()));
+    if !lang_ok {
+        return None;
     }
-    None
+    let rest_ok = parts[1..].iter().all(|p| {
+        (p.len() == 2 && p.bytes().all(|b| b.is_ascii_alphabetic()))
+            || (p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit()))
+            || (p.len() == 4 && p.bytes().all(|b| b.is_ascii_alphabetic()))
+    });
+    rest_ok.then_some(norm)
+}
+
+fn extract_folder_tag(folder: &str, loc_lang: Option<&str>) -> Option<String> {
+    let parsed: Vec<String> = folder
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .filter_map(parse_locale_segment)
+        .filter(|tag| loc_lang.is_none_or(|want| tag.split('-').next().unwrap_or(tag) == want))
+        .collect();
+    parsed
+        .iter()
+        .find(|t| locale_region(t).is_some())
+        .or_else(|| parsed.first())
+        .cloned()
 }
 
 fn locale_region(tag: &str) -> Option<&str> {
@@ -684,8 +691,9 @@ fn match_language(tag: &str, ccs: &[String]) -> Option<String> {
 }
 
 fn country_for_locale(folder: &str, loc: &str, ccs: &[String]) -> (String, bool) {
-    let dir_tag = extract_locale_tag(folder);
-    let loc_tag = extract_locale_tag(loc);
+    let loc_tag = parse_locale_segment(loc);
+    let loc_lang = loc_tag.as_deref().map(|t| t.split('-').next().unwrap_or(t));
+    let dir_tag = extract_folder_tag(folder, loc_lang);
     let dir_region = dir_tag.as_deref().and_then(locale_region);
     let loc_region = loc_tag.as_deref().and_then(locale_region);
 
