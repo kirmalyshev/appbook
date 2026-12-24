@@ -1,6 +1,8 @@
 base = "origin/main"
 ready = ".agent-fleet/ready.sh"
 brief = "brief.md"
+# Kirill, 24 Dec 2026: the load rule is off for now
+max_load_per_core = 1000.0
 
 [profiles.opus]
 kind = "claude"
