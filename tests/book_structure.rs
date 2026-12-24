@@ -757,6 +757,72 @@ fn no_part_is_wider_than_the_window() {
                 json!(true),
                 "the flow is whole and scrolls in its row"
             );
+
+            // At 390 px with Research open, the "At a glance" table scrolls inside .tbl-wrap
+            // while keeping every heading word unbroken on one line, and the page does not scroll.
+            br.rpc(
+                "Emulation.setDeviceMetricsOverride",
+                json!({ "width": 390, "height": 900, "deviceScaleFactor": 1, "mobile": false }),
+                Some(&page),
+            );
+            br.pick(&page, "part", "compare");
+            let tbl = br.eval(
+                &page,
+                r#"(() => {
+                    for (const det of document.querySelectorAll(".pc details.c")) det.open = true;
+                    const wrap = document.querySelector(".pc .tbl-wrap");
+                    const ths = [...wrap.querySelectorAll("th")];
+                    const broken = [];
+                    const singleWordWrapped = [];
+                    for (const th of ths) {
+                        const text = th.textContent.trim();
+                        const node = th.firstChild;
+                        if (!node || node.nodeType !== Node.TEXT_NODE) continue;
+                        const raw = node.textContent;
+                        for (const m of raw.matchAll(/\S+/g)) {
+                            const r = document.createRange();
+                            r.setStart(node, m.index);
+                            r.setEnd(node, m.index + m[0].length);
+                            if (r.getClientRects().length > 1) broken.push(m[0]);
+                        }
+                        if (!/\s/.test(text) && text.length) {
+                            const r = document.createRange();
+                            r.selectNodeContents(node);
+                            if (r.getClientRects().length > 1) singleWordWrapped.push(text);
+                        }
+                    }
+                    return {
+                        thCount: ths.length,
+                        broken,
+                        singleWordWrapped,
+                        wrapScrolls: wrap.scrollWidth > wrap.clientWidth,
+                        pageOver: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+                    };
+                })()"#,
+            );
+            assert!(
+                tbl["thCount"].as_u64().unwrap_or(0) >= 3,
+                "table headings: {tbl}"
+            );
+            assert_eq!(
+                tbl["broken"],
+                json!([]),
+                "no heading word may break mid-word: {tbl}"
+            );
+            assert_eq!(
+                tbl["singleWordWrapped"],
+                json!([]),
+                "single-word headings stay on one line: {tbl}"
+            );
+            assert_eq!(
+                tbl["wrapScrolls"],
+                json!(true),
+                ".tbl-wrap should scroll sideways at 390 px: {tbl}"
+            );
+            assert!(
+                tbl["pageOver"].as_i64().unwrap_or(1) <= 0,
+                "page must not scroll sideways: {tbl}"
+            );
         }
     }
 }
