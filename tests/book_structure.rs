@@ -715,6 +715,18 @@ fn no_part_is_wider_than_the_window() {
         "parts.mobile.flows",
         yaml(&format!("- title: A long way\n  boards: [{flow}]\n")),
     );
+    let long_url = format!("https://example.com/{}", "unbrokenpathsegment".repeat(6));
+    if let Some(first_comp) = s
+        .get_mut("competitors")
+        .and_then(Value::as_sequence_mut)
+        .and_then(|xs| xs.first_mut())
+        .and_then(Value::as_mapping_mut)
+    {
+        first_comp.insert(
+            Value::String("sources".into()),
+            yaml(&format!("- \"{long_url}\"\n")),
+        );
+    }
     build(&s, dir.path());
     let mut br = Browser::launch();
     for file in ["design.html", "compare.html"] {

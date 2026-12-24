@@ -707,6 +707,15 @@ fn country_for_locale(folder: &str, loc: &str, ccs: &[String]) -> (String, bool)
             return (hit, true);
         }
     }
+    if dir_tag.is_none() {
+        for seg in folder.split(['/', '\\']).filter(|s| !s.is_empty()) {
+            if seg.len() == 2 && seg.bytes().all(|b| b.is_ascii_alphabetic()) {
+                if let Some(hit) = match_region(&seg.to_ascii_lowercase(), ccs) {
+                    return (hit, true);
+                }
+            }
+        }
+    }
     let any_named_region = dir_region.is_some() || loc_region.is_some();
     for tag in [dir_tag.as_deref(), loc_tag.as_deref()]
         .into_iter()

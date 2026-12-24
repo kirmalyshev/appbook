@@ -1524,6 +1524,11 @@ fn store_sets_map_languages_to_countries_and_name_fallback_in_title() {
         ("ui/en-GB", "en", &["US", "GB"], "gb", None),
         ("tv/en-GB", "en", &["US", "GB"], "gb", None),
         ("my/de", "de", &["US", "MY", "DE"], "de", None),
+        ("gb", "en", &["US", "GB"], "gb", None),
+        ("au", "en", &["US", "AU"], "au", None),
+        ("mx", "es", &["ES", "MX"], "mx", None),
+        ("at", "de", &["DE", "AT"], "at", None),
+        ("gb/en", "en", &["US", "GB"], "us", None),
         ("en-US", "en-GB", &["US", "GB"], "us", None),
         ("en-AU", "en-GB", &["US", "GB"], "gb", None),
     ];
