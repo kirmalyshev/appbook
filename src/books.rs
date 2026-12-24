@@ -381,13 +381,23 @@ fn logical_key(dir: &Path, file: &Path, locales: &[String]) -> String {
     key
 }
 
-fn phone_board_file(file: &Path) -> bool {
-    let x = file.to_string_lossy().replace('\\', "/");
-    x.contains("/phone/")
-        || x.contains("/ios/")
-        || regex::Regex::new(r"(?:^|-)390|narrow")
-            .unwrap()
-            .is_match(&x.rsplit('/').next().unwrap_or("").to_lowercase())
+fn phone_board_file(dir: &Path, file: &Path) -> bool {
+    let foldered = relative_path(dir, file)
+        .split('/')
+        .any(|part| part == "phone" || part == "ios");
+    let stem = file
+        .file_stem()
+        .and_then(|x| x.to_str())
+        .unwrap_or_default()
+        .to_lowercase();
+    let named = stem.split(|c: char| !c.is_alphanumeric()).any(|part| {
+        part == "390"
+            || part == "narrow"
+            || part.strip_prefix("390x").is_some_and(|height| {
+                !height.is_empty() && height.chars().all(|c| c.is_ascii_digit())
+            })
+    });
+    foldered || named
 }
 
 /// The boards of one step: a glob or a list, bare or under `boards`.
@@ -419,7 +429,7 @@ pub fn boards(s: &Spec, dir: &Path) -> Vec<Board> {
         file: PathBuf,
         size: &str,
     ) {
-        let (w, h) = if size == "web" && !phone_board_file(&file) {
+        let (w, h) = if size == "web" && !phone_board_file(dir, &file) {
             WEB_SIZE
         } else {
             PHONE_SIZE
@@ -2353,7 +2363,7 @@ fn frame_fig(
     caption: Option<&str>,
     overlay: Option<&Path>,
 ) -> String {
-    let phone_target = phone_board_file(file);
+    let phone_target = phone_board_file(dir, file);
     let rw = if phone_target { 390 } else { w };
     let rh = if phone_target { 844 } else { h };
     let (rf, generated_rel, generated) = render_for(file, rw, renders, dir);
