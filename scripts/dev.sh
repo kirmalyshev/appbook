@@ -6,7 +6,7 @@
 #                         2. merged local branches no worktree uses (including squash-merged PRs)
 #                         3. target/ in every idle worktree (merged or not) and in main checkout
 #                         4. old Chrome for Testing builds except the version pinned in src/thumbs.rs
-#                         5. stale browser/temp entries, merge-gate leftovers, and shared cargo targets
+#                         5. stale browser/temp entries, merge-gate leftovers, cache checkouts, shared cargo targets
 #                         6. processes left running from a removed worktree
 #                         7. stale remote-tracking refs and locks whose holder PID is dead
 #                         Prints every action, reason, bytes, and total. On a terminal it asks
@@ -163,7 +163,7 @@ collect_proc_cwds() {
   raw="$TMP_WORK/raw_cwds.tsv"
   CWDS_OK=0
   : > "$raw"
-  if [ -d "/proc/$$" ]; then
+  if procfs_available; then
     find /proc -maxdepth 2 -name cwd -printf '%h\t%l\n' 2>/dev/null \
       | awk -F '\t' '$1 ~ /^\/proc\/[0-9]+$/ && $2 != "" { sub(/^\/proc\//, "", $1); sub(/ \(deleted\)$/, "", $2); printf "%s\t%s\n", $1, $2 }' \
       > "$raw" || true
@@ -184,7 +184,7 @@ collect_proc_cwds() {
       }
     ' > "$raw" || true
   fi
-  if [ -d "/proc/$$" ]; then
+  if procfs_available; then
     norm="$raw"
   else
     norm="$TMP_WORK/norm_cwds.tsv"
@@ -391,6 +391,10 @@ add_plan() {
   PLAN_BYTES=$(add_bytes "$PLAN_BYTES" "$4")
 }
 
+procfs_available() {
+  [ -z "${APPBOOK_CLEAN_NO_PROCFS:-}" ] && [ -d "/proc/$$" ]
+}
+
 pid_alive() {
   p="$1"
   if [ -r "/proc/$p/stat" ]; then
@@ -437,7 +441,7 @@ collect_cargo_target_envs() {
   out="$1"
   : > "$out"
   ENV_SCAN_OK=0
-  [ -d "/proc/$$" ] || return 0
+  procfs_available || return 0
   [ -r "/proc/$$/environ" ] && ENV_SCAN_OK=1
   for env_file in /proc/[0-9]*/environ; do
     [ -r "$env_file" ] || continue
@@ -527,7 +531,7 @@ collect_open_paths() {
   # Every path a process holds open, plus every cwd. Best-effort across procfs and lsof.
   out="$1"
   : > "$out"
-  if [ -d "/proc/$$" ]; then
+  if procfs_available; then
     find /proc -maxdepth 3 -path '/proc/[0-9]*/fd/*' -printf '%l\n' 2>/dev/null \
       | awk '/^\// { sub(/ \(deleted\)$/, ""); print }' > "$out"
     if [ ! -s "$out" ]; then
@@ -545,7 +549,7 @@ collect_open_paths() {
   fi
   if [ -s "$out" ]; then
     awk '!seen[$0]++' "$out" > "$out.dedup" && mv "$out.dedup" "$out"
-    if [ -d "/proc/$$" ] && [ "${CWDS_OK:-0}" != "1" ]; then
+    if procfs_available && [ "${CWDS_OK:-0}" != "1" ]; then
       return 1
     fi
     return 0

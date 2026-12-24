@@ -1452,6 +1452,47 @@ fn dev_clean_stops_old_ghost_processes_and_keeps_live_agents() {
 }
 
 #[test]
+fn dev_clean_failed_lsof_keeps_open_file_dependents() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let (_origin, main) = init_test_repo(&root);
+    let (home, stub_bin, chrome_cache, lock_dir) = test_dirs(&root);
+    let tmp_root = home.join("tmp-root");
+    let old_profile = tmp_root.join("appbook-chrome-1000009");
+    fs::create_dir_all(&old_profile).unwrap();
+    fs::write(old_profile.join("Local State"), b"old").unwrap();
+    age_tree(&old_profile, 2 * 86400);
+    write_executable(&stub_bin.join("lsof"), "#!/bin/sh\nexit 1\n");
+
+    let out = run_dev_with_env(
+        &main,
+        &stub_bin,
+        &home,
+        &chrome_cache,
+        &lock_dir,
+        &["clean", "--yes"],
+        &[("APPBOOK_CLEAN_NO_PROCFS", "1")],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "clean failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains(&format!(
+            "KEEP {} open files unreadable",
+            old_profile.display()
+        )),
+        "missing lsof failure KEEP:\n{stdout}"
+    );
+    assert!(
+        old_profile.exists(),
+        "browser temp entry removed while open files were unknown"
+    );
+}
+
+#[test]
 fn dev_clean_failed_inventory_tools_keep_dependents() {
     let tmp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(tmp.path()).unwrap();
