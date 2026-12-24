@@ -576,19 +576,23 @@ struct PanelSet {
 fn country_for_locale(loc: &str, ccs: &[String]) -> (String, bool) {
     let low = loc.to_ascii_lowercase();
     let has = |code: &str| ccs.iter().find(|c| c.eq_ignore_ascii_case(code)).cloned();
+    let mut named_region = false;
     if let Some((_, sub)) = low.split_once('-') {
         let region = sub.rsplit('-').next().unwrap_or(sub);
-        if region.len() == 2 {
+        if region.len() == 2 && region.bytes().all(|b| b.is_ascii_alphabetic()) {
+            named_region = true;
             if let Some(hit) = has(region) {
                 return (hit, true);
             }
         }
     }
     let lang = low.split('-').next().unwrap_or(&low);
-    let preferred: &[&str] = match low.as_str() {
-        "zh-hant" => &["tw", "hk", "cn", "sg"],
-        "zh-hans" => &["cn", "sg", "tw", "hk"],
-        _ => match lang {
+    let preferred: &[&str] = if low.starts_with("zh-hant") {
+        &["tw", "hk", "cn", "sg"]
+    } else if low.starts_with("zh-hans") {
+        &["cn", "sg", "tw", "hk"]
+    } else {
+        match lang {
             "en" => &["us", "gb", "au", "ca", "nz", "ie", "sg", "za"],
             "de" => &["de", "at", "ch"],
             "fr" => &["fr", "be", "ch", "ca"],
@@ -632,11 +636,11 @@ fn country_for_locale(loc: &str, ccs: &[String]) -> (String, bool) {
             "be" => &["by"],
             "kk" => &["kz"],
             _ => &[lang],
-        },
+        }
     };
     for cand in preferred {
         if let Some(hit) = has(cand) {
-            return (hit, true);
+            return (hit, !named_region);
         }
     }
     (ccs.first().cloned().unwrap_or_else(|| "us".into()), false)

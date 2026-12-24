@@ -1576,27 +1576,186 @@ fn compare_side_panel_review_fixes_anchor_order_focus_fallback_and_top_padding()
     );
     assert_eq!(f3, json!({ "tag": "BUTTON", "cmp": "us-plate-hero" }));
 
-    // 3. Browser check for Store locale fallback title ("Store · Svenska (sv) · beside US")
+    // Collapsed section: Collapse all -> ✕ and Close all focus the closed section's <summary>, never BODY
+    let collapsed_page = br.page(&format!("{design_url}#part=compare&cmp=de-coach-chat"));
+    br.rpc(
+        "Emulation.setDeviceMetricsOverride",
+        json!({ "width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": false }),
+        Some(&collapsed_page),
+    );
+    sleep(Duration::from_millis(150));
+    br.eval(
+        &collapsed_page,
+        r#"Array.from(document.querySelectorAll('.pc button')).find(b => b.textContent === 'Collapse all').click()"#,
+    );
+    br.eval(
+        &collapsed_page,
+        r#"document.querySelector('#cmpd .cw[data-set="de-coach-chat"] .cx').click()"#,
+    );
+    let f_collapsed_x = br.eval(
+        &collapsed_page,
+        r#"({ tag: document.activeElement?.tagName, containsBtn: !!document.activeElement?.closest("details")?.querySelector('button[data-cmp="de-coach-chat"]') })"#,
+    );
+    assert_eq!(
+        f_collapsed_x,
+        json!({ "tag": "SUMMARY", "containsBtn": true }),
+        "closing a set whose section is collapsed must focus its closed section summary"
+    );
+
+    // Same for Close all while collapsed
+    let collapsed_all_page = br.page(&format!("{design_url}#part=compare&cmp=de-coach-chat"));
+    br.rpc(
+        "Emulation.setDeviceMetricsOverride",
+        json!({ "width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": false }),
+        Some(&collapsed_all_page),
+    );
+    sleep(Duration::from_millis(150));
+    br.eval(
+        &collapsed_all_page,
+        r#"Array.from(document.querySelectorAll('.pc button')).find(b => b.textContent === 'Collapse all').click()"#,
+    );
+    br.eval(
+        &collapsed_all_page,
+        r#"document.querySelector('#cmpd .bar button[aria-label="Close compare panel"]').click()"#,
+    );
+    let f_collapsed_all = br.eval(
+        &collapsed_all_page,
+        r#"({ tag: document.activeElement?.tagName, containsBtn: !!document.activeElement?.closest("details")?.querySelector('button[data-cmp="de-coach-chat"]') })"#,
+    );
+    assert_eq!(
+        f_collapsed_all,
+        json!({ "tag": "SUMMARY", "containsBtn": true }),
+        "Close all when section is collapsed must focus its closed section summary"
+    );
+
+    // When the set's pane is hidden (another part active), focus falls back to the checked part radio
+    let hidden_pane_page = br.page(&format!("{design_url}#part=landing&cmp=de-coach-chat"));
+    br.rpc(
+        "Emulation.setDeviceMetricsOverride",
+        json!({ "width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": false }),
+        Some(&hidden_pane_page),
+    );
+    sleep(Duration::from_millis(150));
+    br.eval(
+        &hidden_pane_page,
+        r#"document.querySelector('#cmpd .cw[data-set="de-coach-chat"] .cx').click()"#,
+    );
+    let f_hidden_pane = br.eval(
+        &hidden_pane_page,
+        r#"({ tag: document.activeElement?.tagName, name: document.activeElement?.name, value: document.activeElement?.value })"#,
+    );
+    assert_eq!(
+        f_hidden_pane,
+        json!({ "tag": "INPUT", "name": "part", "value": "landing" }),
+        "closing a set from another part must focus the checked part radio"
+    );
+
+    // Width from link is preserved in smaller viewports and clamped only for display;
+    // explicit resize via key press or drag writes the new width.
+    let phone_w = br.page(&format!(
+        "{design_url}#part=compare&cmp=us-plate-hero&w=900"
+    ));
+    br.rpc(
+        "Emulation.setDeviceMetricsOverride",
+        json!({ "width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": true }),
+        Some(&phone_w),
+    );
+    br.rpc("Page.reload", json!({}), Some(&phone_w));
+    sleep(Duration::from_millis(300));
+    br.eval(
+        &phone_w,
+        r#"(() => { document.querySelector('#cmpd details.apps').open = true; document.querySelector('#cmpd details.apps input[value="nutrifaux"]').click(); })()"#,
+    );
+    let phone_check = br.eval(
+        &phone_w,
+        r#"({ iw: window.innerWidth, hash: location.hash })"#,
+    );
+    assert_eq!(phone_check["iw"], json!(390));
+    assert!(
+        phone_check["hash"].as_str().unwrap().contains("w=900"),
+        "phone viewport must not overwrite w=900: {phone_check}"
+    );
+
+    let narrow_w = br.page(&format!(
+        "{design_url}#part=compare&cmp=us-plate-hero&w=900"
+    ));
+    br.rpc(
+        "Emulation.setDeviceMetricsOverride",
+        json!({ "width": 1000, "height": 800, "deviceScaleFactor": 1, "mobile": false }),
+        Some(&narrow_w),
+    );
+    br.rpc("Page.reload", json!({}), Some(&narrow_w));
+    sleep(Duration::from_millis(300));
+    let narrow_state = br.eval(
+        &narrow_w,
+        r##"(() => {
+          const iw = window.innerWidth;
+          const displayed = Math.round(document.getElementById("cmpd").getBoundingClientRect().width);
+          document.querySelector('#cmpd details.apps input[value="nutrifaux"]').click();
+          const hashAfterHide = location.hash;
+          document.querySelector("#cmpd .edge").dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+          const hashAfterKey = location.hash;
+          const edge = document.querySelector("#cmpd .edge");
+          edge.dispatchEvent(new PointerEvent("pointerdown", { clientX: 252, clientY: 100, bubbles: true }));
+          dispatchEvent(new PointerEvent("pointermove", { clientX: 500, clientY: 100, bubbles: true }));
+          dispatchEvent(new PointerEvent("pointerup", { clientX: 500, clientY: 100, bubbles: true }));
+          const hashAfterDrag = location.hash;
+          return { iw, displayed, hashAfterHide, hashAfterKey, hashAfterDrag };
+        })()"##,
+    );
+    assert_eq!(narrow_state["iw"], json!(1000));
+    assert_eq!(narrow_state["displayed"], json!(780));
+    assert!(
+        narrow_state["hashAfterHide"]
+            .as_str()
+            .unwrap()
+            .contains("w=900"),
+        "narrow desktop hide must preserve link w=900: {narrow_state}"
+    );
+    assert!(
+        narrow_state["hashAfterKey"]
+            .as_str()
+            .unwrap()
+            .contains("w=748"),
+        "keyboard resize must write the new width (780 - 32 = 748): {narrow_state}"
+    );
+    assert!(
+        narrow_state["hashAfterDrag"]
+            .as_str()
+            .unwrap()
+            .contains("w=500"),
+        "drag resize must write the new width (1000 - 500 = 500): {narrow_state}"
+    );
+
+    // 3. Browser check for Store locale fallback title ("Store · Svenska (sv) · beside US" and "Store · Deutsch (de-CH) · beside DE")
     let dir2 = mk();
-    let sv_dir = dir2.path().join("store-frames/sv");
-    fs::create_dir_all(&sv_dir).unwrap();
-    fs::copy(
-        dir2.path().join("store-frames/en-US/01-home.jpg"),
-        sv_dir.join("01-home.jpg"),
-    )
-    .unwrap();
+    for loc in ["sv", "de-CH"] {
+        let loc_dir = dir2.path().join("store-frames").join(loc);
+        fs::create_dir_all(&loc_dir).unwrap();
+        fs::copy(
+            dir2.path().join("store-frames/en-US/01-home.jpg"),
+            loc_dir.join("01-home.jpg"),
+        )
+        .unwrap();
+    }
     let mut s2 = load(&dir2.path().join("appbook.yaml"));
-    set(&mut s2, "market.locales", yaml("[en, de, sv]\n"));
+    set(&mut s2, "market.locales", yaml("[en, de, sv, de-CH]\n"));
     build(&s2, dir2.path());
     let fb_page = br.page(&format!(
-        "file://{}#part=store&cmp=store-sv",
+        "file://{}#part=store&cmp=store-sv,store-de-ch",
         dir2.path().join("book/design.html").display()
     ));
-    let fb_title = br.eval(
+    let fb_titles = br.eval(
         &fb_page,
-        r##"document.querySelector('#cmpd .cw[data-set="store-sv"] .ch b')?.textContent"##,
+        r##"[...document.querySelectorAll('#cmpd .cw .ch b')].map(b => b.textContent)"##,
     );
-    assert_eq!(fb_title, json!("Store · Svenska (sv) · beside US"));
+    assert_eq!(
+        fb_titles,
+        json!([
+            "Store · Svenska (sv) · beside US",
+            "Store · Deutsch (de-CH) · beside DE"
+        ])
+    );
 }
 
 #[test]

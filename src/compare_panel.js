@@ -79,7 +79,7 @@
     const hide = unique(rawHide.filter(s => appMeta.has(s)));
     const rawW = p.get("w");
     const parsedW = rawW !== null && /^\d+$/.test(rawW) ? parseInt(rawW, 10) : null;
-    const w = parsedW !== null && parsedW >= MIN_W ? clampWidth(parsedW) : null;
+    const w = parsedW !== null && parsedW >= MIN_W ? parsedW : null;
     state = { cmp, order, hide, w };
     if (fromNavigation) phoneOpen = cmp.length > 0;
   };
@@ -121,11 +121,43 @@
     state.order = next;
   };
 
+  const inClosedDetails = node => {
+    let cur = node.parentElement;
+    while (cur) {
+      if (cur.tagName === "DETAILS" && !cur.open) {
+        const sum = cur.querySelector(":scope > summary");
+        if (!sum || !sum.contains(node)) return true;
+      }
+      cur = cur.parentElement;
+    }
+    return false;
+  };
+
+  const canTakeFocus = node => {
+    if (!node || inClosedDetails(node)) return false;
+    if (typeof node.checkVisibility === "function") {
+      return node.checkVisibility({ contentVisibilityAuto: true });
+    }
+    return node.offsetParent !== null;
+  };
+
+  const closedSectionSummary = node => {
+    let outermost = null;
+    let cur = node.parentElement;
+    while (cur) {
+      if (cur.tagName === "DETAILS" && !cur.open) outermost = cur;
+      cur = cur.parentElement;
+    }
+    const sum = outermost?.querySelector(":scope > summary") ?? null;
+    return canTakeFocus(sum) ? sum : null;
+  };
+
   const focusTriggerFor = setId => {
     const buttons = [...document.querySelectorAll("button.cmpb[data-cmp]")];
+    const matching = buttons.filter(b => resolveSetId(b.dataset.cmp) === setId);
     const target =
-      buttons.find(b => resolveSetId(b.dataset.cmp) === setId && b.offsetParent !== null) ||
-      buttons.find(b => b.offsetParent !== null) ||
+      matching.find(canTakeFocus) ||
+      matching.map(closedSectionSummary).find(Boolean) ||
       document.querySelector('input[name="part"]:checked');
     if (target) target.focus();
   };

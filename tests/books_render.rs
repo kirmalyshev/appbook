@@ -1436,7 +1436,7 @@ fn compare_html_is_short_redirect_stub_for_books_with_competitors() {
 fn store_sets_map_languages_to_countries_and_name_fallback_in_title() {
     let t = tmp();
     let dir = t.path();
-    for loc in ["en", "sv", "da", "cs", "uk", "zh"] {
+    for loc in ["en", "de", "de-CH", "pt-PT", "sv", "da", "cs", "uk", "zh"] {
         let p = dir.join("frames").join(loc);
         fs::create_dir_all(&p).unwrap();
         fs::write(p.join("01.jpg"), "").unwrap();
@@ -1485,5 +1485,40 @@ fn store_sets_map_languages_to_countries_and_name_fallback_in_title() {
     assert_eq!(
         sv["label"],
         serde_json::json!("Store · Svenska (sv) · beside US")
+    );
+
+    // A named region missing from the book is not a match even when the language hits another country
+    let de_ch_sets = parse_sets(
+        "app:\n  name: Demo\nmarket:\n  countries: [US, GB, DE]\n  locales: [en, de, de-CH]\nparts:\n  store:\n    frames: frames/{locale}/*.jpg\ncompetitors:\n  - name: Rival\n    app_store_id: ''\n",
+    );
+    let de = find(&de_ch_sets, "store-de");
+    assert_eq!(de["cc"], serde_json::json!("de"));
+    assert_eq!(de["label"], serde_json::json!("Store · Deutsch (de)"));
+    let de_ch = find(&de_ch_sets, "store-de-ch");
+    assert_eq!(de_ch["cc"], serde_json::json!("de"));
+    assert_eq!(
+        de_ch["label"],
+        serde_json::json!("Store · Deutsch (de-CH) · beside DE")
+    );
+
+    let pt_pt_sets = parse_sets(
+        "app:\n  name: Demo\nmarket:\n  countries: [US, BR]\n  locales: [en, pt-PT]\nparts:\n  store:\n    frames: frames/{locale}/*.jpg\ncompetitors:\n  - name: Rival\n    app_store_id: ''\n",
+    );
+    let pt_pt = find(&pt_pt_sets, "store-pt-pt");
+    assert_eq!(pt_pt["cc"], serde_json::json!("br"));
+    assert_eq!(
+        pt_pt["label"],
+        serde_json::json!("Store · Português (pt-PT) · beside BR")
+    );
+
+    // When the named region IS in the book, it is a direct match with no "beside" note
+    let ch_exact = parse_sets(
+        "app:\n  name: Demo\nmarket:\n  countries: [US, CH]\n  locales: [de-CH]\nparts:\n  store:\n    frames: frames/{locale}/*.jpg\ncompetitors:\n  - name: Rival\n    app_store_id: ''\n",
+    );
+    let de_ch_exact = find(&ch_exact, "store-de-ch");
+    assert_eq!(de_ch_exact["cc"], serde_json::json!("ch"));
+    assert_eq!(
+        de_ch_exact["label"],
+        serde_json::json!("Store · Deutsch (de-CH)")
     );
 }
