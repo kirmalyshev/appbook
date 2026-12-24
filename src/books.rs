@@ -6,10 +6,11 @@ use crate::spec::{
 use regex::Regex;
 use serde_norway::{Mapping, Value};
 use sha2::{Digest, Sha256};
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
@@ -215,6 +216,23 @@ struct BuildStats {
     board_reads: usize,
 }
 
+/// Path key compared by exact spelling (`OsStr`) rather than normalized `Path` components,
+/// so `"./a"`, `"a/"`, `"a//b"`, and `"boards/*/"` never alias `"a"`, `"a/b"`, or `"boards/*"`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ExactPath(OsString);
+
+impl ExactPath {
+    fn from_path(p: &Path) -> Self {
+        Self(p.as_os_str().to_os_string())
+    }
+}
+
+impl Borrow<OsStr> for ExactPath {
+    fn borrow(&self) -> &OsStr {
+        self.0.as_os_str()
+    }
+}
+
 type PathList = Rc<Vec<PathBuf>>;
 type StoreKey = (PathBuf, String, String);
 type BoardSays = (Option<String>, Option<String>);
@@ -226,32 +244,66 @@ fn last_part_has_wildcard(raw: &str) -> bool {
     last.chars().any(|c| matches!(c, '*' | '?' | '[' | ']'))
 }
 
-#[derive(Default)]
 struct BuildCache {
-    dir_cache: RefCell<HashMap<PathBuf, (PathBuf, bool)>>,
-    path_cache: RefCell<HashMap<PathBuf, PathBuf>>,
-    non_symlink_paths: RefCell<HashSet<PathBuf>>,
-    disk_cased_paths: RefCell<HashSet<PathBuf>>,
-    dir_entries: RefCell<HashMap<PathBuf, Option<Rc<Vec<DirEntryInfo>>>>>,
-    tree_cache: RefCell<HashMap<(PathBuf, bool), PathList>>,
-    images_cache: RefCell<HashMap<PathBuf, PathList>>,
-    scan_raw_cache: RefCell<HashMap<(PathBuf, bool, bool), PathList>>,
+    remember: bool,
+    dir_cache: RefCell<HashMap<ExactPath, (PathBuf, bool)>>,
+    path_cache: RefCell<HashMap<ExactPath, PathBuf>>,
+    non_symlink_paths: RefCell<HashSet<ExactPath>>,
+    disk_cased_paths: RefCell<HashSet<ExactPath>>,
+    dir_entries: RefCell<HashMap<ExactPath, Option<Rc<Vec<DirEntryInfo>>>>>,
+    tree_cache: RefCell<HashMap<(ExactPath, bool), PathList>>,
+    images_cache: RefCell<HashMap<ExactPath, PathList>>,
+    scan_raw_cache: RefCell<HashMap<(ExactPath, bool, bool), PathList>>,
+    // Component equality is right for StoreKey: store_dir(dir)/<slug>/<cc>/{meta,reviews}.json
+    // always ends in a fixed file name and caches parsed JSON (no paths or spelling-dependent output).
     meta_cache: RefCell<HashMap<StoreKey, Option<Rc<StoreMeta>>>>,
     reviews_cache: RefCell<HashMap<StoreKey, Option<Rc<Vec<Review>>>>>,
-    board_says_cache: RefCell<HashMap<(PathBuf, String), BoardSays>>,
-    is_file_cache: RefCell<HashMap<PathBuf, bool>>,
+    board_says_cache: RefCell<HashMap<(ExactPath, String), BoardSays>>,
+    is_file_cache: RefCell<HashMap<ExactPath, bool>>,
     names_cache: RefCell<Option<Rc<Names>>>,
     beside_cache: RefCell<Option<Rc<BesideMap>>>,
     stats: RefCell<BuildStats>,
 }
 
 impl BuildCache {
+    fn with_remember(remember: bool) -> Self {
+        Self {
+            remember,
+            dir_cache: RefCell::new(HashMap::new()),
+            path_cache: RefCell::new(HashMap::new()),
+            non_symlink_paths: RefCell::new(HashSet::new()),
+            disk_cased_paths: RefCell::new(HashSet::new()),
+            dir_entries: RefCell::new(HashMap::new()),
+            tree_cache: RefCell::new(HashMap::new()),
+            images_cache: RefCell::new(HashMap::new()),
+            scan_raw_cache: RefCell::new(HashMap::new()),
+            meta_cache: RefCell::new(HashMap::new()),
+            reviews_cache: RefCell::new(HashMap::new()),
+            board_says_cache: RefCell::new(HashMap::new()),
+            is_file_cache: RefCell::new(HashMap::new()),
+            names_cache: RefCell::new(None),
+            beside_cache: RefCell::new(None),
+            stats: RefCell::new(BuildStats::default()),
+        }
+    }
+
     fn new() -> Self {
-        Self::default()
+        Self::with_remember(true)
+    }
+
+    #[cfg(test)]
+    fn uncached() -> Self {
+        Self::with_remember(false)
     }
 
     fn canonicalish_dir(&self, path: &Path) -> (PathBuf, bool) {
-        if let Some(hit) = self.dir_cache.borrow().get(path) {
+        if !self.remember {
+            return match path.canonicalize() {
+                Ok(canon) => (canon, true),
+                Err(_) => (canonicalish(path), false),
+            };
+        }
+        if let Some(hit) = self.dir_cache.borrow().get(path.as_os_str()) {
             return hit.clone();
         }
         self.stats.borrow_mut().canonicalized_dirs += 1;
@@ -267,24 +319,27 @@ impl BuildCache {
         };
         self.dir_cache
             .borrow_mut()
-            .insert(path.to_path_buf(), result.clone());
+            .insert(ExactPath::from_path(path), result.clone());
         result
     }
 
     fn canonicalish_path(&self, path: &Path) -> PathBuf {
-        if let Some(hit) = self.path_cache.borrow().get(path) {
+        if !self.remember {
+            return canonicalish(path);
+        }
+        if let Some(hit) = self.path_cache.borrow().get(path.as_os_str()) {
             return hit.clone();
         }
-        if let Some((hit, _)) = self.dir_cache.borrow().get(path) {
+        if let Some((hit, _)) = self.dir_cache.borrow().get(path.as_os_str()) {
             return hit.clone();
         }
         let resolved = match (path.parent(), path.file_name()) {
             (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
                 let (canon_parent, parent_exists) = self.canonicalish_dir(parent);
                 let candidate = canon_parent.join(name);
-                if !parent_exists || self.non_symlink_paths.borrow().contains(path) {
+                if !parent_exists || self.non_symlink_paths.borrow().contains(path.as_os_str()) {
                     candidate
-                } else if self.disk_cased_paths.borrow().contains(path) {
+                } else if self.disk_cased_paths.borrow().contains(path.as_os_str()) {
                     self.stats.borrow_mut().symlink_checks += 1;
                     match fs::symlink_metadata(&candidate) {
                         Ok(meta) if meta.file_type().is_symlink() => {
@@ -295,18 +350,21 @@ impl BuildCache {
                     }
                 } else {
                     self.stats.borrow_mut().canonicalized_files += 1;
-                    candidate.canonicalize().unwrap_or(candidate)
+                    path.canonicalize().unwrap_or(candidate)
                 }
             }
             _ => canonicalish(path),
         };
         self.path_cache
             .borrow_mut()
-            .insert(path.to_path_buf(), resolved.clone());
+            .insert(ExactPath::from_path(path), resolved.clone());
         resolved
     }
 
     fn relative_path(&self, from_dir: &Path, to: &Path) -> String {
+        if !self.remember {
+            return relative_path(from_dir, to);
+        }
         let (from, _) = self.canonicalish_dir(from_dir);
         let to_c = self.canonicalish_path(to);
         relative_between(&from, &to_c)
@@ -321,16 +379,20 @@ impl BuildCache {
     }
 
     fn read_dir_cached(&self, abs: &Path) -> Option<Rc<Vec<DirEntryInfo>>> {
-        if let Some(hit) = self.dir_entries.borrow().get(abs) {
-            return hit.clone();
+        if self.remember {
+            if let Some(hit) = self.dir_entries.borrow().get(abs.as_os_str()) {
+                return hit.clone();
+            }
         }
         self.stats.borrow_mut().dir_reads += 1;
         let rd = match fs::read_dir(abs) {
             Ok(rd) => rd,
             Err(_) => {
-                self.dir_entries
-                    .borrow_mut()
-                    .insert(abs.to_path_buf(), None);
+                if self.remember {
+                    self.dir_entries
+                        .borrow_mut()
+                        .insert(ExactPath::from_path(abs), None);
+                }
                 return None;
             }
         };
@@ -342,11 +404,15 @@ impl BuildCache {
             let p = x.path();
             let (is_dir, is_file) = match x.file_type() {
                 Ok(ft) if ft.is_dir() => {
-                    non_symlinks.insert(p.clone());
+                    if self.remember {
+                        non_symlinks.insert(ExactPath::from_path(&p));
+                    }
                     (true, false)
                 }
                 Ok(ft) if ft.is_file() => {
-                    non_symlinks.insert(p.clone());
+                    if self.remember {
+                        non_symlinks.insert(ExactPath::from_path(&p));
+                    }
                     (false, true)
                 }
                 Ok(ft) if ft.is_symlink() => match p.metadata() {
@@ -366,14 +432,19 @@ impl BuildCache {
         }
         drop(non_symlinks);
         let rc = Rc::new(entries);
-        self.dir_entries
-            .borrow_mut()
-            .insert(abs.to_path_buf(), Some(rc.clone()));
+        if self.remember {
+            self.dir_entries
+                .borrow_mut()
+                .insert(ExactPath::from_path(abs), Some(rc.clone()));
+        }
         Some(rc)
     }
 
     fn tree(&self, abs: &Path, images_only: bool) -> Rc<Vec<PathBuf>> {
-        let key = (abs.to_path_buf(), images_only);
+        if !self.remember {
+            return Rc::new(tree(abs, images_only));
+        }
+        let key = (ExactPath::from_path(abs), images_only);
         if let Some(hit) = self.tree_cache.borrow().get(&key) {
             return hit.clone();
         }
@@ -398,7 +469,22 @@ impl BuildCache {
     }
 
     fn images(&self, abs: &Path) -> Rc<Vec<PathBuf>> {
-        if let Some(hit) = self.images_cache.borrow().get(abs) {
+        if !self.remember {
+            let mut out: Vec<PathBuf> = if abs.is_dir() {
+                fs::read_dir(abs)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|x| x.path())
+                    .filter(|p| p.is_file() && image_file(p))
+                    .collect()
+            } else {
+                vec![]
+            };
+            out.sort();
+            return Rc::new(out);
+        }
+        if let Some(hit) = self.images_cache.borrow().get(abs.as_os_str()) {
             return hit.clone();
         }
         let mut out = Vec::new();
@@ -413,7 +499,7 @@ impl BuildCache {
         let rc = Rc::new(out);
         self.images_cache
             .borrow_mut()
-            .insert(abs.to_path_buf(), rc.clone());
+            .insert(ExactPath::from_path(abs), rc.clone());
         rc
     }
 
@@ -422,9 +508,11 @@ impl BuildCache {
         let plain = !raw
             .chars()
             .any(|c| matches!(c, '*' | '?' | '{' | '}' | '[' | ']'));
-        let key = (abs.clone(), plain, images_only);
-        if let Some(hit) = self.scan_raw_cache.borrow().get(&key) {
-            return hit.clone();
+        let key = (ExactPath::from_path(&abs), plain, images_only);
+        if self.remember {
+            if let Some(hit) = self.scan_raw_cache.borrow().get(&key) {
+                return hit.clone();
+            }
         }
         let mut files = if plain && abs.is_dir() {
             (*self.tree(&abs, images_only)).clone()
@@ -436,7 +524,7 @@ impl BuildCache {
             let glob_files: Vec<PathBuf> = glob::glob(&pat)
                 .map(|xs| xs.flatten().collect())
                 .unwrap_or_default();
-            if last_part_has_wildcard(raw) {
+            if self.remember && last_part_has_wildcard(raw) {
                 let trimmed = raw.trim_end_matches(['/', '\\']);
                 let last = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
                 let starstar_root = (last == "**")
@@ -445,7 +533,7 @@ impl BuildCache {
                 let mut disk_cased = self.disk_cased_paths.borrow_mut();
                 for f in &glob_files {
                     if starstar_root.as_deref() != Some(f.as_path()) {
-                        disk_cased.insert(f.clone());
+                        disk_cased.insert(ExactPath::from_path(f));
                     }
                 }
             }
@@ -455,11 +543,16 @@ impl BuildCache {
             files.retain(|f| media_file(f));
         }
         let rc = Rc::new(files);
-        self.scan_raw_cache.borrow_mut().insert(key, rc.clone());
+        if self.remember {
+            self.scan_raw_cache.borrow_mut().insert(key, rc.clone());
+        }
         rc
     }
 
     fn scan_files(&self, dir: &Path, input: Option<&Value>, images_only: bool) -> Vec<PathBuf> {
+        if !self.remember {
+            return scan_files(dir, input, images_only);
+        }
         let mut out = Vec::<PathBuf>::new();
         for raw in listify(input) {
             if raw.trim().is_empty() || http_url(&raw) {
@@ -473,6 +566,9 @@ impl BuildCache {
     }
 
     fn store_meta(&self, dir: &Path, name: &str, cc: &str) -> Option<Rc<StoreMeta>> {
+        if !self.remember {
+            return store_meta(dir, name, cc).map(Rc::new);
+        }
         let key = (store_dir(dir), slug(name), cc.to_string());
         if let Some(hit) = self.meta_cache.borrow().get(&key) {
             return hit.clone();
@@ -494,6 +590,9 @@ impl BuildCache {
     }
 
     fn reviews(&self, dir: &Path, name: &str, cc: &str) -> Option<Rc<Vec<Review>>> {
+        if !self.remember {
+            return reviews(dir, name, cc).map(Rc::new);
+        }
         let key = (store_dir(dir), slug(name), cc.to_string());
         if let Some(hit) = self.reviews_cache.borrow().get(&key) {
             return hit.clone();
@@ -509,7 +608,10 @@ impl BuildCache {
     }
 
     fn board_says(&self, file: &Path, app: &str) -> (Option<String>, Option<String>) {
-        let key = (file.to_path_buf(), app.to_string());
+        if !self.remember {
+            return board_says(file, app);
+        }
+        let key = (ExactPath::from_path(file), app.to_string());
         if let Some(hit) = self.board_says_cache.borrow().get(&key) {
             return hit.clone();
         }
@@ -520,17 +622,23 @@ impl BuildCache {
     }
 
     fn is_file(&self, path: &Path) -> bool {
-        if let Some(&hit) = self.is_file_cache.borrow().get(path) {
+        if !self.remember {
+            return path.is_file();
+        }
+        if let Some(&hit) = self.is_file_cache.borrow().get(path.as_os_str()) {
             return hit;
         }
         let val = path.is_file();
         self.is_file_cache
             .borrow_mut()
-            .insert(path.to_path_buf(), val);
+            .insert(ExactPath::from_path(path), val);
         val
     }
 
     fn names(&self, s: &Spec, dir: &Path) -> Rc<Names> {
+        if !self.remember {
+            return Names::new(self, s, dir);
+        }
         if let Some(hit) = self.names_cache.borrow().as_ref() {
             return hit.clone();
         }
@@ -540,6 +648,9 @@ impl BuildCache {
     }
 
     fn beside(&self, s: &Spec, dir: &Path) -> Rc<HashMap<String, Vec<(PathBuf, String)>>> {
+        if !self.remember {
+            return Rc::new(beside_index(self, s, dir));
+        }
         if let Some(hit) = self.beside_cache.borrow().as_ref() {
             return hit.clone();
         }
@@ -3458,6 +3569,12 @@ fn section_boards(
                 ctx.scan_files(dir, Some(sc_shots), true),
                 names,
             ))
+        } else if !ctx.remember {
+            Rc::new(Captures::new(
+                ctx,
+                ctx.scan_files(dir, book.get(yaml_key("shots")), true),
+                names,
+            ))
         } else {
             default_renders
                 .get_or_insert_with(|| {
@@ -3471,6 +3588,9 @@ fn section_boards(
         };
         let now = if let Some(sc_now) = sc.get(yaml_key("now")) {
             let now_files = ctx.scan_files(dir, Some(sc_now), true);
+            Rc::new(capture_index(&now_files, &locales))
+        } else if !ctx.remember {
+            let now_files = ctx.scan_files(dir, book.get(yaml_key("now")), true);
             Rc::new(capture_index(&now_files, &locales))
         } else {
             default_now
@@ -5250,6 +5370,277 @@ parts:
                 assert_eq!(sym_ctx.relative_path(&from, p), relative_path(&from, p));
             }
             assert!(sym_ctx.stats.borrow().canonicalized_symlinks >= 1);
+
+            // Trailing slash on a file or file symlink must not alias the non-slashed spelling
+            let slashed_link = PathBuf::from(format!("{}/", file_link.display()));
+            assert_eq!(
+                sym_ctx.relative_path(&from, &slashed_link),
+                relative_path(&from, &slashed_link)
+            );
+            assert_eq!(
+                sym_ctx.relative_path(&from, &file_link),
+                relative_path(&from, &file_link)
+            );
+            let slashed_file = PathBuf::from(format!("{}/", regular.display()));
+            assert_eq!(sym_ctx.is_file(&regular), regular.is_file());
+            assert_eq!(sym_ctx.is_file(&slashed_file), slashed_file.is_file());
+            assert!(!sym_ctx.is_file(&slashed_file));
+            assert!(sym_ctx.is_file(&regular));
+        }
+    }
+
+    #[test]
+    fn glob_trailing_slash_does_not_poison_file_glob_in_either_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(
+            &root.join("boards/home.html"),
+            "<!doctype html><html><head><title>Home</title></head><body></body></html>",
+        );
+        write(
+            &root.join("boards/list.html"),
+            "<!doctype html><html><head><title>List</title></head><body></body></html>",
+        );
+
+        let slash_first = r#"
+app:
+  name: Demo
+market:
+  locales: [en]
+parts:
+  mobile:
+    sections:
+      - section: One
+        boards: "boards/*/"
+      - section: Two
+        boards: "boards/*"
+"#;
+        let files_first = r#"
+app:
+  name: Demo
+market:
+  locales: [en]
+parts:
+  mobile:
+    sections:
+      - section: Two
+        boards: "boards/*"
+      - section: One
+        boards: "boards/*/"
+"#;
+        for yaml in [slash_first, files_first] {
+            let spec: Spec = serde_norway::from_str(yaml).unwrap();
+            let cached = design_book_with_cache(&spec, root, &BuildCache::new());
+            let uncached = design_book_with_cache(&spec, root, &BuildCache::uncached());
+            assert_eq!(cached, uncached);
+            assert!(cached.contains("boards/home.html"));
+            assert!(cached.contains("boards/list.html"));
+        }
+    }
+
+    #[test]
+    fn dot_slash_landing_shots_do_not_change_store_data_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(&root.join("frames/en/01.jpg"), "f1");
+        write(&root.join("frames/en/02.jpg"), "f2");
+
+        let spec: Spec = serde_norway::from_str(
+            r#"
+app:
+  name: Demo
+market:
+  locales: [en]
+parts:
+  landing:
+    shots: "./frames/en"
+  store:
+    frames: "frames/{locale}"
+"#,
+        )
+        .unwrap();
+
+        let cached = design_book_with_cache(&spec, root, &BuildCache::new());
+        let uncached = design_book_with_cache(&spec, root, &BuildCache::uncached());
+        assert_eq!(cached, uncached);
+        assert!(
+            cached.contains("data-key=\"store-en/01.jpg\""),
+            "expected store-en/01.jpg data-key in Store pane"
+        );
+    }
+
+    #[test]
+    fn cached_build_matches_uncached_across_path_spellings_in_both_orders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        // Populate every part's files
+        write(&root.join("assets/icon.png"), "ic");
+        write(&root.join("assets/logo.png"), "lg");
+        write(&root.join("landing/home-1280.jpg"), "l1");
+        write(&root.join("landing/home-390.jpg"), "l2");
+        write(&root.join("frames/en/01.jpg"), "s1");
+        write(&root.join("frames/en/02.jpg"), "s2");
+        write(&root.join("play/feature.jpg"), "p1");
+        write(
+            &root.join("boards/sub/home.html"),
+            "<!doctype html><html><head><title>Home | Demo</title><meta name=\"description\" content=\"Main screen\"></head><body></body></html>",
+        );
+        write(
+            &root.join("boards/sub/list.html"),
+            "<!doctype html><html><head><title>List | Demo</title></head><body></body></html>",
+        );
+        write(&root.join("shots/sub/home-390.jpg"), "sh1");
+        write(&root.join("shots/sub/list-390.jpg"), "sh2");
+        write(&root.join("now/en-home-390.jpg"), "n1");
+        write(&root.join("desktop/hero.png"), "d1");
+        write(
+            &root.join("web/target.html"),
+            "<!doctype html><html><head><title>Web Target</title></head><body></body></html>",
+        );
+        write(&root.join("web/now-1280.jpg"), "wn1");
+        write(&root.join("web/shots/target-1280.jpg"), "ws1");
+        write(
+            &root.join("web/map.json"),
+            r#"[{"screen":"main","state":"Home","now":"now-1280.jpg","target":"target.html"}]"#,
+        );
+        write(&root.join("caps/rival/store/01.jpg"), "cs1");
+        write(&root.join("caps/rival/landing/home-1280.jpg"), "cl1");
+        write(&root.join("caps/rival/onboarding/01.jpg"), "co1");
+        write(&root.join("caps/rival/beside/home.jpg"), "cb1");
+        write(
+            &root.join("store/rival/us/meta.json"),
+            r#"{"id":"111111","name":"Rival","seller":"Rival Co","price":"Free","rating":4.6,"ratings":120,"screenshots":["01.jpg"]}"#,
+        );
+        write(&root.join("store/rival/us/01.jpg"), "st1");
+        write(&root.join("store/rival/us/reviews.json"), "[]");
+        write(&root.join("docs/spec.html"), "<html></html>");
+
+        let build_yaml = |swap: bool| {
+            // Every path family is spelled two ways across ./x, x/, x//y, and a/../a,
+            // and `swap` flips which spelling appears first in the YAML.
+            let pick = |x: &'static str, y: &'static str| if swap { (y, x) } else { (x, y) };
+            let (icon_a, icon_b) = pick("./assets/icon.png", "assets/../assets/icon.png");
+            let (logo_a, logo_b) = pick("./assets/logo.png", "assets//logo.png");
+            let (doc_a, doc_b) = pick("./docs/spec.html", "docs/../docs/spec.html");
+            let (frames_a, frames_b) = pick("./frames/en", "frames//en/");
+            let (store_frames_a, _) = pick("frames/{locale}", "frames/{locale}/");
+            let (land_a, land_b) = pick("./landing", "landing/../landing/");
+            let (boards_a, boards_b) = pick("boards/sub/", "boards//sub");
+            let (glob_a, glob_b) = pick("boards/*/", "boards/*");
+            let (board_home_a, board_home_b) =
+                pick("./boards/sub/home.html", "boards//sub/../sub/home.html");
+            let (shots_a, shots_b) = pick("./shots", "shots/");
+            let (now_a, now_b) = pick("now/", "./now");
+            let (web_map_a, _) = pick("./web/map.json", "web//map.json");
+            let (web_base_a, _) = pick("web/", "./web");
+            let (web_shots_a, _) = pick("web//shots", "web/shots/");
+            let (web_now_a, _) = pick("web/../web", "./web/");
+            let (web_target_a, web_target_b) = pick("./web/target.html", "web//target.html");
+            let (desk_a, desk_b) = pick("./desktop/hero.png", "desktop/../desktop/hero.png");
+            let (play_a, play_b) = pick("./play", "play/");
+            let (cap_store_a, cap_store_b) = pick("./caps/rival/store", "caps//rival/store/");
+            let (cap_land_a, _) = pick("caps/rival/../rival/landing", "./caps/rival/landing/");
+            let (cap_onb_a, _) = pick("caps/rival/onboarding/", "caps//rival/onboarding");
+            let (beside_a, beside_b) = pick("./caps/rival/beside", "caps/rival//beside/");
+            format!(
+                r#"
+app:
+  name: Demo
+  icon: "{icon_a}"
+  store:
+    sets:
+      - name: Set A
+        frames: "{frames_a}"
+      - name: Set B
+        frames: "{frames_b}"
+market:
+  countries: [US]
+  locales: [en]
+competitors:
+  - name: Rival
+    app_store_id: "111111"
+    captures:
+      store: "{cap_store_a}"
+      landing: "{cap_land_a}"
+      onboarding: "{cap_onb_a}"
+      product: "{cap_store_b}"
+      beside:
+        home: ["{beside_a}", "{beside_b}"]
+parts:
+  brand:
+    icons: ["{icon_a}", "{icon_b}", "{logo_a}", "{logo_b}"]
+  links:
+    - label: Spec A
+      href: "{doc_a}"
+    - label: Spec B
+      href: "{doc_b}"
+  landing:
+    shots: ["{land_a}", "{land_b}"]
+    assets: ["{logo_b}", "{logo_a}"]
+  mobile:
+    shots: "{shots_a}"
+    now: "{now_a}"
+    flows:
+      - title: Flow
+        boards: ["{board_home_a}", "{board_home_b}"]
+    sections:
+      - section: GlobA
+        boards: "{glob_a}"
+        shots: "{shots_b}"
+        now: "{now_b}"
+      - section: GlobB
+        boards: "{glob_b}"
+        shots: "{shots_a}"
+        now: "{now_a}"
+      - section: SubA
+        boards: "{boards_a}"
+        shots: "{shots_a}"
+        now: "{now_a}"
+        steps:
+          - title: Step One
+            boards: "{board_home_a}"
+      - section: SubB
+        boards: "{boards_b}"
+        shots: "{shots_b}"
+        now: "{now_b}"
+        steps:
+          - title: Step Two
+            boards: "{board_home_b}"
+  web:
+    map: "{web_map_a}"
+    base: "{web_base_a}"
+    shots: "{web_shots_a}"
+    now: "{web_now_a}"
+    sections:
+      - section: Main
+        screens: [main]
+        steps:
+          - title: Web Step
+            boards: "{web_target_a}"
+  desktop:
+    sections:
+      - section: DeskA
+        boards: ["{desk_a}", "{web_target_b}"]
+      - section: DeskB
+        boards: ["{desk_b}", "{web_target_a}"]
+  store:
+    frames: "{store_frames_a}"
+    play: ["{play_a}", "{play_b}"]
+  reference: {{}}
+"#
+            )
+        };
+
+        // Run both orders (A-then-B and B-then-A) and compare cached vs uncached byte-for-byte
+        for swap in [false, true] {
+            let spec: Spec = serde_norway::from_str(&build_yaml(swap)).unwrap();
+            let cached = design_book_with_cache(&spec, root, &BuildCache::new());
+            let uncached = design_book_with_cache(&spec, root, &BuildCache::uncached());
+            assert_eq!(
+                cached, uncached,
+                "cached build diverged from uncached build for swap={swap}"
+            );
         }
     }
 }
