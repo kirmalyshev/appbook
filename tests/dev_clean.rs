@@ -47,6 +47,16 @@ fn write_executable(path: &Path, body: &str) {
     fs::set_permissions(path, perms).unwrap();
 }
 
+fn make_cargo_target(dir: &Path, bytes: usize) {
+    fs::create_dir_all(dir.join("debug")).unwrap();
+    fs::write(
+        dir.join("CACHEDIR.TAG"),
+        b"Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .unwrap();
+    fs::write(dir.join("debug/build.bin"), vec![b'b'; bytes]).unwrap();
+}
+
 struct CleanSandbox {
     _tmp: tempfile::TempDir,
     root: PathBuf,
@@ -369,8 +379,7 @@ fn dev_clean_never_falls_back_to_script_repo_and_accepts_explicit_repo_root() {
     let non_git = sb.root.join("not-a-repo");
     fs::create_dir_all(&non_git).unwrap();
 
-    fs::create_dir_all(sb.main.join("target")).unwrap();
-    fs::write(sb.main.join("target/build.bin"), b"build").unwrap();
+    make_cargo_target(&sb.main.join("target"), 4_096);
 
     for args in [&["clean"][..], &["clean", "--yes"][..]] {
         let out = sb.run_in(&non_git, args, &[], &["APPBOOK_CLEAN_TEST_ROOT"]);
@@ -412,8 +421,7 @@ fn dev_clean_sandbox_guard_refuses_mismatched_roots_and_non_user_home() {
     let target = CleanSandbox::new();
     let other = CleanSandbox::new();
 
-    fs::create_dir_all(target.main.join("target")).unwrap();
-    fs::write(target.main.join("target/build.bin"), vec![b't'; 8_192]).unwrap();
+    make_cargo_target(&target.main.join("target"), 8_192);
     run_git(&target.main, &["branch", "br-merged-guard"]);
 
     let assert_refused = |label: &str, out: Output, expected_snippet: &str| {
@@ -492,8 +500,7 @@ fn dev_clean_sandbox_guard_refuses_mismatched_roots_and_non_user_home() {
         &target.main,
         &["worktree", "add", "--detach", cross_wt.to_str().unwrap()],
     );
-    fs::create_dir_all(cross_wt.join("target")).unwrap();
-    fs::write(cross_wt.join("target/build.bin"), b"cross").unwrap();
+    make_cargo_target(&cross_wt.join("target"), 4_096);
     for args in [&["clean"][..], &["clean", "--yes"][..]] {
         let out = other.run_in(&cross_wt, args, &[], &[]);
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -511,8 +518,7 @@ fn dev_clean_sandbox_guard_refuses_mismatched_roots_and_non_user_home() {
 fn dev_clean_end_to_end_dry_run_and_apply() {
     let sb = CleanSandbox::new();
 
-    fs::create_dir_all(sb.main.join("target")).unwrap();
-    fs::write(sb.main.join("target/main.bin"), vec![b'm'; 16_384]).unwrap();
+    make_cargo_target(&sb.main.join("target"), 16_384);
 
     // 1. Merged + idle worktree (tip on origin/main) -> retired via agent-fleet, branch via -d.
     let wt_merged = sb.root.join("wt-merged");
@@ -526,8 +532,7 @@ fn dev_clean_end_to_end_dry_run_and_apply() {
             wt_merged.to_str().unwrap(),
         ],
     );
-    fs::create_dir_all(wt_merged.join("target")).unwrap();
-    fs::write(wt_merged.join("target/m.bin"), vec![b'w'; 8_192]).unwrap();
+    make_cargo_target(&wt_merged.join("target"), 8_192);
 
     // 2. Cherry-picked worktree -> retired via agent-fleet, branch via -D.
     let wt_cherry = sb.root.join("wt-cherry");
@@ -616,16 +621,14 @@ fn dev_clean_end_to_end_dry_run_and_apply() {
     fs::write(wt_unmerged.join("wip.txt"), "wip\n").unwrap();
     run_git(&wt_unmerged, &["add", "wip.txt"]);
     run_git(&wt_unmerged, &["commit", "-m", "wip unmerged"]);
-    fs::create_dir_all(wt_unmerged.join("target")).unwrap();
-    fs::write(wt_unmerged.join("target/u.bin"), vec![b'u'; 12_288]).unwrap();
+    make_cargo_target(&wt_unmerged.join("target"), 12_288);
 
     let wt_agent = sb.root.join("dv-30");
     run_git(
         &sb.main,
         &["worktree", "add", "-b", "dv-30", wt_agent.to_str().unwrap()],
     );
-    fs::create_dir_all(wt_agent.join("target")).unwrap();
-    fs::write(wt_agent.join("target/a.bin"), vec![b'a'; 8_192]).unwrap();
+    make_cargo_target(&wt_agent.join("target"), 8_192);
 
     let wt_busy = sb.root.join("wt-busy");
     run_git(
@@ -794,8 +797,7 @@ fn dev_clean_terminal_default_no_and_rechecks_changed_items() {
     }
     let sb = CleanSandbox::new();
 
-    fs::create_dir_all(sb.main.join("target")).unwrap();
-    fs::write(sb.main.join("target/build.bin"), b"build").unwrap();
+    make_cargo_target(&sb.main.join("target"), 4_096);
     let wt = sb.root.join("wt-recheck");
     run_git(
         &sb.main,
@@ -816,7 +818,7 @@ fn dev_clean_terminal_default_no_and_rechecks_changed_items() {
     assert!(sb.main.join("target").exists() && wt.exists() && dead_lock.exists());
 
     let mutation = format!(
-        "printf changed > {}; printf '1\\n' > {}; printf new > {}; ( cd {} && bash -c 'exec -a cargo sleep 3' >/dev/null 2>&1 ) & sleep 0.2",
+        "printf changed > {}; printf '1\\n' > {}; printf new > {}; ( cd {} && bash -c 'exec -a cargo sleep 15' >/dev/null 2>&1 ) & sleep 0.2",
         shell_quote(wt.join("changed.txt").to_str().unwrap()),
         shell_quote(dead_lock.join("pid").to_str().unwrap()),
         shell_quote(old_profile.join("new-state").to_str().unwrap()),
@@ -852,8 +854,7 @@ fn dev_clean_terminal_default_no_and_rechecks_changed_items() {
 #[test]
 fn dev_clean_skips_target_when_cargo_is_running_in_worktree() {
     let sb = CleanSandbox::new();
-    fs::create_dir_all(sb.main.join("target")).unwrap();
-    fs::write(sb.main.join("target/build.bin"), vec![b'b'; 8_192]).unwrap();
+    make_cargo_target(&sb.main.join("target"), 8_192);
 
     let _cargo_guard = KillOnDrop(
         Command::new("/bin/sh")
@@ -875,6 +876,61 @@ fn dev_clean_skips_target_when_cargo_is_running_in_worktree() {
         "expected running cargo/rustc KEEP:\n{stdout}"
     );
     assert!(sb.main.join("target").exists());
+}
+
+#[test]
+fn dev_clean_keeps_linked_worktree_target_while_any_process_has_cwd_there() {
+    let sb = CleanSandbox::new();
+
+    // Main checkout: non-cargo process in cwd does not block cleaning main/target/.
+    make_cargo_target(&sb.main.join("target"), 8_192);
+    let _main_sleep = KillOnDrop(
+        Command::new("sleep")
+            .arg("60")
+            .current_dir(&sb.main)
+            .spawn()
+            .expect("failed to spawn sleep in main"),
+    );
+
+    // Linked worktree with no matching agent name, but a process with cwd inside it -> target/ kept.
+    let wt_active = sb.root.join("wt-handover");
+    run_git(
+        &sb.main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-handover",
+            wt_active.to_str().unwrap(),
+        ],
+    );
+    make_cargo_target(&wt_active.join("target"), 8_192);
+    let _wt_sleep = KillOnDrop(
+        Command::new("sleep")
+            .arg("60")
+            .current_dir(&wt_active)
+            .spawn()
+            .expect("failed to spawn sleep in linked worktree"),
+    );
+
+    let out = sb.run(&["clean", "--yes"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(
+        stdout.contains(&format!(
+            "KEEP {}/target active process pid ",
+            wt_active.display()
+        )),
+        "linked worktree target/ must be kept while a process has cwd there:\n{stdout}"
+    );
+    assert!(
+        wt_active.join("target").exists(),
+        "linked worktree target/ was deleted while a process was in it"
+    );
+    assert!(
+        !sb.main.join("target").exists(),
+        "main checkout target/ should still be cleaned when only a non-cargo process is in main"
+    );
 }
 
 #[test]
@@ -1096,8 +1152,7 @@ fn dev_clean_darwin_uses_dot_cache_and_cleans_targets_without_procfs() {
     sb.write_stub("uname", "#!/bin/sh\nprintf 'Darwin\\n'\n");
 
     // Finding 6: main target/ must be cleaned on macOS without procfs.
-    fs::create_dir_all(sb.main.join("target")).unwrap();
-    fs::write(sb.main.join("target/main.bin"), vec![b'm'; 8_192]).unwrap();
+    make_cargo_target(&sb.main.join("target"), 8_192);
 
     // Browser builds live under ~/Library/Caches/appbook/chrome on Darwin.
     let lib_chrome = sb.home.join("Library/Caches/appbook/chrome");
@@ -1358,8 +1413,7 @@ fn dev_clean_partial_output_failing_ps_and_lsof_fail_closed() {
         &sb.main,
         &["worktree", "add", "-b", "wt-partial", wt.to_str().unwrap()],
     );
-    fs::create_dir_all(sb.main.join("target")).unwrap();
-    fs::write(sb.main.join("target/build.bin"), b"build").unwrap();
+    make_cargo_target(&sb.main.join("target"), 4_096);
     let old_profile = sb.tmp_root().join("appbook-chrome-1000009");
     fs::create_dir_all(&old_profile).unwrap();
     fs::write(old_profile.join("Local State"), b"old").unwrap();
@@ -1489,4 +1543,528 @@ fn dev_clean_detached_worktrees_merged_vs_unmerged() {
         wt_det_unmerged.display()
     )));
     assert!(!wt_det_merged.exists() && wt_det_unmerged.exists());
+}
+
+#[test]
+fn dev_clean_target_requires_cargo_marker_and_no_git_or_worktree_below() {
+    let sb = CleanSandbox::new();
+
+    // 1. target/ with cargo marker BUT containing a registered worktree inside it -> MUST be kept.
+    make_cargo_target(&sb.main.join("target"), 4_096);
+    let inner_wt = sb.main.join("target/inner");
+    run_git(
+        &sb.main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-inside-target",
+            inner_wt.to_str().unwrap(),
+        ],
+    );
+    fs::write(inner_wt.join("uncommitted.txt"), "keep me\n").unwrap();
+
+    // 2. Linked worktree with a plain target/ (no cargo marker) -> MUST be kept.
+    let wt_no_marker = sb.root.join("wt-no-marker");
+    run_git(
+        &sb.main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-no-marker",
+            wt_no_marker.to_str().unwrap(),
+        ],
+    );
+    fs::write(wt_no_marker.join("wip.txt"), "wip\n").unwrap();
+    run_git(&wt_no_marker, &["add", "wip.txt"]);
+    run_git(&wt_no_marker, &["commit", "-m", "unmerged"]);
+    fs::create_dir_all(wt_no_marker.join("target/debug")).unwrap();
+    fs::write(wt_no_marker.join("target/debug/data.txt"), b"not cargo").unwrap();
+
+    // 3. Linked worktree with cargo marker AND a nested .git repo below target/ -> MUST be kept.
+    let wt_nested_git = sb.root.join("wt-nested-git");
+    run_git(
+        &sb.main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-nested-git",
+            wt_nested_git.to_str().unwrap(),
+        ],
+    );
+    fs::write(wt_nested_git.join("wip2.txt"), "wip2\n").unwrap();
+    run_git(&wt_nested_git, &["add", "wip2.txt"]);
+    run_git(&wt_nested_git, &["commit", "-m", "unmerged 2"]);
+    make_cargo_target(&wt_nested_git.join("target"), 4_096);
+    let nested_repo = wt_nested_git.join("target/nested-checkout");
+    fs::create_dir_all(&nested_repo).unwrap();
+    run_git(&nested_repo, &["init", "-b", "main"]);
+
+    let out = sb.run(&["clean", "--yes"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(stdout.contains(&format!(
+        "KEEP {}/target not a safe cargo target directory",
+        sb.main.display()
+    )));
+    assert!(stdout.contains(&format!(
+        "KEEP {}/target not a safe cargo target directory",
+        wt_no_marker.display()
+    )));
+    assert!(stdout.contains(&format!(
+        "KEEP {}/target not a safe cargo target directory",
+        wt_nested_git.display()
+    )));
+    assert!(inner_wt.join("uncommitted.txt").exists());
+    assert!(wt_no_marker.join("target/debug/data.txt").exists());
+    assert!(nested_repo.join(".git").exists());
+}
+
+#[test]
+fn dev_clean_cherry_proof_refuses_branch_with_merge_commit() {
+    let sb = CleanSandbox::new();
+
+    // Create side commit C1 and cherry-pick it onto main so git cherry sees C1 as merged.
+    run_git(&sb.main, &["checkout", "-b", "side-a"]);
+    fs::write(sb.main.join("a.txt"), "from a\n").unwrap();
+    run_git(&sb.main, &["add", "a.txt"]);
+    run_git(&sb.main, &["commit", "-m", "commit a"]);
+    let sha_a = run_git(&sb.main, &["rev-parse", "HEAD"]);
+
+    run_git(&sb.main, &["checkout", "main"]);
+    run_git(&sb.main, &["checkout", "-b", "ev"]);
+    fs::write(sb.main.join("b.txt"), "from b\n").unwrap();
+    run_git(&sb.main, &["add", "b.txt"]);
+    run_git(&sb.main, &["commit", "-m", "commit b"]);
+    let sha_b = run_git(&sb.main, &["rev-parse", "HEAD"]);
+
+    // Merge side-a into ev with --no-commit and add an extra file only in the merge commit.
+    run_git(&sb.main, &["merge", "--no-ff", "--no-commit", "side-a"]);
+    fs::write(sb.main.join("only-in-merge.txt"), "unique resolution\n").unwrap();
+    run_git(&sb.main, &["add", "only-in-merge.txt"]);
+    run_git(&sb.main, &["commit", "-m", "merge with extra content"]);
+
+    // Cherry-pick BOTH plain commits onto origin/main, leaving only the merge commit unmerged.
+    run_git(&sb.main, &["checkout", "main"]);
+    run_git(&sb.main, &["cherry-pick", &sha_a]);
+    run_git(&sb.main, &["cherry-pick", &sha_b]);
+    run_git(&sb.main, &["push", "origin", "main"]);
+    run_git(&sb.main, &["branch", "-D", "side-a"]);
+
+    // Also attach a worktree to ev so both judge_branch and judge_worktree are verified.
+    let wt_ev = sb.root.join("wt-ev");
+    run_git(
+        &sb.main,
+        &["worktree", "add", wt_ev.to_str().unwrap(), "ev"],
+    );
+
+    let out = sb.run(&["clean", "--yes"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(
+        stdout.contains(&format!("KEEP {} unmerged (ev)", wt_ev.display())),
+        "worktree with unique merge commit must be kept:\n{stdout}"
+    );
+    assert!(wt_ev.exists() && branch_exists(&sb.main, "ev"));
+
+    // Remove the worktree and test standalone branch ev too.
+    run_git(&sb.main, &["worktree", "remove", wt_ev.to_str().unwrap()]);
+    let out2 = sb.run(&["clean", "--yes"]);
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(out2.status.success(), "clean failed:\n{stdout2}");
+    assert!(
+        stdout2.contains("KEEP branch ev unmerged"),
+        "branch with unique merge commit must not be deleted by cherry proof:\n{stdout2}"
+    );
+    assert!(branch_exists(&sb.main, "ev"));
+}
+
+#[test]
+fn dev_clean_skips_symlinked_fixed_shared_target_base() {
+    let sb = CleanSandbox::new();
+    let other_project = sb.root.join("other-projects/other/target");
+    make_cargo_target(&other_project, 8_192);
+    age_tree(&other_project, 8 * 86400);
+
+    // Symlink the fixed base ~/.cache/appbook-target to another projects folder.
+    let cache = sb.dot_cache();
+    fs::create_dir_all(&cache).unwrap();
+    let fixed_link = cache.join("appbook-target");
+    symlink(sb.root.join("other-projects"), &fixed_link).unwrap();
+
+    let out = sb.run(&["clean", "--yes"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(
+        stdout.contains(&format!(
+            "KEEP {} symlink shared-target root",
+            fixed_link.display()
+        )),
+        "fixed symlinked base must be kept:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("STALE shared-target "),
+        "must not traverse symlinked fixed base:\n{stdout}"
+    );
+    assert!(
+        other_project.exists(),
+        "another project's target was deleted"
+    );
+}
+
+#[test]
+fn dev_clean_shared_target_sweep_skips_registered_worktree() {
+    let sb = CleanSandbox::new();
+    let cache = sb.dot_cache();
+    fs::create_dir_all(&cache).unwrap();
+
+    // Locked, unmerged worktree with a live agent under ~/.cache/appbook-target-fix,
+    // with an 8-day-old target/ -> must be kept by targets section and skipped by shared sweep.
+    let wt_locked = cache.join("appbook-target-fix");
+    run_git(
+        &sb.main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "appbook-target-fix",
+            wt_locked.to_str().unwrap(),
+        ],
+    );
+    run_git(&sb.main, &["worktree", "lock", wt_locked.to_str().unwrap()]);
+    make_cargo_target(&wt_locked.join("target"), 8_192);
+    age_tree(&wt_locked.join("target"), 8 * 86400);
+
+    // Idle unmerged worktree under ~/.cache/appbook-target-idle with an 8-day-old target/ ->
+    // planned ONCE as `target`, NEVER also as `shared-target`.
+    let wt_idle = cache.join("appbook-target-idle");
+    run_git(
+        &sb.main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "appbook-target-idle",
+            wt_idle.to_str().unwrap(),
+        ],
+    );
+    fs::write(wt_idle.join("wip.txt"), "wip\n").unwrap();
+    run_git(&wt_idle, &["add", "wip.txt"]);
+    run_git(&wt_idle, &["commit", "-m", "wip"]);
+    make_cargo_target(&wt_idle.join("target"), 8_192);
+    age_tree(&wt_idle.join("target"), 8 * 86400);
+
+    sb.install_agent_fleet_stub(
+        "printf 'agent:host/appbook/appbook-target-fix working 5m devin impl appbook-lead - task:appbook/99\\n'",
+    );
+
+    let out = sb.run(&["clean", "--yes"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(stdout.contains(&format!(
+        "KEEP {}/target live agent appbook-target-fix",
+        wt_locked.display()
+    )));
+    assert!(
+        !stdout.contains("STALE shared-target "),
+        "shared target sweep must skip registered worktrees:\n{stdout}"
+    );
+    assert!(wt_locked.join("target").exists());
+    assert!(!wt_idle.join("target").exists());
+}
+
+#[test]
+fn dev_clean_refreshes_runtime_snapshot_before_each_removal() {
+    let sb = CleanSandbox::new();
+    make_cargo_target(&sb.main.join("target"), 8_192);
+
+    let wt = sb.root.join("wt-trigger");
+    run_git(
+        &sb.main,
+        &["worktree", "add", "-b", "wt-trigger", wt.to_str().unwrap()],
+    );
+
+    // While retiring wt-trigger (item 1), start a fake `cargo` process in main;
+    // item 2 (main/target) must see the new process and keep main/target.
+    let pid_file = sb.root.join("spawned-cargo.pid");
+    let main = sb.main.display();
+    let log = sb.retire_log.display();
+    let pid_path = pid_file.display();
+    sb.write_stub(
+        "agent-fleet",
+        &format!(
+            "#!/bin/sh\ncase \"${{1:-}}\" in\n  ps)\n    printf 'AGENT STATE STUCK FOR KIND ROLE LEAD PENDING TASK\\n'\n    ;;\n  retire)\n    printf '%s\\n' \"$3\" >> \"{log}\"\n    git -C \"{main}\" worktree remove \"$3\"\n    ( cd \"{main}\" && bash -c 'exec -a cargo sleep 20' >/dev/null 2>&1 & echo $! > \"{pid_path}\" )\n    sleep 0.2\n    ;;\nesac\n"
+        ),
+    );
+    // Ensure we clean up the spawned sleep process when the test exits.
+    struct PidCleanup(PathBuf);
+    impl Drop for PidCleanup {
+        fn drop(&mut self) {
+            if let Ok(text) = fs::read_to_string(&self.0) {
+                if let Ok(pid) = text.trim().parse::<u32>() {
+                    let _ = Command::new("kill").arg(pid.to_string()).status();
+                }
+            }
+        }
+    }
+    let _cleanup = PidCleanup(pid_file.clone());
+
+    let out = sb.run(&["clean", "--yes"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(!wt.exists(), "trigger worktree should be retired");
+    assert!(
+        stdout.contains(&format!(
+            "KEEP target {}/target recheck: running cargo/rustc",
+            sb.main.display()
+        )),
+        "target recheck must see cargo started during earlier apply step:\n{stdout}"
+    );
+    assert!(
+        sb.main.join("target").exists(),
+        "main/target was deleted while cargo started during apply"
+    );
+}
+
+#[test]
+fn dev_clean_keeps_target_when_binary_inside_it_is_running() {
+    let sb = CleanSandbox::new();
+    make_cargo_target(&sb.main.join("target"), 4_096);
+
+    // Copy the real `sleep` binary into target/debug/sleep and run it with cwd in main
+    // (not target/, not named cargo/rustc, no open fds in target/ — only exe/txt is in target/).
+    let real_sleep = Command::new("sh")
+        .args(["-c", "command -v sleep"])
+        .output()
+        .unwrap();
+    let real_sleep_path = String::from_utf8_lossy(&real_sleep.stdout)
+        .trim()
+        .to_string();
+    let target_bin = sb.main.join("target/debug/sleep");
+    fs::copy(&real_sleep_path, &target_bin).unwrap();
+    let mut perms = fs::metadata(&target_bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&target_bin, perms).unwrap();
+
+    let _bin_guard = KillOnDrop(
+        Command::new(&target_bin)
+            .arg("60")
+            .current_dir(&sb.main)
+            .spawn()
+            .expect("failed to spawn copied binary from target/"),
+    );
+
+    // Native check (Linux /proc/*/exe, or macOS lsof txt).
+    let out = sb.run(&["clean", "--yes"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(
+        stdout.contains(&format!(
+            "KEEP {}/target running cargo/rustc open file",
+            sb.main.display()
+        )),
+        "running executable inside target/ must be caught:\n{stdout}"
+    );
+    assert!(target_bin.exists());
+
+    // Also verify the Darwin/lsof txt path explicitly when uname is stubbed as Darwin.
+    sb.write_stub("uname", "#!/bin/sh\nprintf 'Darwin\\n'\n");
+    let out_darwin = sb.run(&["clean", "--yes"]);
+    let stdout_darwin = String::from_utf8_lossy(&out_darwin.stdout);
+    assert!(
+        out_darwin.status.success(),
+        "Darwin clean failed:\n{stdout_darwin}"
+    );
+    assert!(
+        stdout_darwin.contains(&format!(
+            "KEEP {}/target running cargo/rustc open file",
+            sb.main.display()
+        )),
+        "Darwin lsof txt must catch running executable inside target/:\n{stdout_darwin}"
+    );
+    assert!(target_bin.exists());
+}
+
+#[test]
+fn dev_clean_deletes_merged_branch_behind_head_and_keeps_missing_worktree_branch() {
+    let sb = CleanSandbox::new();
+
+    // Advance origin/main by one commit, create untracked branch `feat-merged` at origin/main,
+    // then move local main back one commit so HEAD is behind origin/main.
+    fs::write(sb.main.join("ahead.txt"), "ahead\n").unwrap();
+    run_git(&sb.main, &["add", "ahead.txt"]);
+    run_git(&sb.main, &["commit", "-m", "ahead on origin/main"]);
+    run_git(&sb.main, &["push", "origin", "main"]);
+    run_git(&sb.main, &["branch", "feat-merged", "HEAD"]);
+    run_git(&sb.main, &["reset", "--hard", "HEAD~1"]);
+
+    // Also create a worktree on `br-missing-wt`, then delete its directory on disk.
+    let missing_wt = sb.root.join("wt-missing-dir");
+    run_git(
+        &sb.main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "br-missing-wt",
+            missing_wt.to_str().unwrap(),
+        ],
+    );
+    fs::remove_dir_all(&missing_wt).unwrap();
+
+    let out = sb.run(&["clean", "--yes"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(
+        stdout.contains("REMOVED branch feat-merged (0 B)"),
+        "merged branch must be deleted even when HEAD is behind origin/main:\n{stdout}"
+    );
+    assert!(!branch_exists(&sb.main, "feat-merged"));
+    assert!(
+        stdout.contains("KEEP branch br-missing-wt worktree registration folder is missing"),
+        "branch of a missing worktree registration must be KEEP, not STALE:\n{stdout}"
+    );
+    assert!(!stdout.contains("STALE branch br-missing-wt"));
+    assert!(branch_exists(&sb.main, "br-missing-wt"));
+}
+
+#[test]
+fn dev_clean_chrome_keeps_all_worktree_pins_and_fails_closed_if_unreadable() {
+    let sb = CleanSandbox::new();
+
+    // Second worktree pins a newer Chrome version 157.0.1.1 while main pins 156.0.8078.4.
+    let wt_new = sb.root.join("wt-chrome-pin");
+    run_git(
+        &sb.main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-chrome-pin",
+            wt_new.to_str().unwrap(),
+        ],
+    );
+    fs::write(
+        wt_new.join("src/thumbs.rs"),
+        "const CHROME_VERSION: &str = \"157.0.1.1\";\n",
+    )
+    .unwrap();
+    run_git(&wt_new, &["add", "src/thumbs.rs"]);
+    run_git(&wt_new, &["commit", "-m", "bump chrome"]);
+
+    let cache = sb.chrome_cache();
+    let old_ver = cache.join("131.0.6778.87");
+    let main_ver = cache.join("156.0.8078.4");
+    let wt_ver = cache.join("157.0.1.1");
+    for dir in [&old_ver, &main_ver, &wt_ver] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("chrome"), vec![b'c'; 8_192]).unwrap();
+    }
+
+    let out = sb.run(&["clean", "--yes"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(stdout.contains(&format!(
+        "KEEP {} pinned Chrome version (156.0.8078.4)",
+        main_ver.display()
+    )));
+    assert!(stdout.contains(&format!(
+        "KEEP {} pinned Chrome version (157.0.1.1)",
+        wt_ver.display()
+    )));
+    assert!(!old_ver.exists(), "unpinned old Chrome should be removed");
+    assert!(main_ver.exists() && wt_ver.exists());
+
+    // Now recreate an old build and make wt-chrome-pin's pin unreadable -> ALL builds must be kept.
+    fs::create_dir_all(&old_ver).unwrap();
+    fs::write(old_ver.join("chrome"), vec![b'c'; 8_192]).unwrap();
+    fs::remove_file(wt_new.join("src/thumbs.rs")).unwrap();
+
+    let out2 = sb.run(&["clean", "--yes"]);
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(out2.status.success(), "clean failed:\n{stdout2}");
+    assert!(
+        stdout2.contains(&format!(
+            "KEEP {} pinned Chrome version unknown",
+            cache.display()
+        )),
+        "unreadable worktree pin must keep all Chrome builds:\n{stdout2}"
+    );
+    assert!(old_ver.exists() && main_ver.exists() && wt_ver.exists());
+}
+
+#[test]
+fn dev_clean_recheck_catches_head_and_tip_changed_to_another_merged_commit() {
+    let sb = CleanSandbox::new();
+
+    // Create two merged commits on origin/main: c1 (initial) and c2 (second).
+    let c1 = run_git(&sb.main, &["rev-parse", "HEAD"]);
+    fs::write(sb.main.join("c2.txt"), "c2\n").unwrap();
+    run_git(&sb.main, &["add", "c2.txt"]);
+    run_git(&sb.main, &["commit", "-m", "second merged commit"]);
+    run_git(&sb.main, &["push", "origin", "main"]);
+    let c2 = run_git(&sb.main, &["rev-parse", "HEAD"]);
+
+    // Worktree 1 (trigger) + Worktree 2 (starts at c1) + standalone branch (starts at c1).
+    let wt_trigger = sb.root.join("wt-a-trigger");
+    run_git(
+        &sb.main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-a-trigger",
+            wt_trigger.to_str().unwrap(),
+            &c1,
+        ],
+    );
+    let wt_moved = sb.root.join("wt-b-moved");
+    run_git(
+        &sb.main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-b-moved",
+            wt_moved.to_str().unwrap(),
+            &c1,
+        ],
+    );
+    run_git(&sb.main, &["branch", "br-tip-moved", &c1]);
+
+    // When retiring wt-a-trigger, move wt-b-moved's HEAD to c2 (still merged!)
+    // and move br-tip-moved's tip to c2 (still merged!).
+    let main = sb.main.display();
+    let wt_moved_disp = wt_moved.display();
+    let log = sb.retire_log.display();
+    sb.write_stub(
+        "agent-fleet",
+        &format!(
+            "#!/bin/sh\ncase \"${{1:-}}\" in\n  ps)\n    printf 'AGENT STATE STUCK FOR KIND ROLE LEAD PENDING TASK\\n'\n    ;;\n  retire)\n    printf '%s\\n' \"$3\" >> \"{log}\"\n    git -C \"{main}\" worktree remove \"$3\"\n    if [ \"$3\" = \"{}\" ]; then\n      git -C \"{wt_moved_disp}\" reset --hard {c2} >/dev/null 2>&1\n      git -C \"{main}\" branch -f br-tip-moved {c2} >/dev/null 2>&1\n    fi\n    ;;\nesac\n",
+            wt_trigger.display()
+        ),
+    );
+
+    let out = sb.run(&["clean", "--yes"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(!wt_trigger.exists());
+    assert!(
+        stdout.contains(&format!(
+            "KEEP worktree {} recheck: HEAD changed since plan",
+            wt_moved.display()
+        )),
+        "expected HEAD changed since plan recheck:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("KEEP branch br-tip-moved recheck: tip changed since plan"),
+        "expected tip changed since plan recheck:\n{stdout}"
+    );
+    assert!(wt_moved.exists(), "worktree whose HEAD moved was retired");
+    assert!(
+        branch_exists(&sb.main, "br-tip-moved"),
+        "branch whose tip moved was deleted"
+    );
 }

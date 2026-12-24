@@ -3,7 +3,7 @@
 #
 #   ./dev clean [--yes]   one pass that frees everything stale:
 #                         1. merged and idle worktrees via `agent-fleet retire --worktree` (named only if absent)
-#                         2. merged local branches (`git branch -d` on origin/main; `-D` only on cherry/PR proof)
+#                         2. merged local branches (`git branch -D` after origin/main, merge-free cherry, or PR proof + tip recheck)
 #                         3. target/ in every idle worktree and main checkout
 #                         4. old Chrome for Testing builds except the version pinned in src/thumbs.rs
 #                         5. stale appbook temp entries (24 h), shared cargo targets (7 d), dead locks
@@ -30,9 +30,26 @@ url_slug() { printf '%s\n' "$1" | sed -n 's/\.git$//; s#.*[:/]\([^/:][^/:]*/[^/]
 path_list_has() { awk -v p="$1" '$0 == p || index($0, p "/") == 1 { f = 1; exit } END { exit !f }' "$2"; }
 proc_comm() { awk -F '\t' -v p="$1" '$1 == p { print $4; exit }' "$PS_FILE"; }
 
-# A cargo target directory must have a cargo marker at its top and never a .git entry.
+# A cargo target directory must be a non-symlink directory with CACHEDIR.TAG or .rustc_info.json
+# at its top, and must contain no .git (file or dir) and no registered worktree anywhere below it.
 is_cargo_target_dir() {
-  [ ! -e "$1/.git" ] && { [ -f "$1/CACHEDIR.TAG" ] || [ -f "$1/.rustc_info.json" ]; }
+  ict_d="$1"
+  [ -d "$ict_d" ] && [ ! -L "$ict_d" ] || return 1
+  [ -f "$ict_d/CACHEDIR.TAG" ] || [ -f "$ict_d/.rustc_info.json" ] || return 1
+  ict_phys=$(phys_path "$ict_d")
+  while IFS= read -r ict_wt; do
+    if [ -n "$ict_wt" ] && path_contains "$ict_phys" "$ict_wt"; then return 1; fi
+  done < "$SEEN_WTS"
+  ict_git=$(find "$ict_d" -name .git 2>/dev/null) || return 1
+  [ -z "$ict_git" ]
+}
+
+inside_registered_worktree() {
+  irw_p=$(phys_path "$1")
+  while IFS= read -r irw_wt; do
+    if [ -n "$irw_wt" ] && path_contains "$irw_wt" "$irw_p"; then return 0; fi
+  done < "$SEEN_WTS"
+  return 1
 }
 
 fmt_bytes() {
@@ -154,8 +171,22 @@ worktrees_root() {
   if [ -n "$TEST_ROOT" ]; then printf '%s/worktrees\n' "$TEST_ROOT"
   else case "$slug" in */appbook) printf '%s/.herdr/worktrees/appbook\n' "$HOME" ;; esac; fi
 }
-pinned_chrome_version() {
-  [ -f "$REPO_ROOT/src/thumbs.rs" ] && sed -n 's/.*CHROME_VERSION[^"]*"\([^"]*\)".*/\1/p' "$REPO_ROOT/src/thumbs.rs" | head -n 1 || true
+collect_pinned_chrome_versions() {
+  cpv_out="$1"; : > "$cpv_out"; CHROME_PINS_OK=0
+  [ -s "$WTS_FILE" ] || return 0
+  cpv_any=0
+  while IFS="$US" read -r cpv_wt _ _ _ _ cpv_prunable; do
+    [ -n "$cpv_wt" ] || continue
+    cpv_any=1
+    if [ "$cpv_prunable" = "1" ] || [ ! -d "$cpv_wt" ] || [ ! -r "$cpv_wt/src/thumbs.rs" ]; then return 0; fi
+    cpv_v=$(sed -n 's/.*CHROME_VERSION[^"]*"\([^"]*\)".*/\1/p' "$cpv_wt/src/thumbs.rs" | head -n 1)
+    [ -n "$cpv_v" ] || return 0
+    printf '%s\n' "$cpv_v" >> "$cpv_out"
+  done < "$WTS_FILE"
+  if [ "$cpv_any" -eq 1 ]; then
+    sort -u "$cpv_out" > "$cpv_out.s" && mv "$cpv_out.s" "$cpv_out"
+    CHROME_PINS_OK=1
+  fi
 }
 
 # ── System & git inventory snapshot ──────────────────────────────────────────────────────────
@@ -243,7 +274,7 @@ collect_proc_cwds() {
 collect_open_paths() {
   out="$1"; : > "$out"; OPEN_PATHS_OK=0
   if procfs_available; then
-    find /proc -maxdepth 3 -path '/proc/[0-9]*/fd/*' -printf '%l\n' 2>/dev/null \
+    find /proc -maxdepth 3 \( -path '/proc/[0-9]*/fd/*' -o -path '/proc/[0-9]*/exe' \) -printf '%l\n' 2>/dev/null \
       | awk '/^\// { sub(/ \(deleted\)$/, ""); print }' > "$out" || true
     awk -F '\t' '$4 ~ /^\// { print $4 }' "$CWDS_FILE" >> "$out"
     if [ -s "$out" ] && [ "$CWDS_OK" = "1" ]; then awk '!seen[$0]++' "$out" > "$out.d" && mv "$out.d" "$out"; OPEN_PATHS_OK=1; fi
@@ -323,13 +354,30 @@ collect_worktrees() {
   ' > "$1"
 }
 
-collect_snapshot() {
+refresh_worktrees() {
+  collect_worktrees "$WTS_FILE"
+  : > "$SEEN_WTS"
+  awk -F "$US" 'NF { print $1 }' "$WTS_FILE" | while IFS= read -r swt; do
+    if [ -n "$swt" ]; then phys_path "$swt" >> "$SEEN_WTS"; fi
+  done
+  collect_pinned_chrome_versions "$CHROME_PINS_FILE"
+}
+
+collect_runtime_snapshot() {
+  collect_ps "$PS_FILE"
+  collect_proc_cwds "$CWDS_FILE" "$PS_FILE"
+  collect_live_agents "$AGENTS_FILE"
+  collect_open_paths "$OPEN_PATHS"
+  collect_cargo_target_envs "$ENV_TARGETS_FILE"
+}
+
+collect_git_snapshot() {
   SNAP_DIR="$1"; mkdir -p "$SNAP_DIR"
   PS_FILE="$SNAP_DIR/ps.tsv"; CWDS_FILE="$SNAP_DIR/cwds.tsv"; AGENTS_FILE="$SNAP_DIR/agents.txt"
   PRS_FILE="$SNAP_DIR/prs.tsv"; WTS_FILE="$SNAP_DIR/worktrees.tsv"; SEEN_WTS="$SNAP_DIR/seen_wts.txt"
   OPEN_PATHS="$SNAP_DIR/open_paths.txt"; ENV_TARGETS_FILE="$SNAP_DIR/cargo_target_envs.tsv"
-  REMOTE_REFS_FILE="$SNAP_DIR/remote_refs.txt"
-  : > "$SEEN_WTS"; : > "$REMOTE_REFS_FILE"
+  REMOTE_REFS_FILE="$SNAP_DIR/remote_refs.txt"; CHROME_PINS_FILE="$SNAP_DIR/chrome_pins.txt"
+  : > "$SEEN_WTS"; : > "$REMOTE_REFS_FILE"; : > "$CHROME_PINS_FILE"
 
   FETCH_OK=0; PRUNE_PROBE_OK=0
   if [ -n "$origin_url" ] && bounded 30 git -C "$REPO_ROOT" fetch -q --no-prune origin 2>/dev/null; then
@@ -341,16 +389,13 @@ collect_snapshot() {
   fi
   if git -C "$REPO_ROOT" rev-parse --verify origin/main >/dev/null 2>&1; then HAS_ORIGIN_MAIN=1; else HAS_ORIGIN_MAIN=0; fi
 
-  collect_ps "$PS_FILE"
-  collect_proc_cwds "$CWDS_FILE" "$PS_FILE"
-  collect_live_agents "$AGENTS_FILE"
   collect_merged_prs "$PRS_FILE"
-  collect_worktrees "$WTS_FILE"
-  awk -F "$US" 'NF { print $1 }' "$WTS_FILE" | while IFS= read -r swt; do
-    if [ -n "$swt" ]; then phys_path "$swt" >> "$SEEN_WTS"; fi
-  done
-  collect_open_paths "$OPEN_PATHS"
-  collect_cargo_target_envs "$ENV_TARGETS_FILE"
+  refresh_worktrees
+}
+
+collect_snapshot() {
+  collect_git_snapshot "$1"
+  collect_runtime_snapshot
 }
 
 # ── Shared liveness, process, and git predicates ─────────────────────────────────────────────
@@ -425,22 +470,24 @@ cargo_target_hold_reason() {
   return 1
 }
 
-# Sets MERGE_MODE (ancestor|cherry|pr) and MERGE_REASON; returns 0 iff merged.
+# Sets MERGE_REASON; returns 0 iff merged (ancestor, merge-free cherry, or merged PR tip).
 check_merged() {
-  cm_tip="$1"; MERGE_MODE=""; MERGE_REASON=""
+  cm_tip="$1"; MERGE_REASON=""
   [ "$HAS_ORIGIN_MAIN" = "1" ] && [ "$FETCH_OK" = "1" ] && [ -n "$cm_tip" ] || return 1
   case "$cm_tip" in 0000000000000000000000000000000000000000) return 1 ;; esac
   if git -C "$REPO_ROOT" merge-base --is-ancestor "$cm_tip" origin/main 2>/dev/null; then
-    MERGE_MODE="ancestor"; MERGE_REASON="tip is on origin/main"; return 0
+    MERGE_REASON="tip is on origin/main"; return 0
   fi
-  if cm_ch=$(git -C "$REPO_ROOT" cherry origin/main "$cm_tip" 2>/dev/null) \
+  if cm_merges=$(git -C "$REPO_ROOT" rev-list --merges "origin/main..$cm_tip" 2>/dev/null) \
+    && [ -z "$cm_merges" ] \
+    && cm_ch=$(git -C "$REPO_ROOT" cherry origin/main "$cm_tip" 2>/dev/null) \
     && [ -n "$cm_ch" ] && printf '%s\n' "$cm_ch" | grep -q '^-' && ! printf '%s\n' "$cm_ch" | grep -q '^+'; then
-    MERGE_MODE="cherry"; MERGE_REASON="every commit is in origin/main"; return 0
+    MERGE_REASON="every commit is in origin/main"; return 0
   fi
   if [ -s "$PRS_FILE" ]; then
     cm_pr=$(awk -F '\t' -v t="$cm_tip" '$2 == t { print $3; exit }' "$PRS_FILE")
     if [ -n "$cm_pr" ]; then
-      MERGE_MODE="pr"; MERGE_REASON="PR #$cm_pr merged at this tip"; return 0
+      MERGE_REASON="PR #$cm_pr merged at this tip"; return 0
     fi
   fi
   return 1
@@ -528,9 +575,15 @@ judge_branch() {
 judge_target() {
   jt_wt="$1"; jt_br="$2"; jt_main="$3"; jt_p="$jt_wt/target"
   [ -d "$jt_p" ] || { set_keep "already gone"; return 1; }
+  is_cargo_target_dir "$jt_p" || { set_keep "not a safe cargo target directory"; return 1; }
   [ "$AGENTS_OK" = "1" ] || { set_keep "live agents unknown"; return 1; }
   [ "$PS_OK" = "1" ] || { set_keep "process table unreadable"; return 1; }
   if jt_ag=$(live_agent_for "$(basename "$jt_wt")" "$jt_br"); then set_keep "live agent $jt_ag"; return 1; fi
+  if [ "$jt_main" != "1" ]; then
+    [ "$CWDS_OK" = "1" ] || { set_keep "process cwd table unreadable"; return 1; }
+    jt_proc=$(proc_in_dir "$(phys_path "$jt_wt")")
+    if [ -n "$jt_proc" ]; then set_keep "active process $jt_proc"; return 1; fi
+  fi
   if jt_hold=$(cargo_target_hold_reason "$jt_p" "$jt_wt"); then
     case "$jt_hold" in *"unreadable") set_keep "$jt_hold" ;; *) set_keep "running cargo/rustc $jt_hold" ;; esac
     return 1
@@ -539,14 +592,17 @@ judge_target() {
 }
 
 judge_chrome() {
-  jc_e="$1"; jc_exp="${2:-}"
+  jc_e="$1"
   [ -e "$jc_e" ] || { set_keep "already gone"; return 1; }
   [ ! -L "$jc_e" ] || { set_keep "symlink"; return 1; }
-  jc_pin=$(pinned_chrome_version); [ -n "$jc_pin" ] || { set_keep "pinned Chrome version unknown"; return 1; }
-  [ -n "$jc_exp" ] && [ "$jc_pin" != "$jc_exp" ] && { set_keep "pinned Chrome version changed"; return 1; }
-  [ "$(basename "$jc_e")" = "$jc_pin" ] && { set_keep "pinned Chrome version ($jc_pin)"; return 1; }
+  [ "$CHROME_PINS_OK" = "1" ] || { set_keep "pinned Chrome version unknown"; return 1; }
+  jc_ver=$(basename "$jc_e")
+  if grep -qxF "$jc_ver" "$CHROME_PINS_FILE" 2>/dev/null; then
+    set_keep "pinned Chrome version ($jc_ver)"; return 1
+  fi
   if jc_hold=$(any_process_hold_reason "$jc_e"); then set_keep "Chrome process running or unreadable ($jc_hold)"; return 1; fi
-  set_stale "old Chrome for Testing build (pinned $jc_pin)"
+  jc_pins=$(tr '\n' ',' < "$CHROME_PINS_FILE" | sed 's/,$//; s/,/, /g')
+  set_stale "old Chrome for Testing build (pinned $jc_pins)"
 }
 
 judge_temp_entry() {
@@ -568,6 +624,7 @@ judge_shared_target() {
   jst_p="$1"; jst_re="${2:-0}"
   [ -e "$jst_p" ] || { set_keep "already gone"; return 1; }
   [ ! -L "$jst_p" ] || { set_keep "symlink"; return 1; }
+  inside_registered_worktree "$jst_p" && { set_keep "inside registered worktree"; return 1; }
   is_cargo_target_dir "$jst_p" || { set_keep "not a cargo target directory"; return 1; }
   jst_m=$(newest_mtime "$jst_p"); [ "$jst_m" -gt 0 ] || { set_keep "age unreadable"; return 1; }
   jst_age=$(( $(date +%s) - jst_m ))
@@ -612,6 +669,10 @@ plan_worktrees() {
     [ -n "$wt" ] || continue
     if [ "$prunable" = "1" ] || [ ! -d "$wt" ]; then
       printf 'LEAVE worktree %s — registration folder is missing\n' "$wt"
+      if [ -n "$branch" ]; then
+        printf '%s\n' "$branch" >> "$KEPT_WT_BRANCHES"
+        printf '%s\n' "$branch" >> "$MISSING_WT_BRANCHES"
+      fi
       continue
     fi
     if judge_worktree "$wt" "" ""; then
@@ -646,11 +707,15 @@ plan_branches() {
   while IFS="$US" read -r br tip; do
     [ -n "$br" ] || continue
     case "$br" in main|master) continue ;; esac
+    if grep -qxF "$br" "$MISSING_WT_BRANCHES" 2>/dev/null; then
+      printf 'KEEP branch %s worktree registration folder is missing\n' "$br"
+      continue
+    fi
     grep -qxF "$br" "$KEPT_WT_BRANCHES" 2>/dev/null && continue
     if judge_branch "$br" ""; then
       wt_tied=$(awk -F "$US" -v b="$br" '$1 == b { print $2; exit }' "$STALE_WT_BRANCHES")
-      if [ -n "$wt_tied" ]; then add_plan "branch" "$br" "$wt_tied" "0" "$VERDICT_REASON; worktree retired" "$tip" "$MERGE_MODE"
-      else add_plan "branch" "$br" "" "0" "$VERDICT_REASON" "$tip" "$MERGE_MODE"; fi
+      if [ -n "$wt_tied" ]; then add_plan "branch" "$br" "$wt_tied" "0" "$VERDICT_REASON; worktree retired" "$tip"
+      else add_plan "branch" "$br" "" "0" "$VERDICT_REASON" "$tip"; fi
     elif [ "$HAS_ORIGIN_MAIN" = "1" ]; then
       printf 'KEEP branch %s %s\n' "$br" "$VERDICT_REASON"
     fi
@@ -669,10 +734,10 @@ plan_targets() {
 
 plan_chrome() {
   cdir=$(chrome_cache_dir); [ -d "$cdir" ] || return 0
-  pver=$(pinned_chrome_version); [ -n "$pver" ] || { printf 'KEEP %s pinned Chrome version unknown\n' "$cdir"; return 0; }
+  if [ "$CHROME_PINS_OK" != "1" ]; then printf 'KEEP %s pinned Chrome version unknown\n' "$cdir"; return 0; fi
   for entry in "$cdir"/*; do
     [ -e "$entry" ] || continue
-    if judge_chrome "$entry" ""; then add_plan "chrome" "$entry" "" "$(dir_bytes "$entry")" "$VERDICT_REASON" "$pver"
+    if judge_chrome "$entry"; then add_plan "chrome" "$entry" "" "$(dir_bytes "$entry")" "$VERDICT_REASON"
     else printf 'KEEP %s %s\n' "$entry" "$VERDICT_REASON"; fi
   done
 }
@@ -741,23 +806,37 @@ plan_temp_entries() {
 
 plan_shared_targets() {
   SHARED_TARGETS_SEEN="$TMP_WORK/shared_targets_outer.txt"; raw_sdirs="$TMP_WORK/shared_target_dirs.raw"
-  bases="$TMP_WORK/shared_target_bases.txt"
-  : > "$SHARED_TARGETS_SEEN"; : > "$raw_sdirs"; : > "$bases"
-  dc=$(dot_cache_dir)
-  printf '%s\n' "$dc/appbook-target" "$dc/appbook/target" "$dc/cargo-targets/appbook" > "$bases"
-  if [ -d "$dc" ]; then
-    for d in "$dc"/*appbook*target* "$dc"/*target*appbook*; do
-      [ -d "$d" ] || continue
-      if [ -L "$d" ]; then printf 'KEEP %s symlink shared-target root\n' "$d"; continue; fi
-      printf '%s\n' "$d" >> "$bases"
-    done
-  fi
-  while IFS= read -r base; do
-    [ -n "$base" ] && [ -d "$base" ] || continue
-    for cand in "$base" "$base"/* "$base"/*/*; do
-      if [ -d "$cand" ] && [ ! -L "$cand" ] && is_cargo_target_dir "$cand"; then
-        phys_path "$cand" >> "$raw_sdirs"
+  bases="$TMP_WORK/shared_target_bases.txt"; seen_symlinks="$TMP_WORK/shared_target_symlinks.txt"
+  : > "$SHARED_TARGETS_SEEN"; : > "$raw_sdirs"; : > "$bases"; : > "$seen_symlinks"
+  dc=$(dot_cache_dir); [ -d "$dc" ] && [ ! -L "$dc" ] || return 0
+  for d in "$dc/appbook-target" "$dc/appbook/target" "$dc/cargo-targets/appbook" "$dc"/*appbook*target* "$dc"/*target*appbook*; do
+    [ -e "$d" ] || [ -L "$d" ] || continue
+    d_parent=$(dirname "$d")
+    if [ -L "$d" ] || [ -L "$d_parent" ]; then
+      if ! grep -qxF "$d" "$seen_symlinks" 2>/dev/null; then
+        printf '%s\n' "$d" >> "$seen_symlinks"
+        printf 'KEEP %s symlink shared-target root\n' "$d"
       fi
+      continue
+    fi
+    [ -d "$d" ] || continue
+    printf '%s\n' "$d" >> "$bases"
+  done
+  [ -s "$bases" ] || return 0
+  sort -u "$bases" > "$bases.s" && mv "$bases.s" "$bases"
+  while IFS= read -r base; do
+    [ -n "$base" ] && [ -d "$base" ] && [ ! -L "$base" ] || continue
+    inside_registered_worktree "$base" && continue
+    if is_cargo_target_dir "$base"; then phys_path "$base" >> "$raw_sdirs"; continue; fi
+    for c1 in "$base"/*; do
+      [ -d "$c1" ] && [ ! -L "$c1" ] || continue
+      inside_registered_worktree "$c1" && continue
+      if is_cargo_target_dir "$c1"; then phys_path "$c1" >> "$raw_sdirs"; continue; fi
+      for c2 in "$c1"/*; do
+        [ -d "$c2" ] && [ ! -L "$c2" ] || continue
+        inside_registered_worktree "$c2" && continue
+        if is_cargo_target_dir "$c2"; then phys_path "$c2" >> "$raw_sdirs"; fi
+      done
     done
   done < "$bases"
   [ -s "$raw_sdirs" ] || return 0
@@ -844,13 +923,15 @@ plan_locks() {
 recheck_keep() { printf 'KEEP %s %s recheck: %s\n' "$1" "$2" "$3"; }
 
 apply_plan() {
-  collect_snapshot "$TMP_WORK/apply-state"
+  collect_git_snapshot "$TMP_WORK/apply-state"
   REFS_PRUNED=0; OK=0; FAIL=0; FREED_BYTES=0
 
   while IFS="$US" read -r kind target extra bytes _ meta1 meta2 meta3; do
     [ -n "$kind" ] || continue
     case "$kind" in
       worktree)
+        refresh_worktrees
+        collect_runtime_snapshot
         if judge_worktree "$target" "$meta1" "$meta2"; then
           if command -v agent-fleet >/dev/null 2>&1 \
             && agent-fleet retire --worktree "$target" >/dev/null 2>&1; then
@@ -860,21 +941,21 @@ apply_plan() {
         else recheck_keep "$kind" "$target" "$VERDICT_REASON"; fi
         ;;
       branch)
-        collect_worktrees "$WTS_FILE"
+        refresh_worktrees
         if judge_branch "$target" "$meta1"; then
-          bflag="-d"; case "$MERGE_MODE" in cherry|pr) bflag="-D" ;; esac
-          if berr=$(git -C "$REPO_ROOT" branch "$bflag" "$target" 2>&1); then
+          if berr=$(git -C "$REPO_ROOT" branch -D "$target" 2>&1); then
             OK=$((OK + 1)); printf 'REMOVED branch %s (0 B)\n' "$target"
           else
             case "$berr" in
-              *"used by worktree"*|*"checked out at"*|*"not fully merged"*)
-                recheck_keep "$kind" "$target" "branch in use or not merged into HEAD" ;;
+              *"used by worktree"*|*"checked out at"*)
+                recheck_keep "$kind" "$target" "branch in use" ;;
               *) FAIL=$((FAIL + 1)); printf 'FAILED branch %s\n' "$target" >&2 ;;
             esac
           fi
         else recheck_keep "$kind" "$target" "$VERDICT_REASON"; fi
         ;;
       temp-group)
+        collect_runtime_snapshot
         gfail=0; grem=0; gfreed=0
         while IFS= read -r victim; do
           [ -n "$victim" ] || continue
@@ -904,9 +985,11 @@ apply_plan() {
         else recheck_keep "$kind" "$target" "upstream ref returned"; fi
         ;;
       target|chrome|lock|shared-target)
+        refresh_worktrees
+        collect_runtime_snapshot
         case "$kind" in
           target)        judge_target "$meta1" "$meta2" "$meta3" && ok_s=1 || ok_s=0 ;;
-          chrome)        judge_chrome "$target" "$meta1" && ok_s=1 || ok_s=0 ;;
+          chrome)        judge_chrome "$target" && ok_s=1 || ok_s=0 ;;
           lock)          judge_lock "$target" "$meta1" && ok_s=1 || ok_s=0 ;;
           shared-target) judge_shared_target "$target" 1 && ok_s=1 || ok_s=0 ;;
         esac
@@ -940,8 +1023,9 @@ cmd_clean() {
   trap 'exit 143' TERM
 
   PLAN_FILE="$TMP_WORK/plan.tsv"; STALE_WTS="$TMP_WORK/stale_wts.txt"
-  KEPT_WT_BRANCHES="$TMP_WORK/kept_branches.txt"; STALE_WT_BRANCHES="$TMP_WORK/stale_branches.tsv"
-  : > "$PLAN_FILE"; : > "$STALE_WTS"; : > "$KEPT_WT_BRANCHES"; : > "$STALE_WT_BRANCHES"
+  KEPT_WT_BRANCHES="$TMP_WORK/kept_branches.txt"; MISSING_WT_BRANCHES="$TMP_WORK/missing_branches.txt"
+  STALE_WT_BRANCHES="$TMP_WORK/stale_branches.tsv"
+  : > "$PLAN_FILE"; : > "$STALE_WTS"; : > "$KEPT_WT_BRANCHES"; : > "$MISSING_WT_BRANCHES"; : > "$STALE_WT_BRANCHES"
   PLAN_COUNT=0; PLAN_BYTES=0
 
   origin_url=$(git -C "$REPO_ROOT" remote get-url origin 2>/dev/null || true)
