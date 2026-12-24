@@ -21,7 +21,7 @@ from it: `book/compare.html` (competitors side by side) and `book/design.html` (
 
 | Where | What |
 |---|---|
-| `dev`, `scripts/dev.sh` | POSIX dev wrapper (`./dev clean [--yes]`): dry-run/apply cleanup of stale worktrees (via `agent-fleet retire --worktree`), merged branches (`git branch -D` after origin/main, merge-free cherry, or PR proof + tip recheck), rebuildable `target/` dirs and idle shared cargo targets (with cargo marker and no `.git` or worktree below), unpinned Chrome builds (keeping every registered worktree's pin), old appbook temp files, stale remote-tracking refs (`git branch -d -r` on apply), and dead locks; names (never stops/deletes) leftover processes, cache checkouts, and non-worktree gate-tmp entries |
+| `dev`, `scripts/dev.sh` | POSIX dev wrapper (`./dev clean [--yes]`): dry-run/apply cleanup of stale worktrees (via `agent-fleet retire --worktree`), merged branches (`git branch -D` after `refs/remotes/origin/main` ancestor or merged-PR proof + tip recheck), rebuildable `target/` dirs and idle shared cargo targets (with cargo marker and no `.git` or worktree below), unpinned Chrome builds (keeping every registered worktree's pin), old appbook temp files, stale remote-tracking refs (`git branch -d -r` on apply), and dead locks; names (never stops/deletes) leftover processes, cache checkouts, and non-worktree gate-tmp entries |
 | `src/` | the CLI and the generators |
 | `skill/` | the Claude Code skill that runs the interview in conversation |
 | `examples/` | demo fixtures (`mealmark/`: fictional answers, small stand-in media, and seven sample boards, one in German) |

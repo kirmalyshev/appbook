@@ -3,7 +3,7 @@
 #
 #   ./dev clean [--yes]   one pass that frees everything stale:
 #                         1. merged and idle worktrees via `agent-fleet retire --worktree` (named only if absent)
-#                         2. merged local branches (`git branch -D` after origin/main, merge-free cherry, or PR proof + tip recheck)
+#                         2. merged local branches (`git branch -D` after refs/remotes/origin/main ancestor or merged-PR proof + tip recheck)
 #                         3. target/ in every idle worktree and main checkout
 #                         4. old Chrome for Testing builds except the version pinned in src/thumbs.rs
 #                         5. stale appbook temp entries (24 h), shared cargo targets (7 d), dead locks
@@ -13,6 +13,8 @@
 #                         before applying; --yes skips the question. Piped without --yes it removes nothing.
 #   ./dev help            show this usage block
 set -eu
+export LC_ALL=C
+unset LANGUAGE
 
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
 US=$(printf '\037')
@@ -498,19 +500,13 @@ cargo_target_hold_reason() {
   return 1
 }
 
-# Sets MERGE_REASON; returns 0 iff merged (ancestor, merge-free cherry, or merged PR tip).
+# Sets MERGE_REASON; returns 0 iff merged (ancestor of refs/remotes/origin/main or merged PR tip).
 check_merged() {
   cm_tip="$1"; MERGE_REASON=""
   [ "$HAS_ORIGIN_MAIN" = "1" ] && [ "$FETCH_OK" = "1" ] && [ -n "$cm_tip" ] || return 1
   case "$cm_tip" in 0000000000000000000000000000000000000000) return 1 ;; esac
   if git -C "$REPO_ROOT" merge-base --is-ancestor "$cm_tip" refs/remotes/origin/main 2>/dev/null; then
     MERGE_REASON="tip is on origin/main"; return 0
-  fi
-  if cm_merges=$(git -C "$REPO_ROOT" rev-list --merges "refs/remotes/origin/main..$cm_tip" 2>/dev/null) \
-    && [ -z "$cm_merges" ] \
-    && cm_ch=$(git -C "$REPO_ROOT" cherry refs/remotes/origin/main "$cm_tip" 2>/dev/null) \
-    && [ -n "$cm_ch" ] && printf '%s\n' "$cm_ch" | grep -q '^-' && ! printf '%s\n' "$cm_ch" | grep -q '^+'; then
-    MERGE_REASON="every commit is in origin/main"; return 0
   fi
   if [ -s "$PRS_FILE" ]; then
     cm_pr=$(awk -F '\t' -v t="$cm_tip" '$2 == t { print $3; exit }' "$PRS_FILE")
@@ -549,13 +545,17 @@ judge_worktree() {
   IFS="$US" read -r _ jw_head jw_br jw_main jw_locked _ <<EOF
 $jw_row
 EOF
-  if [ "$jw_main" != "1" ]; then
-    jw_gd=$(git -C "$jw_wt" rev-parse --path-format=absolute --git-dir 2>/dev/null || true)
-    jw_cd=$(git -C "$jw_wt" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
-    if [ -n "$jw_gd" ] && [ "$jw_gd" = "$jw_cd" ]; then jw_main=1; fi
-  fi
   [ "$jw_main" = "1" ] && { set_keep "main checkout"; return 1; }
+  jw_gd=$(git -C "$jw_wt" rev-parse --absolute-git-dir </dev/null 2>/dev/null || true)
+  [ -n "$jw_gd" ] && [ -d "$jw_gd" ] || { set_keep "git metadata unreadable"; return 1; }
+  jw_cd=$(git -C "$jw_wt" rev-parse --path-format=absolute --git-common-dir </dev/null 2>/dev/null || true)
+  if [ -n "$jw_cd" ] && [ "$(phys_path "$jw_gd")" = "$(phys_path "$jw_cd")" ]; then set_keep "main checkout"; return 1; fi
   [ "$jw_locked" = "1" ] && { set_keep "worktree locked"; return 1; }
+  if [ -e "$jw_gd/rebase-merge" ] || [ -e "$jw_gd/rebase-apply" ] \
+    || [ -e "$jw_gd/BISECT_LOG" ] || [ -e "$jw_gd/MERGE_HEAD" ] \
+    || [ -e "$jw_gd/CHERRY_PICK_HEAD" ] || [ -e "$jw_gd/REVERT_HEAD" ]; then
+    set_keep "git operation in progress"; return 1
+  fi
   if [ -n "$jw_exp_head" ]; then
     jw_ch=$(git -C "$jw_wt" rev-parse HEAD 2>/dev/null || true)
     [ -n "$jw_ch" ] || { set_keep "git metadata unreadable"; return 1; }
@@ -738,7 +738,7 @@ plan_worktrees() {
 
 plan_branches() {
   bf="$TMP_WORK/branches.tsv"
-  git -C "$REPO_ROOT" for-each-ref --format='%(refname:short)%1f%(objectname)' refs/heads > "$bf" 2>/dev/null || : > "$bf"
+  git -C "$REPO_ROOT" for-each-ref --format='%(refname:lstrip=2)%1f%(objectname)' refs/heads > "$bf" 2>/dev/null || : > "$bf"
   while IFS="$US" read -r br tip; do
     [ -n "$br" ] || continue
     case "$br" in main|master) continue ;; esac
@@ -939,8 +939,13 @@ plan_remote_refs() {
   [ "$PRUNE_PROBE_OK" = "1" ] || { printf 'KEEP remote-tracking refs origin unreachable\n'; return 0; }
   while IFS= read -r ref; do
     case "$ref" in origin/*) ;; *) continue ;; esac
-    if git -C "$REPO_ROOT" show-ref --verify --quiet "refs/remotes/$ref" </dev/null 2>/dev/null; then
-      add_plan "remote-ref" "$ref" "" "0" "no longer exists on origin"
+    if rr_tip=$(git -C "$REPO_ROOT" rev-parse --verify "refs/remotes/$ref" </dev/null 2>/dev/null); then
+      if check_merged "$rr_tip"; then
+        add_plan "remote-ref" "$ref" "" "0" "no longer exists on origin"
+      else
+        rr_short=$(git -C "$REPO_ROOT" rev-parse --short "refs/remotes/$ref" </dev/null 2>/dev/null || printf '%s\n' "$rr_tip")
+        add_plan "remote-ref" "$ref" "" "0" "no longer exists on origin; unmerged, last seen at $rr_short"
+      fi
     fi
   done < "$REMOTE_REFS_FILE"
 }
@@ -1094,8 +1099,10 @@ cmd_clean() {
       *)
         if [ -z "$origin_url" ]; then
           refuse_clean "origin remote is missing or unreadable (expected */appbook)"
+        elif [ -n "$slug" ]; then
+          refuse_clean "origin remote ($slug) is not an */appbook repository"
         else
-          refuse_clean "origin remote ($origin_url) is not an */appbook repository"
+          refuse_clean "origin remote slug is not an */appbook repository"
         fi
         ;;
     esac

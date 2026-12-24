@@ -534,7 +534,7 @@ fn dev_clean_end_to_end_dry_run_and_apply() {
     );
     make_cargo_target(&wt_merged.join("target"), 8_192);
 
-    // 2. Cherry-picked worktree -> retired via agent-fleet, branch via -D.
+    // 2. Cherry-picked worktree (diverged commit cherry-picked onto main, no merged PR) -> KEPT unmerged.
     let wt_cherry = sb.root.join("wt-cherry");
     run_git(
         &sb.main,
@@ -550,6 +550,12 @@ fn dev_clean_end_to_end_dry_run_and_apply() {
     run_git(&wt_cherry, &["add", "cherry.txt"]);
     run_git(&wt_cherry, &["commit", "-m", "cherry change"]);
     let cherry_sha = run_git(&wt_cherry, &["rev-parse", "HEAD"]);
+    fs::write(sb.main.join("main-diverge.txt"), "diverge\n").unwrap();
+    run_git(&sb.main, &["add", "main-diverge.txt"]);
+    run_git(
+        &sb.main,
+        &["commit", "-m", "diverge main before cherry-pick"],
+    );
     run_git(&sb.main, &["cherry-pick", &cherry_sha]);
     run_git(&sb.main, &["push", "origin", "main"]);
 
@@ -705,13 +711,17 @@ fn dev_clean_end_to_end_dry_run_and_apply() {
         std::process::id()
     )));
 
+    assert!(dry_out.contains(&format!(
+        "KEEP {} unmerged (wt-cherry)",
+        wt_cherry.display()
+    )));
     let dry_stale = stale_items(&dry_out);
     let has = |kind: &str, target: &str| dry_stale.iter().any(|(k, t)| k == kind && t == target);
     assert!(has("worktree", wt_merged.to_str().unwrap()));
-    assert!(has("worktree", wt_cherry.to_str().unwrap()));
+    assert!(!has("worktree", wt_cherry.to_str().unwrap()));
     assert!(has("worktree", wt_squash.to_str().unwrap()));
     assert!(has("branch", "wt-merged"));
-    assert!(has("branch", "wt-cherry"));
+    assert!(!has("branch", "wt-cherry"));
     assert!(has("branch", "wt-squash"));
     assert!(has("branch", "br-squash"));
     assert!(has("branch", "br-copy-squash"));
@@ -735,12 +745,12 @@ fn dev_clean_end_to_end_dry_run_and_apply() {
 
     let retired = fs::read_to_string(&sb.retire_log).unwrap();
     assert!(retired.contains(wt_merged.to_str().unwrap()));
-    assert!(retired.contains(wt_cherry.to_str().unwrap()));
+    assert!(!retired.contains(wt_cherry.to_str().unwrap()));
     assert!(retired.contains(wt_squash.to_str().unwrap()));
 
-    assert!(!wt_merged.exists() && !wt_cherry.exists() && !wt_squash.exists());
+    assert!(!wt_merged.exists() && wt_cherry.exists() && !wt_squash.exists());
     assert!(!branch_exists(&sb.main, "wt-merged"));
-    assert!(!branch_exists(&sb.main, "wt-cherry"));
+    assert!(branch_exists(&sb.main, "wt-cherry"));
     assert!(!branch_exists(&sb.main, "wt-squash"));
     assert!(!branch_exists(&sb.main, "br-squash"));
     assert!(!branch_exists(&sb.main, "br-copy-squash"));
@@ -1623,62 +1633,73 @@ fn dev_clean_target_requires_cargo_marker_and_no_git_or_worktree_below() {
 }
 
 #[test]
-fn dev_clean_cherry_proof_refuses_branch_with_merge_commit() {
+fn dev_clean_keeps_cherry_picked_and_whitespace_only_branches_as_unmerged() {
     let sb = CleanSandbox::new();
 
-    // Create side commit C1 and cherry-pick it onto main so git cherry sees C1 as merged.
-    run_git(&sb.main, &["checkout", "-b", "side-a"]);
-    fs::write(sb.main.join("a.txt"), "from a\n").unwrap();
-    run_git(&sb.main, &["add", "a.txt"]);
-    run_git(&sb.main, &["commit", "-m", "commit a"]);
-    let sha_a = run_git(&sb.main, &["rev-parse", "HEAD"]);
-
-    run_git(&sb.main, &["checkout", "main"]);
-    run_git(&sb.main, &["checkout", "-b", "ev"]);
-    fs::write(sb.main.join("b.txt"), "from b\n").unwrap();
-    run_git(&sb.main, &["add", "b.txt"]);
-    run_git(&sb.main, &["commit", "-m", "commit b"]);
-    let sha_b = run_git(&sb.main, &["rev-parse", "HEAD"]);
-
-    // Merge side-a into ev with --no-commit and add an extra file only in the merge commit.
-    run_git(&sb.main, &["merge", "--no-ff", "--no-commit", "side-a"]);
-    fs::write(sb.main.join("only-in-merge.txt"), "unique resolution\n").unwrap();
-    run_git(&sb.main, &["add", "only-in-merge.txt"]);
-    run_git(&sb.main, &["commit", "-m", "merge with extra content"]);
-
-    // Cherry-pick BOTH plain commits onto origin/main, leaving only the merge commit unmerged.
-    run_git(&sb.main, &["checkout", "main"]);
-    run_git(&sb.main, &["cherry-pick", &sha_a]);
-    run_git(&sb.main, &["cherry-pick", &sha_b]);
+    // Base YAML file on main.
+    fs::write(sb.main.join("config.yaml"), "a:\n  b: 1\nc: 2\n").unwrap();
+    run_git(&sb.main, &["add", "config.yaml"]);
+    run_git(&sb.main, &["commit", "-m", "base yaml"]);
     run_git(&sb.main, &["push", "origin", "main"]);
-    run_git(&sb.main, &["branch", "-D", "side-a"]);
 
-    // Also attach a worktree to ev so both judge_branch and judge_worktree are verified.
-    let wt_ev = sb.root.join("wt-ev");
+    // 1. Branch `ws` indents `d: 3` under `a:` (differs from main only in whitespace).
+    run_git(&sb.main, &["checkout", "-b", "ws"]);
+    fs::write(sb.main.join("config.yaml"), "a:\n  b: 1\n  d: 3\nc: 2\n").unwrap();
+    run_git(&sb.main, &["add", "config.yaml"]);
+    run_git(&sb.main, &["commit", "-m", "indent d under a"]);
+
+    // 2. Branch `picked` has a commit that is later cherry-picked onto origin/main.
+    run_git(&sb.main, &["checkout", "main"]);
+    run_git(&sb.main, &["checkout", "-b", "picked"]);
+    fs::write(sb.main.join("picked.txt"), "picked\n").unwrap();
+    run_git(&sb.main, &["add", "picked.txt"]);
+    run_git(&sb.main, &["commit", "-m", "picked commit"]);
+    let picked_sha = run_git(&sb.main, &["rev-parse", "HEAD"]);
+
+    // On main: commit top-level `d: 3` AND cherry-pick `picked_sha`, then push to origin/main.
+    run_git(&sb.main, &["checkout", "main"]);
+    fs::write(sb.main.join("config.yaml"), "a:\n  b: 1\nd: 3\nc: 2\n").unwrap();
+    run_git(&sb.main, &["add", "config.yaml"]);
+    run_git(&sb.main, &["commit", "-m", "top-level d"]);
+    run_git(&sb.main, &["cherry-pick", &picked_sha]);
+    run_git(&sb.main, &["push", "origin", "main"]);
+
+    // Attach a worktree to `picked` as well.
+    let wt_picked = sb.root.join("wt-picked");
     run_git(
         &sb.main,
-        &["worktree", "add", wt_ev.to_str().unwrap(), "ev"],
+        &["worktree", "add", wt_picked.to_str().unwrap(), "picked"],
     );
 
     let out = sb.run(&["clean", "--yes"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "clean failed:\n{stdout}");
     assert!(
-        stdout.contains(&format!("KEEP {} unmerged (ev)", wt_ev.display())),
-        "worktree with unique merge commit must be kept:\n{stdout}"
+        stdout.contains("KEEP branch ws unmerged"),
+        "whitespace-only YAML branch must be KEPT unmerged:\n{stdout}"
     );
-    assert!(wt_ev.exists() && branch_exists(&sb.main, "ev"));
+    assert!(
+        stdout.contains(&format!("KEEP {} unmerged (picked)", wt_picked.display())),
+        "cherry-picked worktree must be KEPT unmerged:\n{stdout}"
+    );
+    assert!(!stdout.contains("STALE branch ws"));
+    assert!(!stdout.contains("STALE worktree "));
+    assert!(branch_exists(&sb.main, "ws"));
+    assert!(wt_picked.exists() && branch_exists(&sb.main, "picked"));
 
-    // Remove the worktree and test standalone branch ev too.
-    run_git(&sb.main, &["worktree", "remove", wt_ev.to_str().unwrap()]);
+    // Standalone `picked` branch must also be KEPT unmerged.
+    run_git(
+        &sb.main,
+        &["worktree", "remove", wt_picked.to_str().unwrap()],
+    );
     let out2 = sb.run(&["clean", "--yes"]);
     let stdout2 = String::from_utf8_lossy(&out2.stdout);
     assert!(out2.status.success(), "clean failed:\n{stdout2}");
     assert!(
-        stdout2.contains("KEEP branch ev unmerged"),
-        "branch with unique merge commit must not be deleted by cherry proof:\n{stdout2}"
+        stdout2.contains("KEEP branch picked unmerged"),
+        "cherry-picked branch must be KEPT unmerged:\n{stdout2}"
     );
-    assert!(branch_exists(&sb.main, "ev"));
+    assert!(branch_exists(&sb.main, "picked"));
 }
 
 #[test]
@@ -1848,13 +1869,23 @@ fn dev_clean_keeps_target_when_binary_inside_it_is_running() {
     perms.set_mode(0o755);
     fs::set_permissions(&target_bin, perms).unwrap();
 
-    let _bin_guard = KillOnDrop(
-        Command::new(&target_bin)
-            .arg("60")
-            .current_dir(&sb.main)
-            .spawn()
-            .expect("failed to spawn copied binary from target/"),
-    );
+    let _bin_guard = KillOnDrop({
+        let mut attempt = 0;
+        loop {
+            match Command::new(&target_bin)
+                .arg("60")
+                .current_dir(&sb.main)
+                .spawn()
+            {
+                Ok(child) => break child,
+                Err(e) if e.raw_os_error() == Some(26) && attempt < 20 => {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => panic!("failed to spawn copied binary from target/: {e}"),
+            }
+        }
+    });
 
     // Native check (Linux /proc/*/exe, or macOS lsof txt).
     let out = sb.run(&["clean", "--yes"]);
@@ -2698,18 +2729,8 @@ fn dev_clean_merge_proof_uses_full_refs_remotes_origin_main() {
     let feat_sha = run_git(&sb.main, &["rev-parse", "HEAD"]);
     run_git(&sb.main, &["checkout", "main"]);
 
-    // Second unmerged branch whose patch is cherry-picked onto a LOCAL branch named `origin/main`
-    // (never pushed to refs/remotes/origin/main).
-    run_git(&sb.main, &["checkout", "-b", "feat-cherry-spoof"]);
-    fs::write(sb.main.join("cherry_spoof.txt"), "spoof\n").unwrap();
-    run_git(&sb.main, &["add", "cherry_spoof.txt"]);
-    run_git(&sb.main, &["commit", "-m", "cherry spoof"]);
-    let spoof_sha = run_git(&sb.main, &["rev-parse", "HEAD"]);
-
-    // Create a local branch literally called `origin/main` containing both unmerged commits.
-    run_git(&sb.main, &["checkout", "-b", "origin/main", &feat_sha]);
-    run_git(&sb.main, &["cherry-pick", &spoof_sha]);
-    run_git(&sb.main, &["checkout", "main"]);
+    // Create a local branch literally called `origin/main` pointing at the unmerged commit.
+    run_git(&sb.main, &["branch", "origin/main", &feat_sha]);
 
     let out = sb.run(&["clean", "--yes"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -2718,14 +2739,8 @@ fn dev_clean_merge_proof_uses_full_refs_remotes_origin_main() {
         stdout.contains("KEEP branch feat-unmerged unmerged"),
         "local branch named origin/main must not fool merge-base:\n{stdout}"
     );
-    assert!(
-        stdout.contains("KEEP branch feat-cherry-spoof unmerged"),
-        "local branch named origin/main must not fool cherry/rev-list:\n{stdout}"
-    );
     assert!(!stdout.contains("STALE branch feat-unmerged"));
-    assert!(!stdout.contains("STALE branch feat-cherry-spoof"));
     assert!(branch_exists(&sb.main, "feat-unmerged"));
-    assert!(branch_exists(&sb.main, "feat-cherry-spoof"));
 
     // Existence check: removing refs/remotes/origin/main while local refs/heads/origin/main
     // remains must report `origin/main not found` (HAS_ORIGIN_MAIN=0).
@@ -2761,4 +2776,279 @@ fn dev_clean_merge_proof_uses_full_refs_remotes_origin_main() {
         "local branch origin/main must not satisfy refs/remotes/origin/main existence check:\n{stdout2}"
     );
     assert!(wt_check.exists());
+}
+
+#[test]
+fn dev_clean_keeps_worktree_with_git_operation_in_progress() {
+    let sb = CleanSandbox::new();
+
+    // Create a worktree with a commit ahead of main and an uncommitted tracked change,
+    // then start `git rebase --autostash -i main` stopped at a `break` before the first commit.
+    // At the break, HEAD is detached on origin/main and `git status` is clean, while the
+    // uncommitted change lives only in rebase-merge/autostash.
+    let wt_rebase = sb.root.join("wt-rebase");
+    run_git(
+        &sb.main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-rebase",
+            wt_rebase.to_str().unwrap(),
+        ],
+    );
+    fs::write(wt_rebase.join("feat.txt"), "committed\n").unwrap();
+    run_git(&wt_rebase, &["add", "feat.txt"]);
+    run_git(&wt_rebase, &["commit", "-m", "feat commit"]);
+    fs::write(
+        wt_rebase.join(".gitignore"),
+        "target/\n# autostashed line\n",
+    )
+    .unwrap();
+
+    let seq_editor = sb.root.join("seq-editor.sh");
+    write_executable(
+        &seq_editor,
+        "#!/bin/sh\n{ printf 'break\\n'; cat \"$1\"; } > \"$1.new\" && mv \"$1.new\" \"$1\"\n",
+    );
+    let rebase_out = Command::new("git")
+        .current_dir(&wt_rebase)
+        .env("GIT_SEQUENCE_EDITOR", &seq_editor)
+        .args(["rebase", "--autostash", "-i", "main"])
+        .output()
+        .unwrap();
+    assert!(
+        rebase_out.status.success(),
+        "rebase --autostash -i failed:\n{}\n{}",
+        String::from_utf8_lossy(&rebase_out.stdout),
+        String::from_utf8_lossy(&rebase_out.stderr)
+    );
+    assert!(
+        run_git(&wt_rebase, &["status", "--porcelain"]).is_empty(),
+        "worktree should appear clean at rebase break"
+    );
+
+    // Also test a worktree with BISECT_LOG present.
+    let wt_bisect = sb.root.join("wt-bisect");
+    run_git(
+        &sb.main,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            wt_bisect.to_str().unwrap(),
+            "main",
+        ],
+    );
+    let bisect_gd = run_git(&wt_bisect, &["rev-parse", "--absolute-git-dir"]);
+    fs::write(
+        Path::new(&bisect_gd).join("BISECT_LOG"),
+        "git bisect start\n",
+    )
+    .unwrap();
+
+    let out = sb.run(&["clean", "--yes"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(
+        stdout.contains(&format!(
+            "KEEP {} git operation in progress",
+            wt_rebase.display()
+        )),
+        "worktree stopped in rebase --autostash must be KEPT:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "KEEP {} git operation in progress",
+            wt_bisect.display()
+        )),
+        "worktree in bisect must be KEPT:\n{stdout}"
+    );
+    assert!(!stdout.contains("STALE worktree "));
+    assert!(wt_rebase.exists() && wt_bisect.exists());
+
+    // Abort rebase and confirm the autostashed line is still intact.
+    run_git(&wt_rebase, &["rebase", "--abort"]);
+    assert!(fs::read_to_string(wt_rebase.join(".gitignore"))
+        .unwrap()
+        .contains("# autostashed line"));
+
+    // Also confirm unreadable git dir is KEPT fail-closed.
+    let wt_unreadable = sb.root.join("wt-unreadable-gd");
+    run_git(
+        &sb.main,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            wt_unreadable.to_str().unwrap(),
+            "main",
+        ],
+    );
+    let real_git = String::from_utf8_lossy(
+        &Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    sb.write_stub(
+        "git",
+        &format!(
+            "#!/bin/sh\ncase \" $* \" in\n  *\" --absolute-git-dir \"*) exit 1 ;;\n  *) exec {real_git} \"$@\" ;;\nesac\n"
+        ),
+    );
+    let out2 = sb.run(&["clean", "--yes"]);
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(out2.status.success(), "clean failed:\n{stdout2}");
+    assert!(
+        stdout2.contains(&format!(
+            "KEEP {} git metadata unreadable",
+            wt_unreadable.display()
+        )),
+        "unreadable worktree git dir must be KEPT:\n{stdout2}"
+    );
+    assert!(wt_unreadable.exists());
+}
+
+#[test]
+fn dev_clean_remote_ref_plan_marks_unmerged_with_short_sha() {
+    let sb = CleanSandbox::new();
+
+    // 1. Unmerged stale remote-tracking ref.
+    run_git(&sb.main, &["checkout", "-b", "unmerged-gone"]);
+    fs::write(sb.main.join("unmerged.txt"), "unmerged\n").unwrap();
+    run_git(&sb.main, &["add", "unmerged.txt"]);
+    run_git(&sb.main, &["commit", "-m", "unmerged commit"]);
+    let unmerged_short = run_git(&sb.main, &["rev-parse", "--short", "HEAD"]);
+    run_git(&sb.main, &["push", "-u", "origin", "unmerged-gone"]);
+    run_git(&sb.main, &["checkout", "main"]);
+    run_git(&sb.main, &["branch", "-D", "unmerged-gone"]);
+    run_git(&sb.origin, &["branch", "-D", "unmerged-gone"]);
+
+    // 2. Merged stale remote-tracking ref (points at main).
+    run_git(&sb.main, &["push", "origin", "HEAD:refs/heads/merged-gone"]);
+    run_git(&sb.main, &["fetch", "origin"]);
+    run_git(&sb.origin, &["branch", "-D", "merged-gone"]);
+
+    let dry = sb.run(&["clean"]);
+    let dry_out = String::from_utf8_lossy(&dry.stdout);
+    assert!(dry.status.success(), "dry failed:\n{dry_out}");
+    assert!(
+        dry_out.contains(&format!(
+            "STALE remote-ref origin/unmerged-gone — no longer exists on origin; unmerged, last seen at {unmerged_short} (0 B)"
+        )),
+        "unmerged remote ref plan must show short sha warning:\n{dry_out}"
+    );
+    assert!(
+        dry_out.contains("STALE remote-ref origin/merged-gone — no longer exists on origin (0 B)"),
+        "merged remote ref plan must not claim unmerged:\n{dry_out}"
+    );
+
+    // Both are still deleted on apply.
+    let apply = sb.run(&["clean", "--yes"]);
+    let apply_out = String::from_utf8_lossy(&apply.stdout);
+    assert!(apply.status.success(), "apply failed:\n{apply_out}");
+    assert!(apply_out.contains("REMOVED remote-ref origin/unmerged-gone (0 B)"));
+    assert!(apply_out.contains("REMOVED remote-ref origin/merged-gone (0 B)"));
+}
+
+#[test]
+fn dev_clean_forces_c_locale_and_unsets_language() {
+    let sb = CleanSandbox::new();
+
+    run_git(&sb.main, &["push", "origin", "HEAD:refs/heads/gone-locale"]);
+    run_git(&sb.main, &["fetch", "origin"]);
+    run_git(&sb.origin, &["branch", "-D", "gone-locale"]);
+
+    // Stub git to emit localized German output if LC_ALL != C or LANGUAGE is still set.
+    let real_git = String::from_utf8_lossy(
+        &Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    sb.write_stub(
+        "git",
+        &format!(
+            "#!/bin/sh\ncase \" $* \" in\n  *\" remote prune origin --dry-run \"*)\n    if [ \"${{LC_ALL:-}}\" != \"C\" ] || [ -n \"${{LANGUAGE:-}}\" ]; then\n      printf 'Pruning origin\\n * [wuerde veralteten Branch entfernen] origin/gone-locale\\n'\n      exit 0\n    fi\n    ;;\nesac\nexec {real_git} \"$@\"\n"
+        ),
+    );
+
+    let out = sb.run_in(
+        &sb.main,
+        &["clean", "--yes"],
+        &[("LC_ALL", "de_DE.UTF-8"), ("LANGUAGE", "de")],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(
+        stdout.contains("REMOVED remote-ref origin/gone-locale (0 B)"),
+        "script must export LC_ALL=C and unset LANGUAGE so git output is English:\n{stdout}"
+    );
+}
+
+#[test]
+fn dev_clean_cleans_merged_branch_sharing_name_with_tag() {
+    let sb = CleanSandbox::new();
+
+    run_git(&sb.main, &["branch", "same", "main"]);
+    run_git(&sb.main, &["tag", "same", "main"]);
+
+    let out = sb.run(&["clean", "--yes"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(
+        stdout.contains("STALE branch same — tip is on origin/main"),
+        "merged branch sharing name with a tag must use clean branch name, not heads/same:\n{stdout}"
+    );
+    assert!(stdout.contains("REMOVED branch same (0 B)"));
+    assert!(!branch_exists(&sb.main, "same"));
+
+    let tag_still_exists = Command::new("git")
+        .current_dir(&sb.main)
+        .args(["show-ref", "--verify", "--quiet", "refs/tags/same"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    assert!(tag_still_exists, "tag `same` must remain intact");
+}
+
+#[test]
+fn dev_clean_origin_refusal_prints_slug_only_never_credentials() {
+    let sb = CleanSandbox::new();
+    sb.write_stub("id", "#!/bin/sh\nexit 1\n");
+
+    run_git(
+        &sb.main,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://alice:s3cr3t-token@github.com/someone/other.git",
+        ],
+    );
+
+    for args in [&["clean"][..], &["clean", "--yes"][..]] {
+        let out = sb.run_in(&sb.main, args, &[], &["APPBOOK_CLEAN_TEST_ROOT"]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(
+            stdout.contains("REFUSED ") && stdout.contains("origin remote (someone/other)"),
+            "refusal must print only the slug:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        for leaked in ["alice", "s3cr3t-token", "github.com", "https://"] {
+            assert!(
+                !stdout.contains(leaked) && !stderr.contains(leaked),
+                "refusal leaked {leaked:?}:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+        }
+    }
 }
