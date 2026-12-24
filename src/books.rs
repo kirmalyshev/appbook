@@ -205,6 +205,7 @@ struct DirEntryInfo {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct BuildStats {
     canonicalized_dirs: usize,
+    canonicalized_files: usize,
     canonicalized_symlinks: usize,
     symlink_checks: usize,
     dir_reads: usize,
@@ -219,15 +220,22 @@ type StoreKey = (PathBuf, String, String);
 type BoardSays = (Option<String>, Option<String>);
 type BesideMap = HashMap<String, Vec<(PathBuf, String)>>;
 
+fn last_part_has_wildcard(raw: &str) -> bool {
+    let trimmed = raw.trim_end_matches(['/', '\\']);
+    let last = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    last.chars().any(|c| matches!(c, '*' | '?' | '[' | ']'))
+}
+
 #[derive(Default)]
 struct BuildCache {
     dir_cache: RefCell<HashMap<PathBuf, (PathBuf, bool)>>,
     path_cache: RefCell<HashMap<PathBuf, PathBuf>>,
     non_symlink_paths: RefCell<HashSet<PathBuf>>,
+    disk_cased_paths: RefCell<HashSet<PathBuf>>,
     dir_entries: RefCell<HashMap<PathBuf, Option<Rc<Vec<DirEntryInfo>>>>>,
     tree_cache: RefCell<HashMap<(PathBuf, bool), PathList>>,
     images_cache: RefCell<HashMap<PathBuf, PathList>>,
-    scan_raw_cache: RefCell<HashMap<(PathBuf, bool), PathList>>,
+    scan_raw_cache: RefCell<HashMap<(PathBuf, bool, bool), PathList>>,
     meta_cache: RefCell<HashMap<StoreKey, Option<Rc<StoreMeta>>>>,
     reviews_cache: RefCell<HashMap<StoreKey, Option<Rc<Vec<Review>>>>>,
     board_says_cache: RefCell<HashMap<(PathBuf, String), BoardSays>>,
@@ -276,7 +284,7 @@ impl BuildCache {
                 let candidate = canon_parent.join(name);
                 if !parent_exists || self.non_symlink_paths.borrow().contains(path) {
                     candidate
-                } else {
+                } else if self.disk_cased_paths.borrow().contains(path) {
                     self.stats.borrow_mut().symlink_checks += 1;
                     match fs::symlink_metadata(&candidate) {
                         Ok(meta) if meta.file_type().is_symlink() => {
@@ -285,6 +293,9 @@ impl BuildCache {
                         }
                         _ => candidate,
                     }
+                } else {
+                    self.stats.borrow_mut().canonicalized_files += 1;
+                    candidate.canonicalize().unwrap_or(candidate)
                 }
             }
             _ => canonicalish(path),
@@ -408,13 +419,13 @@ impl BuildCache {
 
     fn scan_raw(&self, dir: &Path, raw: &str, images_only: bool) -> Rc<Vec<PathBuf>> {
         let abs = dir.join(raw);
-        let key = (abs.clone(), images_only);
-        if let Some(hit) = self.scan_raw_cache.borrow().get(&key) {
-            return hit.clone();
-        }
         let plain = !raw
             .chars()
             .any(|c| matches!(c, '*' | '?' | '{' | '}' | '[' | ']'));
+        let key = (abs.clone(), plain, images_only);
+        if let Some(hit) = self.scan_raw_cache.borrow().get(&key) {
+            return hit.clone();
+        }
         let mut files = if plain && abs.is_dir() {
             (*self.tree(&abs, images_only)).clone()
         } else if plain && abs.exists() {
@@ -422,9 +433,23 @@ impl BuildCache {
         } else {
             self.stats.borrow_mut().glob_runs += 1;
             let pat = abs.to_string_lossy().to_string();
-            glob::glob(&pat)
+            let glob_files: Vec<PathBuf> = glob::glob(&pat)
                 .map(|xs| xs.flatten().collect())
-                .unwrap_or_default()
+                .unwrap_or_default();
+            if last_part_has_wildcard(raw) {
+                let trimmed = raw.trim_end_matches(['/', '\\']);
+                let last = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+                let starstar_root = (last == "**")
+                    .then(|| abs.parent().map(Path::to_path_buf))
+                    .flatten();
+                let mut disk_cased = self.disk_cased_paths.borrow_mut();
+                for f in &glob_files {
+                    if starstar_root.as_deref() != Some(f.as_path()) {
+                        disk_cased.insert(f.clone());
+                    }
+                }
+            }
+            glob_files
         };
         if images_only {
             files.retain(|f| media_file(f));
@@ -5123,11 +5148,15 @@ parts:
         let stats_large = ctx_large.stats.borrow().clone();
 
         // Adding hundreds of files to existing folders must resolve ZERO extra folders,
-        // read ZERO extra directories, canonicalize ZERO non-symlink files, and keep
+        // read ZERO extra directories, canonicalize ZERO extra files, and keep
         // meta/reviews reads unchanged.
         assert_eq!(
             stats_large.canonicalized_dirs, stats_small.canonicalized_dirs,
             "folder resolution grew with file count: small={stats_small:?} large={stats_large:?}"
+        );
+        assert_eq!(
+            stats_large.canonicalized_files, stats_small.canonicalized_files,
+            "file canonicalization grew with file count: small={stats_small:?} large={stats_large:?}"
         );
         assert_eq!(
             stats_large.dir_reads, stats_small.dir_reads,
@@ -5150,23 +5179,58 @@ parts:
         let regular2 = root.join("assets/b.jpg");
         write(&regular, "a");
         write(&regular2, "b");
+        write(&root.join("globbed/c.jpg"), "c");
+        write(&root.join("typed/sub/icon.png"), "ic");
 
         let missing_in_existing = root.join("assets/missing.jpg");
         let missing_nested = root.join("no-such/deep/file.jpg");
 
         let ctx = BuildCache::new();
-        for p in [&regular, &regular2, &missing_in_existing, &missing_nested] {
+
+        // 1. Folder-listed files skip file canonicalization and symlink checks
+        let listed = ctx.tree(&root.join("assets"), true);
+        assert_eq!(listed.len(), 2);
+        for p in listed.iter() {
             assert_eq!(ctx.relative_path(&from, p), relative_path(&from, p));
         }
-
-        // Regular files must not trigger file canonicalization
+        assert_eq!(ctx.stats.borrow().canonicalized_files, 0);
         assert_eq!(ctx.stats.borrow().canonicalized_symlinks, 0);
+        assert_eq!(ctx.stats.borrow().symlink_checks, 0);
+
+        // 2. Glob whose last part has a wildcard skips full file canonicalization for regular files
+        let globbed = ctx.scan_files(root, Some(&Value::String("globbed/*.jpg".into())), true);
+        assert_eq!(globbed.len(), 1);
+        assert_eq!(
+            ctx.relative_path(&from, &globbed[0]),
+            relative_path(&from, &globbed[0])
+        );
+        assert_eq!(ctx.stats.borrow().canonicalized_files, 0);
+        assert_eq!(ctx.stats.borrow().canonicalized_symlinks, 0);
+        assert_eq!(ctx.stats.borrow().symlink_checks, 1);
+
+        // 3. Glob whose last part has NO wildcard (literal filename) canonicalizes once in full
+        let literal_glob =
+            ctx.scan_files(root, Some(&Value::String("typed/*/icon.png".into())), true);
+        assert_eq!(literal_glob.len(), 1);
+        assert_eq!(
+            ctx.relative_path(&from, &literal_glob[0]),
+            relative_path(&from, &literal_glob[0])
+        );
+        assert_eq!(ctx.stats.borrow().canonicalized_files, 1);
+        // Second call hits path_cache and does not canonicalize again
+        let _ = ctx.relative_path(&from, &literal_glob[0]);
+        assert_eq!(ctx.stats.borrow().canonicalized_files, 1);
+
+        // 4. Missing paths match public relative_path
+        for p in [&missing_in_existing, &missing_nested] {
+            assert_eq!(ctx.relative_path(&from, p), relative_path(&from, p));
+        }
 
         #[cfg(unix)]
         {
             let target_file = root.join("real/pic.jpg");
             write(&target_file, "pic");
-            let file_link = root.join("assets/link.jpg");
+            let file_link = root.join("globbed/link.jpg");
             std::os::unix::fs::symlink(&target_file, &file_link).unwrap();
 
             let target_dir = root.join("real-dir");
@@ -5174,13 +5238,18 @@ parts:
             let dir_link = root.join("dir-link");
             std::os::unix::fs::symlink(&target_dir, &dir_link).unwrap();
 
-            let dangling = root.join("assets/dangling.jpg");
+            let dangling = root.join("globbed/dangling.jpg");
             std::os::unix::fs::symlink(root.join("does-not-exist"), &dangling).unwrap();
 
+            // Fresh cache so wildcard glob sees the new symlinks
+            let sym_ctx = BuildCache::new();
+            let sym_glob =
+                sym_ctx.scan_files(root, Some(&Value::String("globbed/*.jpg".into())), true);
+            assert!(sym_glob.contains(&file_link));
             for p in [&file_link, &dir_link.join("inside.jpg"), &dangling] {
-                assert_eq!(ctx.relative_path(&from, p), relative_path(&from, p));
+                assert_eq!(sym_ctx.relative_path(&from, p), relative_path(&from, p));
             }
-            assert!(ctx.stats.borrow().canonicalized_symlinks >= 2);
+            assert!(sym_ctx.stats.borrow().canonicalized_symlinks >= 1);
         }
     }
 }

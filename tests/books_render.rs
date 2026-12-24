@@ -1711,3 +1711,95 @@ fn second_build_in_same_process_sees_changed_meta_added_picture_and_swapped_syml
         assert!(!html2.contains("targets/dir-v1/shot.jpg"));
     }
 }
+
+#[test]
+fn project_folder_with_glob_brackets_keeps_compare_store_set_frames() {
+    let dir = tmp();
+    let project = dir.path().join("pro[1]");
+    fs::create_dir_all(project.join("shots/en")).unwrap();
+    fs::write(project.join("shots/en/01.jpg"), "f1").unwrap();
+    fs::write(project.join("shots/en/02.jpg"), "f2").unwrap();
+
+    let s = yaml(
+        "app:\n  name: Demo\n  store:\n    sets:\n      - name: Main\n        frames: shots/{locale}\nmarket:\n  countries: [US]\n  locales: [en]\nparts:\n  store:\n    frames: shots/{locale}\ncompetitors:\n  - name: Rival\n    app_store_id: ''\n",
+    );
+
+    let html = design_book(&s, &project);
+    let cmp = section(&html, "id=\"sets\"", "id=\"research\"");
+    assert!(
+        cmp.contains("../shots/en/01.jpg") && cmp.contains("../shots/en/02.jpg"),
+        "expected Compare creative set frames under pro[1], got:\n{cmp}"
+    );
+    assert!(
+        !cmp.contains("No frames yet."),
+        "Compare lost store set frames when project dir contained brackets:\n{cmp}"
+    );
+}
+
+fn filesystem_ignores_case(dir: &Path) -> bool {
+    let probe = dir.join("CaseProbe.txt");
+    fs::write(&probe, "probe").unwrap();
+    let lower = dir.join("caseprobe.txt");
+    let same = lower.exists()
+        && probe
+            .canonicalize()
+            .ok()
+            .zip(lower.canonicalize().ok())
+            .is_some_and(|(a, b)| a == b);
+    let _ = fs::remove_file(&probe);
+    same
+}
+
+#[test]
+fn typed_paths_preserve_on_disk_case_on_case_insensitive_disk() {
+    let dir = tmp();
+    let root = dir.path();
+    if !filesystem_ignores_case(root) {
+        return;
+    }
+
+    fs::create_dir_all(root.join("assets/sub")).unwrap();
+    fs::create_dir_all(root.join("boards")).unwrap();
+    fs::write(root.join("assets/icon.png"), "ic").unwrap();
+    fs::write(root.join("assets/sub/badge.png"), "bg").unwrap();
+    fs::write(
+        root.join("boards/home.html"),
+        "<!doctype html><html><head><title>Home</title></head><body></body></html>",
+    )
+    .unwrap();
+    fs::write(
+        root.join("web-map.json"),
+        r#"[{"screen":"main","state":"Home","now":"","target":"boards/Home.HTML"}]"#,
+    )
+    .unwrap();
+
+    let s = yaml(
+        "app:\n  name: Demo\n  icon: assets/Icon.PNG\nmarket:\n  countries: [US]\n  locales: [en]\nparts:\n  brand:\n    icons: [assets/*/Badge.PNG]\n  web:\n    map: web-map.json\n    base: .\ncompetitors:\n  - name: Rival\n    app_store_id: ''\n",
+    );
+
+    let html = design_book(&s, root);
+    assert!(
+        html.contains("../assets/icon.png"),
+        "app.icon should resolve to on-disk lowercase icon.png"
+    );
+    assert!(
+        !html.contains("Icon.PNG"),
+        "app.icon kept typed case instead of on-disk case"
+    );
+    assert!(
+        html.contains("../assets/sub/badge.png"),
+        "glob with literal last segment should resolve to on-disk lowercase badge.png"
+    );
+    assert!(
+        !html.contains("Badge.PNG"),
+        "glob with literal last segment kept typed case"
+    );
+    assert!(
+        html.contains("../boards/home.html"),
+        "web map target should resolve to on-disk lowercase home.html"
+    );
+    assert!(
+        !html.contains("Home.HTML"),
+        "web map target kept typed case instead of on-disk case"
+    );
+}
