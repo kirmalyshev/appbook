@@ -48,7 +48,7 @@ One crate provides one library and one binary. The CLI dispatches in `src/main.r
 | `src/detect.rs` | Detects the product kind and selected design-book parts. |
 | `src/interview.rs` | Runs the terminal interview. |
 | `src/store.rs` | Fetches public App Store listings and reviews. |
-| `src/books.rs` | Generates `compare.html` and `design.html`. |
+| `src/books.rs` | Generates `design.html` (including Compare + side panel) and the `compare.html` redirect stub. |
 | `src/thumbs.rs` | Captures boards and public pages in one Chromium process. |
 | `src/skill.rs` | Installs the Claude Code skill. |
 | `skill/SKILL.md` | Runs the interview in conversation through the CLI. |

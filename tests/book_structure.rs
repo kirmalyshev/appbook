@@ -474,7 +474,7 @@ fn design_parts_kinds_locales_tagged_figures_and_collapse() {
     );
     assert_matches(
         &facts["panes"]["pr"],
-        &json!({ "h2": 2, "kinds": ["ref"], "untagged": 0 }),
+        &json!({ "h2": 3, "kinds": ["ref"], "untagged": 0 }),
         "pr",
     );
     assert!(
@@ -624,7 +624,10 @@ fn design_store_frames_in_locale_grids_and_reference_groups_by_area() {
         2,
         "de store tiles"
     );
-    assert_eq!(facts["refIds"], json!(["r-nutrifaux", "r-fitfable"]));
+    assert_eq!(
+        facts["refIds"],
+        json!(["r-nutrifaux", "r-fitfable", "r-platepal"])
+    );
     for area in ["Landing", "App Store", "Application"] {
         assert!(
             facts["refAreas"]
@@ -635,7 +638,7 @@ fn design_store_frames_in_locale_grids_and_reference_groups_by_area() {
             "refAreas missing {area}"
         );
     }
-    assert_eq!(facts["refFigures"], json!(7));
+    assert_eq!(facts["refFigures"], json!(14));
 
     br.pick(&page, "part", "store");
     br.pick(&page, "loc", "de");
@@ -712,6 +715,18 @@ fn no_part_is_wider_than_the_window() {
         "parts.mobile.flows",
         yaml(&format!("- title: A long way\n  boards: [{flow}]\n")),
     );
+    let long_url = format!("https://example.com/{}", "unbrokenpathsegment".repeat(6));
+    if let Some(first_comp) = s
+        .get_mut("competitors")
+        .and_then(Value::as_sequence_mut)
+        .and_then(|xs| xs.first_mut())
+        .and_then(Value::as_mapping_mut)
+    {
+        first_comp.insert(
+            Value::String("sources".into()),
+            yaml(&format!("- \"{long_url}\"\n")),
+        );
+    }
     build(&s, dir.path());
     let mut br = Browser::launch();
     for file in ["design.html", "compare.html"] {
@@ -726,6 +741,7 @@ fn no_part_is_wider_than_the_window() {
                 &page,
                 r#"(() => {
                     const d = document.documentElement, parts = [...document.querySelectorAll('input[name="part"]')];
+                    for (const det of document.querySelectorAll("details.c")) det.open = true;
                     const over = () => d.scrollWidth - d.clientWidth;
                     if (!parts.length) return over() > 0 ? ["page +" + over()] : [];
                     return parts.flatMap((p) => (p.click(), over() > 0 ? [p.value + " +" + over()] : []));
@@ -740,6 +756,72 @@ fn no_part_is_wider_than_the_window() {
                 scrolls,
                 json!(true),
                 "the flow is whole and scrolls in its row"
+            );
+
+            // At 390 px with Research open, the "At a glance" table scrolls inside .tbl-wrap
+            // while keeping every heading word unbroken on one line, and the page does not scroll.
+            br.rpc(
+                "Emulation.setDeviceMetricsOverride",
+                json!({ "width": 390, "height": 900, "deviceScaleFactor": 1, "mobile": false }),
+                Some(&page),
+            );
+            br.pick(&page, "part", "compare");
+            let tbl = br.eval(
+                &page,
+                r#"(() => {
+                    for (const det of document.querySelectorAll(".pc details.c")) det.open = true;
+                    const wrap = document.querySelector(".pc .tbl-wrap");
+                    const ths = [...wrap.querySelectorAll("th")];
+                    const broken = [];
+                    const singleWordWrapped = [];
+                    for (const th of ths) {
+                        const text = th.textContent.trim();
+                        const node = th.firstChild;
+                        if (!node || node.nodeType !== Node.TEXT_NODE) continue;
+                        const raw = node.textContent;
+                        for (const m of raw.matchAll(/\S+/g)) {
+                            const r = document.createRange();
+                            r.setStart(node, m.index);
+                            r.setEnd(node, m.index + m[0].length);
+                            if (r.getClientRects().length > 1) broken.push(m[0]);
+                        }
+                        if (!/\s/.test(text) && text.length) {
+                            const r = document.createRange();
+                            r.selectNodeContents(node);
+                            if (r.getClientRects().length > 1) singleWordWrapped.push(text);
+                        }
+                    }
+                    return {
+                        thCount: ths.length,
+                        broken,
+                        singleWordWrapped,
+                        wrapScrolls: wrap.scrollWidth > wrap.clientWidth,
+                        pageOver: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+                    };
+                })()"#,
+            );
+            assert!(
+                tbl["thCount"].as_u64().unwrap_or(0) >= 3,
+                "table headings: {tbl}"
+            );
+            assert_eq!(
+                tbl["broken"],
+                json!([]),
+                "no heading word may break mid-word: {tbl}"
+            );
+            assert_eq!(
+                tbl["singleWordWrapped"],
+                json!([]),
+                "single-word headings stay on one line: {tbl}"
+            );
+            assert_eq!(
+                tbl["wrapScrolls"],
+                json!(true),
+                ".tbl-wrap should scroll sideways at 390 px: {tbl}"
+            );
+            assert!(
+                tbl["pageOver"].as_i64().unwrap_or(1) <= 0,
+                "page must not scroll sideways: {tbl}"
             );
         }
     }
@@ -987,55 +1069,324 @@ fn one_country_one_locale_no_compare_filter_design_still_filters() {
 }
 
 #[test]
-fn compare_board_plus_compare_adds_a_column_per_country_and_keeps_hash() {
+fn compare_side_panel_add_remove_move_hide_width_reload_and_unknown_link() {
     let _guard = test_lock();
     let dir = mk();
-    let mut s = load(&dir.path().join("appbook.yaml"));
-    set(
-        &mut s,
-        "competitors.0.app_store_id",
-        Value::String("640000001".into()),
+    let s = load(&dir.path().join("appbook.yaml"));
+    build(&s, dir.path());
+
+    let mut br = Browser::launch();
+    let design_url = format!("file://{}", dir.path().join("book/design.html").display());
+    let page = br.page(&format!("{design_url}#part=compare"));
+    br.rpc(
+        "Emulation.setDeviceMetricsOverride",
+        json!({ "width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": false }),
+        Some(&page),
     );
-    set(
-        &mut s,
-        "competitors.1.app_store_id",
-        Value::String("640000002".into()),
+    sleep(Duration::from_millis(150));
+
+    let read_panel = r#"(() => {
+      const panel = document.getElementById("cmpd");
+      const cols = [...panel.querySelectorAll(".cw")].map(c => ({
+        set: c.dataset.set,
+        title: c.querySelector(".ch b")?.textContent,
+        apps: [...c.querySelectorAll(".srow[data-app]")].map(r => r.dataset.app),
+        imgs: [...c.querySelectorAll("img")].map(i => ({ src: i.getAttribute("src"), loading: i.getAttribute("loading") })),
+      }));
+      const checks = [...panel.querySelectorAll("details.apps input[type=checkbox]")].map(i => ({
+        slug: i.value,
+        checked: i.checked,
+      }));
+      const edge = panel.querySelector(".edge");
+      return {
+        hidden: panel.hidden,
+        width: Math.round(panel.getBoundingClientRect().width),
+        paddingRight: document.body.style.paddingRight,
+        overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        edgeVal: edge?.getAttribute("aria-valuenow"),
+        cols,
+        checks,
+        hash: location.hash,
+        storageLen: localStorage.length,
+      };
+    })()"#;
+
+    let initial = br.eval(&page, read_panel);
+    assert_eq!(
+        initial["hidden"],
+        json!(true),
+        "panel starts closed: {initial}"
     );
-    set(
-        &mut s,
-        "app.store.sets",
-        yaml("- name: Draft A\n  frames: creatives/a/*.png\n- name: Draft B\n  frames: creatives/b/*.png\n"),
+    assert_eq!(initial["overflow"], json!(0), "no overflow closed");
+
+    // Add from Compare Creative sets (US Plate hero) + another country (DE Coach chat) + Store part (store-de)
+    br.eval(
+        &page,
+        r#"document.querySelector('.pc button[data-cmp="us-plate-hero"]').click()"#,
     );
-    let sample_png = dir.path().join("ref/nutrifaux/appstore/01.png");
-    for set_dir in ["creatives/a", "creatives/b"] {
-        let p = dir.path().join(set_dir);
-        fs::create_dir_all(&p).unwrap();
-        for f in ["01.png", "02.png", "03.png"] {
-            fs::copy(&sample_png, p.join(f)).unwrap();
-        }
+    br.eval(
+        &page,
+        r#"document.querySelector('.pc button[data-cmp="de-coach-chat"]').click()"#,
+    );
+    br.pick(&page, "part", "store");
+    br.eval(
+        &page,
+        r#"document.querySelector('.pa button[data-cmp="store-de"]').click()"#,
+    );
+    br.pick(&page, "part", "compare");
+
+    let added = br.eval(&page, read_panel);
+    assert_eq!(added["hidden"], json!(false), "panel opens: {added}");
+    assert_eq!(added["storageLen"], json!(0), "never uses localStorage");
+    assert!(
+        added["overflow"].as_i64().unwrap_or(1) <= 0,
+        "no sideways scroll at 1440 px: {added}"
+    );
+    let cols = added["cols"].as_array().unwrap();
+    assert_eq!(cols.len(), 3, "3 sets side by side: {added}");
+    assert_eq!(cols[0]["set"], json!("us-plate-hero"));
+    assert_eq!(cols[1]["set"], json!("de-coach-chat"));
+    assert_eq!(cols[2]["set"], json!("store-de"));
+    for col in cols {
+        assert_eq!(
+            col["apps"],
+            json!(["me", "nutrifaux", "fitfable", "platepal"]),
+            "own app first then 3 competitors: {col}"
+        );
+        let imgs = col["imgs"].as_array().unwrap();
+        assert!(!imgs.is_empty(), "column has images");
+        assert!(
+            imgs.iter().all(|i| i["loading"] == json!("lazy")),
+            "all panel images load lazily: {col}"
+        );
     }
-    for (comp_slug, id, title) in [
-        ("nutrifaux", "640000001", "NutriFaux"),
-        ("fitfable", "640000002", "FitFable"),
-    ] {
-        let base = dir.path().join("store").join(comp_slug).join("us");
-        fs::create_dir_all(&base).unwrap();
-        for f in ["01.png", "02.png", "03.png", "04.png"] {
-            fs::copy(&sample_png, base.join(f)).unwrap();
-        }
-        fs::write(
-            base.join("meta.json"),
-            serde_json::to_string(&json!({
-                "id": id,
-                "name": title,
-                "seller": "Maker",
-                "genre": "Health & Fitness",
-                "screenshots": ["01.png", "02.png", "03.png", "04.png"],
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+    assert_eq!(
+        added["checks"],
+        json!([
+            { "slug": "me", "checked": true },
+            { "slug": "nutrifaux", "checked": true },
+            { "slug": "fitfable", "checked": true },
+            { "slug": "platepal", "checked": true },
+        ])
+    );
+
+    // Move own app down once -> order holds for ALL 3 columns
+    br.eval(
+        &page,
+        r#"document.querySelector('#cmpd .cw[data-set="us-plate-hero"] .srow[data-app="me"] .mv-btn.dn').click()"#,
+    );
+    let moved = br.eval(&page, read_panel);
+    for col in moved["cols"].as_array().unwrap() {
+        assert_eq!(
+            col["apps"],
+            json!(["nutrifaux", "me", "fitfable", "platepal"]),
+            "order holds across all columns: {col}"
+        );
     }
+    assert!(moved["hash"]
+        .as_str()
+        .unwrap_or("")
+        .contains("order=nutrifaux,me"));
+
+    // Hide own app + one competitor via Apps checkboxes
+    br.eval(
+        &page,
+        r#"(() => {
+          document.querySelector('#cmpd details.apps input[value="me"]').click();
+          document.querySelector('#cmpd details.apps input[value="fitfable"]').click();
+        })()"#,
+    );
+    let hidden_apps = br.eval(&page, read_panel);
+    for col in hidden_apps["cols"].as_array().unwrap() {
+        assert_eq!(
+            col["apps"],
+            json!(["nutrifaux", "platepal"]),
+            "own app and fitfable hidden across all columns: {col}"
+        );
+    }
+    assert!(hidden_apps["hash"]
+        .as_str()
+        .unwrap_or("")
+        .contains("hide=me,fitfable"));
+
+    // Resize via keyboard on handle (ArrowLeft widens)
+    let before_w = hidden_apps["width"].as_i64().unwrap();
+    br.eval(
+        &page,
+        r##"(() => {
+          const edge = document.querySelector("#cmpd .edge");
+          edge.focus();
+          edge.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", shiftKey: true, bubbles: true }));
+        })()"##,
+    );
+    let wider = br.eval(&page, read_panel);
+    let wider_w = wider["width"].as_i64().unwrap();
+    assert!(
+        wider_w > before_w,
+        "ArrowLeft widens: before={before_w} wider={wider_w}"
+    );
+    assert!(
+        wider["overflow"].as_i64().unwrap_or(1) <= 0,
+        "no overflow after widening: {wider}"
+    );
+    assert!(wider["hash"]
+        .as_str()
+        .unwrap_or("")
+        .contains(&format!("w={wider_w}")));
+
+    // Resize via pointer drag on handle
+    br.eval(
+        &page,
+        r##"(() => {
+          const edge = document.querySelector("#cmpd .edge");
+          edge.dispatchEvent(new PointerEvent("pointerdown", { clientX: 800, pointerId: 1, bubbles: true }));
+          dispatchEvent(new PointerEvent("pointermove", { clientX: 920, pointerId: 1, bubbles: true }));
+          dispatchEvent(new PointerEvent("pointerup", { clientX: 920, pointerId: 1, bubbles: true }));
+        })()"##,
+    );
+    let dragged = br.eval(&page, read_panel);
+    assert_eq!(
+        dragged["width"],
+        json!(520),
+        "dragged to 1440-920=520: {dragged}"
+    );
+    assert!(dragged["hash"].as_str().unwrap_or("").contains("w=520"));
+
+    // Reload from the exact link in a fresh tab -> identical view
+    let saved_url = br
+        .eval(&page, "location.href")
+        .as_str()
+        .unwrap()
+        .to_string();
+    let reloaded_page = br.page(&saved_url);
+    br.rpc(
+        "Emulation.setDeviceMetricsOverride",
+        json!({ "width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": false }),
+        Some(&reloaded_page),
+    );
+    sleep(Duration::from_millis(150));
+    let reloaded = br.eval(&reloaded_page, read_panel);
+    assert_eq!(reloaded["hidden"], json!(false));
+    assert_eq!(reloaded["width"], json!(520), "width restored from link");
+    assert_eq!(
+        reloaded["cols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| &c["set"])
+            .collect::<Vec<_>>(),
+        vec![
+            &json!("us-plate-hero"),
+            &json!("de-coach-chat"),
+            &json!("store-de")
+        ]
+    );
+    assert_eq!(
+        reloaded["cols"][0]["apps"],
+        json!(["nutrifaux", "platepal"])
+    );
+
+    // Unknown names in the link are ignored
+    let noisy = br.page(&format!(
+        "{design_url}#part=compare&cmp=unknown-set,us-plate-hero,nope&order=ghost,platepal,me&hide=phantom,fitfable&w=520"
+    ));
+    br.rpc(
+        "Emulation.setDeviceMetricsOverride",
+        json!({ "width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": false }),
+        Some(&noisy),
+    );
+    sleep(Duration::from_millis(150));
+    let noisy_state = br.eval(&noisy, read_panel);
+    assert_eq!(noisy_state["hidden"], json!(false));
+    assert_eq!(noisy_state["width"], json!(520));
+    assert_eq!(noisy_state["cols"].as_array().unwrap().len(), 1);
+    assert_eq!(noisy_state["cols"][0]["set"], json!("us-plate-hero"));
+    assert_eq!(
+        noisy_state["cols"][0]["apps"],
+        json!(["platepal", "me", "nutrifaux"])
+    );
+
+    // Legacy compare.html#cmp=plate-hero,coach-chat redirects and resolves aliases
+    let legacy = br.page(&format!(
+        "file://{}#cmp=plate-hero,coach-chat",
+        dir.path().join("book/compare.html").display()
+    ));
+    br.rpc(
+        "Emulation.setDeviceMetricsOverride",
+        json!({ "width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": false }),
+        Some(&legacy),
+    );
+    sleep(Duration::from_millis(150));
+    let legacy_state = br.eval(&legacy, read_panel);
+    assert_eq!(
+        legacy_state["cols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| &c["set"])
+            .collect::<Vec<_>>(),
+        vec![&json!("us-plate-hero"), &json!("us-coach-chat")]
+    );
+
+    // Remove sets with ✕; removing the last one closes the panel and survives reload
+    br.eval(
+        &legacy,
+        r#"document.querySelector('#cmpd .cw[data-set="us-plate-hero"] .cx').click()"#,
+    );
+    let one_left = br.eval(&legacy, read_panel);
+    assert_eq!(one_left["hidden"], json!(false));
+    assert_eq!(one_left["cols"].as_array().unwrap().len(), 1);
+    br.eval(
+        &legacy,
+        r#"document.querySelector('#cmpd .cw[data-set="us-coach-chat"] .cx').click()"#,
+    );
+    let closed = br.eval(&legacy, read_panel);
+    assert_eq!(
+        closed["hidden"],
+        json!(true),
+        "last ✕ closes panel: {closed}"
+    );
+    assert_eq!(closed["paddingRight"], json!(""));
+    assert!(!closed["hash"].as_str().unwrap_or("").contains("cmp="));
+
+    let closed_url = br
+        .eval(&legacy, "location.href")
+        .as_str()
+        .unwrap()
+        .to_string();
+    let after_reload = br.page(&closed_url);
+    let reloaded_closed = br.eval(&after_reload, read_panel);
+    assert_eq!(
+        reloaded_closed["hidden"],
+        json!(true),
+        "removing the last set stays closed on reload: {reloaded_closed}"
+    );
+
+    // An explicit empty #cmp= through compare.html means none (panel stays closed)
+    let empty_cmp = br.page(&format!(
+        "file://{}#cmp=",
+        dir.path().join("book/compare.html").display()
+    ));
+    let empty_state = br.eval(
+        &empty_cmp,
+        r##"({ href: location.href, hidden: document.getElementById("cmpd").hidden, cols: document.querySelectorAll("#cmpd .cw").length })"##,
+    );
+    assert!(
+        empty_state["href"]
+            .as_str()
+            .unwrap_or("")
+            .contains("design.html#part=compare&cmp="),
+        "empty cmp= preserved through compare.html: {empty_state}"
+    );
+    assert_eq!(empty_state["hidden"], json!(true));
+    assert_eq!(empty_state["cols"], json!(0));
+}
+
+#[test]
+fn compare_side_panel_phone_width_bar_and_no_sideways_scroll() {
+    let _guard = test_lock();
+    let dir = mk();
+    let s = load(&dir.path().join("appbook.yaml"));
     build(&s, dir.path());
 
     let mut br = Browser::launch();
@@ -1043,100 +1394,446 @@ fn compare_board_plus_compare_adds_a_column_per_country_and_keeps_hash() {
         "file://{}#part=compare",
         dir.path().join("book/design.html").display()
     ));
-    let read = r#"(() => {
-      const box = document.querySelector('.pc .row2[data-cc="us"]');
-      const cols = Array.from(box.querySelectorAll('.col')).filter((c) => !c.hidden).map((c) => ({
-        set: c.dataset.col,
-        rows: Array.from(c.querySelectorAll('.mk-search .mk-row')).map((r) => ({
-          you: r.classList.contains('mk-you'),
-          name: r.querySelector('.mk-tx b').textContent,
-          imgs: Array.from(r.querySelectorAll('.mk-shots img')).map((i) => i.getAttribute('src')),
-        })),
-        prod: Array.from(c.querySelectorAll('.mk-product .mk-strip img')).map((i) => i.getAttribute('src')),
-      }));
-      const btn = document.querySelector('.pc [data-cmp="draft-b"]').textContent;
-      return { cols, btn, hash: location.hash };
-    })()"#;
-
-    let before = br.eval(&page, read);
-    let shown = br.eval(
-        &page,
-        "Array.from(document.querySelectorAll('.pc .row2[data-cc]')).filter((d) => d.checkVisibility()).length",
+    br.rpc(
+        "Emulation.setDeviceMetricsOverride",
+        json!({ "width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": true }),
+        Some(&page),
     );
-    assert_eq!(
-        shown,
-        json!(3),
-        "every market country keeps its section visible"
-    );
-    let cols = before["cols"].as_array().unwrap();
-    assert_eq!(cols.len(), 1, "default: the first draft only: {before}");
-    assert_eq!(cols[0]["set"], json!("draft-a"));
-    let rows_a = cols[0]["rows"].as_array().unwrap();
-    assert_eq!(rows_a.len(), 3, "app + 2 competitors: {before}");
-    assert_eq!(rows_a[0]["you"], json!(true));
-    assert_eq!(rows_a[0]["name"], json!("Mealmark"));
-    assert_eq!(rows_a[0]["imgs"].as_array().unwrap().len(), 3);
-    assert!(rows_a[0]["imgs"][0]
-        .as_str()
-        .unwrap()
-        .contains("creatives/a/"));
-    assert_eq!(rows_a[1]["name"], json!("NutriFaux"));
-    assert_eq!(rows_a[2]["name"], json!("FitFable"));
-    assert_eq!(before["btn"], json!("+ Compare"));
+    sleep(Duration::from_millis(150));
 
     br.eval(
         &page,
-        "document.querySelector('.pc [data-cmp=\"draft-b\"]').click()",
+        r#"document.querySelector('.pc button[data-cmp="us-plate-hero"]').click()"#,
     );
-    let after = br.eval(&page, read);
-    let cols_b = after["cols"].as_array().unwrap();
-    assert_eq!(cols_b.len(), 2, "+ Compare adds a column: {after}");
-    assert_eq!(cols_b[1]["set"], json!("draft-b"));
-    assert!(cols_b[1]["rows"][0]["imgs"][0]
-        .as_str()
-        .unwrap()
-        .contains("creatives/b/"));
-    assert_eq!(
-        cols_b[1]["rows"][1], rows_a[1],
-        "competitor rows must not change"
-    );
-    assert!(cols_b[1]["prod"][0]
-        .as_str()
-        .unwrap()
-        .contains("creatives/b/"));
-    assert_eq!(after["btn"], json!("✓ In compare"));
-    assert!(
-        after["hash"]
-            .as_str()
-            .unwrap_or("")
-            .contains("cmp=draft-a,draft-b"),
-        "hash keeps the compare set: {}",
-        after["hash"]
-    );
-    assert!(
-        after["hash"]
-            .as_str()
-            .unwrap_or("")
-            .contains("part=compare"),
-        "hash keeps part=compare: {}",
-        after["hash"]
+    br.eval(
+        &page,
+        r#"document.querySelector('.pc button[data-cmp="us-coach-chat"]').click()"#,
     );
 
-    // compare.html redirects to design.html#part=compare and preserves #cmp=
-    let redir = br.page(&format!(
-        "file://{}#cmp=draft-a,draft-b",
-        dir.path().join("book/compare.html").display()
-    ));
-    let landed = br.eval(&redir, "({ href: location.href, part: document.querySelector('input[name=\"part\"]:checked')?.value, cols: Array.from(document.querySelectorAll('.pc .row2[data-cc=\"us\"] .col')).filter((c) => !c.hidden).map((c) => c.dataset.col) })");
-    assert!(
-        landed["href"]
-            .as_str()
-            .unwrap_or("")
-            .contains("design.html#part=compare&cmp=draft-a,draft-b"),
-        "redirect href wrong: {landed}"
+    let bar_state = br.eval(
+        &page,
+        r#"(() => ({
+          barHidden: document.getElementById("cmpbar").hidden,
+          barText: document.getElementById("cmpbar").textContent,
+          panelHidden: document.getElementById("cmpd").hidden,
+          overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        }))()"#,
     );
-    assert_eq!(landed["part"], json!("compare"));
-    assert_eq!(landed["cols"], json!(["draft-a", "draft-b"]));
+    assert_eq!(
+        bar_state["barHidden"],
+        json!(false),
+        "bar shown on phone: {bar_state}"
+    );
+    assert_eq!(bar_state["barText"], json!("Compare (2)"));
+    assert_eq!(bar_state["panelHidden"], json!(true));
+    assert!(
+        bar_state["overflow"].as_i64().unwrap_or(1) <= 0,
+        "no overflow at 390 px: {bar_state}"
+    );
+
+    // Open full-width panel from bar
+    br.eval(&page, r#"document.getElementById("cmpbar").click()"#);
+    let open_state = br.eval(
+        &page,
+        r##"(() => ({
+          barHidden: document.getElementById("cmpbar").hidden,
+          panelHidden: document.getElementById("cmpd").hidden,
+          panelWidth: Math.round(document.getElementById("cmpd").getBoundingClientRect().width),
+          cols: document.querySelectorAll("#cmpd .cw").length,
+          of: [...document.querySelectorAll("#cmpd .of")].map(x => x.textContent),
+          overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        }))()"##,
+    );
+    assert_eq!(open_state["barHidden"], json!(true));
+    assert_eq!(open_state["panelHidden"], json!(false));
+    assert_eq!(
+        open_state["panelWidth"],
+        json!(390),
+        "full width on 390 px phone: {open_state}"
+    );
+    assert_eq!(open_state["cols"], json!(2));
+    assert_eq!(open_state["of"], json!(["1 of 2", "2 of 2"]));
+    assert!(
+        open_state["overflow"].as_i64().unwrap_or(1) <= 0,
+        "no overflow with phone sheet open: {open_state}"
+    );
+
+    // Back button returns to the bar
+    br.eval(
+        &page,
+        r#"document.querySelector('#cmpd .bar button[aria-label="Back to page"]').click()"#,
+    );
+    let back_state = br.eval(
+        &page,
+        r#"({ barHidden: document.getElementById("cmpbar").hidden, panelHidden: document.getElementById("cmpd").hidden })"#,
+    );
+    assert_eq!(
+        back_state,
+        json!({ "barHidden": false, "panelHidden": true })
+    );
+}
+
+#[test]
+fn compare_side_panel_review_fixes_anchor_order_focus_fallback_and_top_padding() {
+    let _guard = test_lock();
+    let dir = mk();
+    let s = load(&dir.path().join("appbook.yaml"));
+    build(&s, dir.path());
+
+    let mut br = Browser::launch();
+    let design_url = format!("file://{}", dir.path().join("book/design.html").display());
+
+    // 1. Adding from an anchor hash (#cc-de) writes the checked part, loc and type; reload keeps Compare.
+    let anchored = br.page(&format!("{design_url}#cc-de"));
+    br.rpc(
+        "Emulation.setDeviceMetricsOverride",
+        json!({ "width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": false }),
+        Some(&anchored),
+    );
+    sleep(Duration::from_millis(150));
+    br.eval(
+        &anchored,
+        r#"document.querySelector('.pc button[data-cmp="de-coach-chat"]').click()"#,
+    );
+    let anchored_href = br
+        .eval(&anchored, "location.href")
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        anchored_href.contains("part=compare")
+            && anchored_href.contains("loc=")
+            && anchored_href.contains("type=")
+            && anchored_href.contains("cmp=de-coach-chat"),
+        "anchor hash add must keep part/loc/type: {anchored_href}"
+    );
+    let reloaded_anchor = br.page(&anchored_href);
+    let anchor_check = br.eval(
+        &reloaded_anchor,
+        r##"({ part: document.querySelector('input[name="part"]:checked')?.value, sets: [...document.querySelectorAll("#cmpd .cw")].map(c => c.dataset.set) })"##,
+    );
+    assert_eq!(
+        anchor_check,
+        json!({ "part": "compare", "sets": ["de-coach-chat"] })
+    );
+
+    // Also from empty hash (open design.html -> switch to Store -> add store-en -> reload keeps Store).
+    let plain = br.page(&design_url);
+    br.pick(&plain, "part", "store");
+    br.eval(
+        &plain,
+        r#"document.querySelector('.pa button[data-cmp="store-en"]').click()"#,
+    );
+    let store_href = br
+        .eval(&plain, "location.href")
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(store_href.contains("part=store") && store_href.contains("cmp=store-en"));
+
+    // 2. Reordering (buttons AND pointer drag) keeps hidden apps in their original places.
+    let order_page = br.page(&format!(
+        "{design_url}#part=compare&cmp=us-plate-hero&hide=nutrifaux"
+    ));
+    br.rpc(
+        "Emulation.setDeviceMetricsOverride",
+        json!({ "width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": false }),
+        Some(&order_page),
+    );
+    sleep(Duration::from_millis(150));
+    // Move FitFable down (past PlatePal), then show NutriFaux again -> NutriFaux must stay second.
+    br.eval(
+        &order_page,
+        r#"document.querySelector('#cmpd .srow[data-app="fitfable"] .mv-btn.dn').click()"#,
+    );
+    br.eval(
+        &order_page,
+        r#"document.querySelector('#cmpd details.apps input[value="nutrifaux"]').click()"#,
+    );
+    let after_btn = br.eval(
+        &order_page,
+        r##"[...document.querySelectorAll("#cmpd .srow[data-app]")].map(r => r.dataset.app)"##,
+    );
+    assert_eq!(
+        after_btn,
+        json!(["me", "nutrifaux", "platepal", "fitfable"]),
+        "button move must preserve hidden app's slot"
+    );
+
+    // Hide NutriFaux again, then pointer-drag FitFable above Me -> NutriFaux still keeps index 1.
+    br.eval(
+        &order_page,
+        r#"document.querySelector('#cmpd details.apps input[value="nutrifaux"]').click()"#,
+    );
+    br.eval(
+        &order_page,
+        r##"(() => {
+          const src = document.querySelector('#cmpd .srow[data-app="fitfable"]');
+          const dst = document.querySelector('#cmpd .srow[data-app="me"]');
+          const s = src.getBoundingClientRect();
+          const d = dst.getBoundingClientRect();
+          src.dispatchEvent(new PointerEvent("pointerdown", { clientX: s.left + 10, clientY: s.top + 10, bubbles: true }));
+          dispatchEvent(new PointerEvent("pointermove", { clientX: d.left + 10, clientY: d.top + 4, bubbles: true }));
+          dispatchEvent(new PointerEvent("pointerup", { clientX: d.left + 10, clientY: d.top + 4, bubbles: true }));
+        })()"##,
+    );
+    br.eval(
+        &order_page,
+        r#"document.querySelector('#cmpd details.apps input[value="nutrifaux"]').click()"#,
+    );
+    let after_drag = br.eval(
+        &order_page,
+        r##"[...document.querySelectorAll("#cmpd .srow[data-app]")].map(r => r.dataset.app)"##,
+    );
+    assert_eq!(
+        after_drag,
+        json!(["fitfable", "nutrifaux", "me", "platepal"]),
+        "pointer drag must preserve hidden app's slot"
+    );
+
+    // 4. Focus restored on ✕ (next column's ✕, or trigger button when closing) and on Close all;
+    // 5. "Search · ..." top line has equal padding above and below.
+    let focus_page = br.page(&format!(
+        "{design_url}#part=compare&cmp=us-plate-hero,us-coach-chat"
+    ));
+    br.rpc(
+        "Emulation.setDeviceMetricsOverride",
+        json!({ "width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": false }),
+        Some(&focus_page),
+    );
+    sleep(Duration::from_millis(150));
+
+    let pad = br.eval(
+        &focus_page,
+        r##"(() => { const st = getComputedStyle(document.querySelector("#cmpd .dev .mk-top")); return { top: st.paddingTop, bottom: st.paddingBottom }; })()"##,
+    );
+    assert_eq!(
+        pad["top"], pad["bottom"],
+        "Search header equal vertical padding: {pad}"
+    );
+    assert_ne!(
+        pad["top"],
+        json!("0px"),
+        "Search header must have top padding: {pad}"
+    );
+
+    // Click ✕ on first column -> focus moves to next column's ✕
+    br.eval(
+        &focus_page,
+        r#"document.querySelector('#cmpd .cw[data-set="us-plate-hero"] .cx').click()"#,
+    );
+    let f1 = br.eval(
+        &focus_page,
+        r#"({ cls: document.activeElement?.className, set: document.activeElement?.closest(".cw")?.dataset.set })"#,
+    );
+    assert_eq!(f1, json!({ "cls": "cx", "set": "us-coach-chat" }));
+
+    // Click ✕ on last column -> panel closes and focus returns to that set's + Compare button
+    br.eval(
+        &focus_page,
+        r#"document.querySelector('#cmpd .cw[data-set="us-coach-chat"] .cx').click()"#,
+    );
+    let f2 = br.eval(
+        &focus_page,
+        r#"({ tag: document.activeElement?.tagName, cmp: document.activeElement?.dataset?.cmp })"#,
+    );
+    assert_eq!(f2, json!({ "tag": "BUTTON", "cmp": "us-coach-chat" }));
+
+    // Re-open and click Close all -> focus returns to its + Compare button (never BODY)
+    br.eval(
+        &focus_page,
+        r#"document.querySelector('.pc button[data-cmp="us-plate-hero"]').click()"#,
+    );
+    br.eval(
+        &focus_page,
+        r#"document.querySelector('#cmpd .bar button[aria-label="Close compare panel"]').click()"#,
+    );
+    let f3 = br.eval(
+        &focus_page,
+        r#"({ tag: document.activeElement?.tagName, cmp: document.activeElement?.dataset?.cmp })"#,
+    );
+    assert_eq!(f3, json!({ "tag": "BUTTON", "cmp": "us-plate-hero" }));
+
+    // Collapsed section: Collapse all -> ✕ and Close all focus the closed section's <summary>, never BODY
+    let collapsed_page = br.page(&format!("{design_url}#part=compare&cmp=de-coach-chat"));
+    br.rpc(
+        "Emulation.setDeviceMetricsOverride",
+        json!({ "width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": false }),
+        Some(&collapsed_page),
+    );
+    sleep(Duration::from_millis(150));
+    br.eval(
+        &collapsed_page,
+        r#"Array.from(document.querySelectorAll('.pc button')).find(b => b.textContent === 'Collapse all').click()"#,
+    );
+    br.eval(
+        &collapsed_page,
+        r#"document.querySelector('#cmpd .cw[data-set="de-coach-chat"] .cx').click()"#,
+    );
+    let f_collapsed_x = br.eval(
+        &collapsed_page,
+        r#"({ tag: document.activeElement?.tagName, containsBtn: !!document.activeElement?.closest("details")?.querySelector('button[data-cmp="de-coach-chat"]') })"#,
+    );
+    assert_eq!(
+        f_collapsed_x,
+        json!({ "tag": "SUMMARY", "containsBtn": true }),
+        "closing a set whose section is collapsed must focus its closed section summary"
+    );
+
+    // Same for Close all while collapsed
+    let collapsed_all_page = br.page(&format!("{design_url}#part=compare&cmp=de-coach-chat"));
+    br.rpc(
+        "Emulation.setDeviceMetricsOverride",
+        json!({ "width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": false }),
+        Some(&collapsed_all_page),
+    );
+    sleep(Duration::from_millis(150));
+    br.eval(
+        &collapsed_all_page,
+        r#"Array.from(document.querySelectorAll('.pc button')).find(b => b.textContent === 'Collapse all').click()"#,
+    );
+    br.eval(
+        &collapsed_all_page,
+        r#"document.querySelector('#cmpd .bar button[aria-label="Close compare panel"]').click()"#,
+    );
+    let f_collapsed_all = br.eval(
+        &collapsed_all_page,
+        r#"({ tag: document.activeElement?.tagName, containsBtn: !!document.activeElement?.closest("details")?.querySelector('button[data-cmp="de-coach-chat"]') })"#,
+    );
+    assert_eq!(
+        f_collapsed_all,
+        json!({ "tag": "SUMMARY", "containsBtn": true }),
+        "Close all when section is collapsed must focus its closed section summary"
+    );
+
+    // When the set's pane is hidden (another part active), focus falls back to the checked part radio
+    let hidden_pane_page = br.page(&format!("{design_url}#part=landing&cmp=de-coach-chat"));
+    br.rpc(
+        "Emulation.setDeviceMetricsOverride",
+        json!({ "width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": false }),
+        Some(&hidden_pane_page),
+    );
+    sleep(Duration::from_millis(150));
+    br.eval(
+        &hidden_pane_page,
+        r#"document.querySelector('#cmpd .cw[data-set="de-coach-chat"] .cx').click()"#,
+    );
+    let f_hidden_pane = br.eval(
+        &hidden_pane_page,
+        r#"({ tag: document.activeElement?.tagName, name: document.activeElement?.name, value: document.activeElement?.value })"#,
+    );
+    assert_eq!(
+        f_hidden_pane,
+        json!({ "tag": "INPUT", "name": "part", "value": "landing" }),
+        "closing a set from another part must focus the checked part radio"
+    );
+
+    // Width from link is preserved in smaller viewports and clamped only for display;
+    // explicit resize via key press or drag writes the new width.
+    let phone_w = br.page(&format!(
+        "{design_url}#part=compare&cmp=us-plate-hero&w=900"
+    ));
+    br.rpc(
+        "Emulation.setDeviceMetricsOverride",
+        json!({ "width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": true }),
+        Some(&phone_w),
+    );
+    br.rpc("Page.reload", json!({}), Some(&phone_w));
+    sleep(Duration::from_millis(300));
+    br.eval(
+        &phone_w,
+        r#"(() => { document.querySelector('#cmpd details.apps').open = true; document.querySelector('#cmpd details.apps input[value="nutrifaux"]').click(); })()"#,
+    );
+    let phone_check = br.eval(
+        &phone_w,
+        r#"({ iw: window.innerWidth, hash: location.hash })"#,
+    );
+    assert_eq!(phone_check["iw"], json!(390));
+    assert!(
+        phone_check["hash"].as_str().unwrap().contains("w=900"),
+        "phone viewport must not overwrite w=900: {phone_check}"
+    );
+
+    let narrow_w = br.page(&format!(
+        "{design_url}#part=compare&cmp=us-plate-hero&w=900"
+    ));
+    br.rpc(
+        "Emulation.setDeviceMetricsOverride",
+        json!({ "width": 1000, "height": 800, "deviceScaleFactor": 1, "mobile": false }),
+        Some(&narrow_w),
+    );
+    br.rpc("Page.reload", json!({}), Some(&narrow_w));
+    sleep(Duration::from_millis(300));
+    let narrow_state = br.eval(
+        &narrow_w,
+        r##"(() => {
+          const iw = window.innerWidth;
+          const displayed = Math.round(document.getElementById("cmpd").getBoundingClientRect().width);
+          document.querySelector('#cmpd details.apps input[value="nutrifaux"]').click();
+          const hashAfterHide = location.hash;
+          document.querySelector("#cmpd .edge").dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+          const hashAfterKey = location.hash;
+          const edge = document.querySelector("#cmpd .edge");
+          edge.dispatchEvent(new PointerEvent("pointerdown", { clientX: 252, clientY: 100, bubbles: true }));
+          dispatchEvent(new PointerEvent("pointermove", { clientX: 500, clientY: 100, bubbles: true }));
+          dispatchEvent(new PointerEvent("pointerup", { clientX: 500, clientY: 100, bubbles: true }));
+          const hashAfterDrag = location.hash;
+          return { iw, displayed, hashAfterHide, hashAfterKey, hashAfterDrag };
+        })()"##,
+    );
+    assert_eq!(narrow_state["iw"], json!(1000));
+    assert_eq!(narrow_state["displayed"], json!(780));
+    assert!(
+        narrow_state["hashAfterHide"]
+            .as_str()
+            .unwrap()
+            .contains("w=900"),
+        "narrow desktop hide must preserve link w=900: {narrow_state}"
+    );
+    assert!(
+        narrow_state["hashAfterKey"]
+            .as_str()
+            .unwrap()
+            .contains("w=748"),
+        "keyboard resize must write the new width (780 - 32 = 748): {narrow_state}"
+    );
+    assert!(
+        narrow_state["hashAfterDrag"]
+            .as_str()
+            .unwrap()
+            .contains("w=500"),
+        "drag resize must write the new width (1000 - 500 = 500): {narrow_state}"
+    );
+
+    // 3. Browser check for Store locale fallback title ("Store · Svenska (sv) · beside US" and "Store · Deutsch (de-CH) · beside DE")
+    let dir2 = mk();
+    for loc in ["sv", "de-CH"] {
+        let loc_dir = dir2.path().join("store-frames").join(loc);
+        fs::create_dir_all(&loc_dir).unwrap();
+        fs::copy(
+            dir2.path().join("store-frames/en-US/01-home.jpg"),
+            loc_dir.join("01-home.jpg"),
+        )
+        .unwrap();
+    }
+    let mut s2 = load(&dir2.path().join("appbook.yaml"));
+    set(&mut s2, "market.locales", yaml("[en, de, sv, de-CH]\n"));
+    build(&s2, dir2.path());
+    let fb_page = br.page(&format!(
+        "file://{}#part=store&cmp=store-sv,store-de-ch",
+        dir2.path().join("book/design.html").display()
+    ));
+    let fb_titles = br.eval(
+        &fb_page,
+        r##"[...document.querySelectorAll('#cmpd .cw .ch b')].map(b => b.textContent)"##,
+    );
+    assert_eq!(
+        fb_titles,
+        json!([
+            "Store · Svenska (sv) · beside US",
+            "Store · Deutsch (de-CH) · beside DE"
+        ])
+    );
 }
 
 #[test]

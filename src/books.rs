@@ -554,12 +554,203 @@ fn filter(name: &str, label: &str, opts: &[(String, String)], on: &str) -> Strin
 }
 
 const COMPARE_CSS: &str = include_str!("compare.css");
-const COMPARE_BOARD_SCRIPT: &str = include_str!("compare_board.js");
+const COMPARE_PANEL_CSS: &str = include_str!("compare_panel.css");
+const COMPARE_PANEL_SCRIPT: &str = include_str!("compare_panel.js");
 
 fn has_competitors(s: &Spec) -> bool {
     get(s, "competitors")
         .and_then(Value::as_sequence)
         .is_some_and(|xs| !xs.is_empty())
+}
+
+#[derive(Clone)]
+struct PanelSet {
+    id: String,
+    alias: Option<String>,
+    label: String,
+    cc: String,
+    ad: bool,
+    frames: Vec<MockFrame>,
+}
+
+fn parse_locale_segment(seg: &str) -> Option<String> {
+    let norm = seg.to_ascii_lowercase().replace('_', "-");
+    let parts: Vec<&str> = norm.split('-').collect();
+    let lang = parts[0];
+    let lang_ok = (lang.len() == 2 && lang.bytes().all(|b| b.is_ascii_alphabetic()))
+        || lang == "fil"
+        || (parts.len() >= 2 && lang.len() == 3 && lang.bytes().all(|b| b.is_ascii_alphabetic()));
+    if !lang_ok {
+        return None;
+    }
+    let rest_ok = parts[1..].iter().all(|p| {
+        (p.len() == 2 && p.bytes().all(|b| b.is_ascii_alphabetic()))
+            || (p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit()))
+            || (p.len() == 4 && p.bytes().all(|b| b.is_ascii_alphabetic()))
+    });
+    rest_ok.then_some(norm)
+}
+
+fn extract_folder_tag(folder: &str, loc_lang: Option<&str>) -> Option<String> {
+    let parsed: Vec<String> = folder
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .filter_map(parse_locale_segment)
+        .filter(|tag| loc_lang.is_none_or(|want| tag.split('-').next().unwrap_or(tag) == want))
+        .collect();
+    parsed
+        .iter()
+        .find(|t| locale_region(t).is_some())
+        .or_else(|| parsed.first())
+        .cloned()
+}
+
+fn locale_region(tag: &str) -> Option<&str> {
+    tag.split('-').skip(1).find(|p| {
+        (p.len() == 2 && p.bytes().all(|b| b.is_ascii_alphabetic()))
+            || (p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+fn match_region(region: &str, ccs: &[String]) -> Option<String> {
+    let has = |code: &str| ccs.iter().find(|c| c.eq_ignore_ascii_case(code)).cloned();
+    if region == "419" {
+        for cand in ["mx", "ar", "co", "cl", "pe"] {
+            if let Some(hit) = has(cand) {
+                return Some(hit);
+            }
+        }
+        None
+    } else if region.len() == 2 {
+        has(region)
+    } else {
+        None
+    }
+}
+
+fn match_language(tag: &str, ccs: &[String]) -> Option<String> {
+    let has = |code: &str| ccs.iter().find(|c| c.eq_ignore_ascii_case(code)).cloned();
+    let lang = tag.split('-').next().unwrap_or(tag);
+    let preferred: &[&str] = if tag.starts_with("zh-hant") {
+        &["tw", "hk", "cn", "sg"]
+    } else if tag.starts_with("zh-hans") {
+        &["cn", "sg", "tw", "hk"]
+    } else {
+        match lang {
+            "en" => &["us", "gb", "au", "ca", "nz", "ie", "sg", "za"],
+            "de" => &["de", "at", "ch"],
+            "fr" => &["fr", "be", "ch", "ca"],
+            "es" => &["es", "mx", "ar", "co", "cl", "pe"],
+            "pt" => &["br", "pt"],
+            "it" => &["it", "ch"],
+            "nl" => &["nl", "be"],
+            "sv" => &["se"],
+            "da" => &["dk"],
+            "nb" | "nn" | "no" => &["no"],
+            "fi" => &["fi"],
+            "is" => &["is"],
+            "cs" => &["cz"],
+            "sk" => &["sk"],
+            "pl" => &["pl"],
+            "hu" => &["hu"],
+            "ro" => &["ro"],
+            "bg" => &["bg"],
+            "hr" => &["hr"],
+            "sl" => &["si"],
+            "sr" => &["rs"],
+            "uk" => &["ua"],
+            "ru" => &["ru"],
+            "el" => &["gr"],
+            "tr" => &["tr"],
+            "he" | "iw" => &["il"],
+            "ar" => &["sa", "ae", "eg"],
+            "zh" => &["cn", "tw", "hk", "sg"],
+            "ja" => &["jp"],
+            "ko" => &["kr"],
+            "vi" => &["vn"],
+            "th" => &["th"],
+            "id" => &["id"],
+            "ms" => &["my"],
+            "tl" | "fil" => &["ph"],
+            "hi" => &["in"],
+            "ca" => &["es"],
+            "et" => &["ee"],
+            "lv" => &["lv"],
+            "lt" => &["lt"],
+            "be" => &["by"],
+            "kk" => &["kz"],
+            _ => &[lang],
+        }
+    };
+    for cand in preferred {
+        if let Some(hit) = has(cand) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+fn country_for_locale(folder: &str, loc: &str, ccs: &[String]) -> (String, bool) {
+    let loc_tag = parse_locale_segment(loc);
+    let loc_lang = loc_tag.as_deref().map(|t| t.split('-').next().unwrap_or(t));
+    let dir_tag = extract_folder_tag(folder, loc_lang);
+    let dir_region = dir_tag.as_deref().and_then(locale_region);
+    let loc_region = loc_tag.as_deref().and_then(locale_region);
+
+    if let Some(r) = dir_region {
+        if let Some(hit) = match_region(r, ccs) {
+            return (hit, true);
+        }
+    }
+    if let Some(r) = loc_region {
+        if let Some(hit) = match_region(r, ccs) {
+            return (hit, true);
+        }
+    }
+    if dir_tag.is_none() {
+        for seg in folder.split(['/', '\\']).filter(|s| !s.is_empty()) {
+            if seg.len() == 2 && seg.bytes().all(|b| b.is_ascii_alphabetic()) {
+                if let Some(hit) = match_region(&seg.to_ascii_lowercase(), ccs) {
+                    return (hit, true);
+                }
+            }
+        }
+    }
+    let any_named_region = dir_region.is_some() || loc_region.is_some();
+    for tag in [dir_tag.as_deref(), loc_tag.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(hit) = match_language(tag, ccs) {
+            return (hit, !any_named_region);
+        }
+    }
+    (ccs.first().cloned().unwrap_or_else(|| "us".into()), false)
+}
+
+fn competitor_store_screenshots(
+    c: &Value,
+    dir: &Path,
+    cname: &str,
+    cc: &str,
+    primary: &str,
+) -> Vec<PathBuf> {
+    let live = live_store_screenshots(dir, cname, cc, primary);
+    if !live.is_empty() {
+        return live;
+    }
+    captures(c, "store", dir)
+}
+
+fn competitor_on_search(c: &Value, dir: &Path) -> bool {
+    !not_on_store(c) || !captures(c, "store", dir).is_empty()
+}
+
+fn first_letter(name: &str) -> String {
+    name.chars()
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "A".into())
 }
 
 fn strip(files: &[PathBuf], from: &Path, alt: &str) -> String {
@@ -1401,17 +1592,36 @@ fn country_name(cc: &str) -> &'static str {
         "AT" => "Austria",
         "CH" => "Switzerland",
         "FR" => "France",
+        "BE" => "Belgium",
         "ES" => "Spain",
+        "PT" => "Portugal",
         "IT" => "Italy",
         "NL" => "Netherlands",
+        "SE" => "Sweden",
+        "DK" => "Denmark",
+        "NO" => "Norway",
+        "FI" => "Finland",
+        "CZ" => "Czechia",
+        "PL" => "Poland",
+        "UA" => "Ukraine",
+        "GR" => "Greece",
+        "TR" => "Turkey",
+        "IL" => "Israel",
+        "IE" => "Ireland",
         "CA" => "Canada",
         "AU" => "Australia",
         "NZ" => "New Zealand",
         "MY" => "Malaysia",
+        "SG" => "Singapore",
         "BR" => "Brazil",
         "MX" => "Mexico",
+        "CN" => "China",
+        "TW" => "Taiwan",
+        "HK" => "Hong Kong",
         "JP" => "Japan",
         "KR" => "South Korea",
+        "VN" => "Vietnam",
+        "TH" => "Thailand",
         "IN" => "India",
         "ID" => "Indonesia",
         "RU" => "Russia",
@@ -1529,7 +1739,10 @@ fn store_phones(
                     .map(|ic| store_dir(dir).join(slug(&cname)).join(mcc).join(ic))
                     .filter(|p| p.is_file())
             });
-            let shots = expand_slices(live_store_screenshots(dir, &cname, cc, primary), 1);
+            let shots = expand_slices(
+                competitor_store_screenshots(c, dir, &cname, cc, primary),
+                1,
+            );
             format!(
                 "<div class=\"mk-row mk-comp\"><div class=\"mk-app\">{}<div class=\"mk-tx\"><b>{}</b><span>{}</span></div><div><div class=\"mk-get\">GET</div></div></div><div class=\"mk-shots\">{}</div></div>",
                 mock_icon_html(out, icon_path.as_deref(), title, false),
@@ -1587,22 +1800,27 @@ fn sets_board(
     current: Option<usize>,
     primary: &str,
 ) -> String {
+    let primary_upper = primary.to_uppercase();
     let card = |i: usize, st: &CreativeSet| {
         let frames = st
             .frames_by_cc
             .get(primary)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let action = if Some(i) == current {
-            "<span class=\"tag cur\">current</span>".to_string()
+        let cmp_id = format!("{primary}-{}", st.id);
+        let label = format!("{primary_upper} · {}", st.name);
+        let cur_tag = if Some(i) == current {
+            "<span class=\"tag cur\">current</span>"
         } else {
-            format!(
-                "<button type=\"button\" class=\"cmpb\" data-cmp=\"{}\" aria-pressed=\"false\">+ Compare</button>",
-                e(&st.id)
-            )
+            ""
         };
+        let action = format!(
+            "<button type=\"button\" class=\"cmpb\" data-cmp=\"{}\" aria-pressed=\"false\" aria-label=\"Compare {}\">+ Compare</button>",
+            e(&cmp_id),
+            e(&label)
+        );
         format!(
-            "<div class=\"c{}\" data-set=\"{}\"><div class=\"cap\"><h3>{}</h3>{}{action}</div>{}{}</div>",
+            "<div class=\"c{}\" data-set=\"{}\"><div class=\"cap\"><h3>{}</h3>{}{cur_tag}{action}</div>{}{}</div>",
             if i == top { " top" } else { "" },
             e(&st.id),
             e(&st.name),
@@ -1618,7 +1836,7 @@ fn sets_board(
     format!("<div class=\"strip1\">{html}</div>")
 }
 
-fn compare_part(s: &Spec, dir: &Path, out: &Path) -> (String, String) {
+fn compare_part(s: &Spec, dir: &Path, out: &Path, store_sets: &[PanelSet]) -> (String, String) {
     let cs = get(s, "competitors")
         .and_then(Value::as_sequence)
         .cloned()
@@ -1700,13 +1918,13 @@ fn compare_part(s: &Spec, dir: &Path, out: &Path) -> (String, String) {
             .unwrap_or_default(),
         category: opt_string(get(s, "market.category")).unwrap_or_default(),
         you: you.is_some(),
-        comps: cs.iter().filter(|c| !not_on_store(c)).collect(),
+        comps: cs.iter().filter(|c| competitor_on_search(c, dir)).collect(),
         primary: primary.clone(),
         app_name: app_name.clone(),
     };
     let off_store: Vec<String> = cs
         .iter()
-        .filter(|c| not_on_store(c))
+        .filter(|c| !competitor_on_search(c, dir))
         .filter_map(|c| opt_string(prop(Some(c), "name")))
         .filter(|n| !n.is_empty())
         .collect();
@@ -1721,49 +1939,118 @@ fn compare_part(s: &Spec, dir: &Path, out: &Path) -> (String, String) {
     let sets = resolve_store_sets(s, dir, &app_name, &ccs, &primary);
     let current = sets.iter().position(|x| x.live);
     let top = sets.iter().position(|x| x.final_set).unwrap_or(0);
-    let default_draft = sets
-        .iter()
-        .enumerate()
-        .find(|(i, _)| Some(*i) != current)
-        .map(|(_, x)| x.id.clone())
-        .unwrap_or_default();
     sections.push_str(&format!(
-        "<h2 class=\"g\" id=\"sets\">Creative sets</h2><p class=\"n\">Every set in <code>app.store.sets</code>, frames as one strip; <b>+ Compare</b> adds a set as a column in each country below.</p>{}",
+        "<h2 class=\"g\" id=\"sets\">Creative sets</h2><p class=\"n\">Every set in <code>app.store.sets</code>, frames as one strip; <b>+ Compare</b> opens it in the side panel beside competitors.</p>{}",
         sets_board(out, &sets, top, current, &primary)
     ));
+    let mut panel_sets: Vec<PanelSet> = Vec::new();
+    let mut panel_countries = serde_json::Map::new();
+    let mut comp_slugs: HashMap<String, String> = HashMap::new();
+    let mut used_slugs: HashSet<String> = HashSet::from(["me".to_string()]);
+    for c in &mk.comps {
+        let cname = opt_string(prop(Some(c), "name")).unwrap_or_default();
+        let key = cname.to_lowercase();
+        if comp_slugs.contains_key(&key) {
+            continue;
+        }
+        let base = slug(&cname);
+        let base = if base.is_empty() || base == "me" {
+            "app".to_string()
+        } else {
+            base
+        };
+        let mut s_id = base.clone();
+        let mut n = 2usize;
+        while !used_slugs.insert(s_id.clone()) {
+            s_id = format!("{base}-{n}");
+            n += 1;
+        }
+        comp_slugs.insert(key, s_id);
+    }
     for cc in &ccs {
         let query = query_for(s, cc, &app_name);
         let name = country_name(cc);
+        let cc_upper = cc.to_uppercase();
         let head = if name.is_empty() {
-            format!("{} — {query}", cc.to_uppercase())
+            format!("{cc_upper} — {query}")
         } else {
-            format!("{} · {name} — {query}", cc.to_uppercase())
+            format!("{cc_upper} · {name} — {query}")
         };
         let mut cols = String::new();
         for (i, st) in sets.iter().enumerate() {
             let is_cur = Some(i) == current;
-            let col_attr = if is_cur {
-                String::new()
-            } else {
-                format!(
-                    " data-col=\"{}\"{}",
-                    e(&st.id),
-                    if st.id == default_draft {
-                        ""
-                    } else {
-                        " hidden"
-                    }
-                )
-            };
+            let cmp_id = format!("{cc}-{}", st.id);
+            let label = format!("{cc_upper} · {}", st.name);
+            let frames = st.frames_by_cc.get(cc).cloned().unwrap_or_default();
+            panel_sets.push(PanelSet {
+                id: cmp_id.clone(),
+                alias: (cc == &primary).then(|| st.id.clone()),
+                label: label.clone(),
+                cc: cc.clone(),
+                ad: st.ad,
+                frames,
+            });
             cols.push_str(&format!(
-                "<div class=\"c col{}\"{col_attr}><div class=\"cap\"><span class=\"tag {}\">{}</span><h3>{}</h3></div>{}</div>",
+                "<div class=\"c col{}\" data-col=\"{}\"><div class=\"cap\"><span class=\"tag {}\">{}</span><h3>{}</h3><button type=\"button\" class=\"cmpb\" data-cmp=\"{}\" aria-pressed=\"false\" aria-label=\"Compare {}\">+ Compare</button></div>{}</div>",
                 if is_cur { " cur" } else { "" },
+                e(&cmp_id),
                 if is_cur { "cur" } else { "draft" },
                 if is_cur { "current" } else { "draft" },
                 e(&st.name),
+                e(&cmp_id),
+                e(&label),
                 store_phones(s, dir, out, &mk, cc, st, &query),
             ));
         }
+        let cc_comps: Vec<serde_json::Value> = search_competitors(s, dir, &mk, cc)
+            .into_iter()
+            .map(|c| {
+                let cname = opt_string(prop(Some(c), "name")).unwrap_or_default();
+                let meta_pair = store_meta_with_fallback(dir, &cname, cc, &primary);
+                let title = meta_pair
+                    .as_ref()
+                    .map(|(_, x)| x.name.as_str())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(cname.as_str());
+                let sub = meta_pair
+                    .as_ref()
+                    .and_then(|(_, x)| x.genre.as_deref().or(x.seller.as_deref()))
+                    .unwrap_or("");
+                let icon_url = meta_pair
+                    .as_ref()
+                    .and_then(|(mcc, x)| {
+                        x.icon
+                            .as_ref()
+                            .map(|ic| store_dir(dir).join(slug(&cname)).join(mcc).join(ic))
+                            .filter(|p| p.is_file())
+                    })
+                    .map(|p| rel_media(out, &p));
+                let shots: Vec<String> = competitor_store_screenshots(c, dir, &cname, cc, &primary)
+                    .into_iter()
+                    .take(3)
+                    .map(|p| rel_media(out, &p))
+                    .collect();
+                let cslug = comp_slugs
+                    .get(&cname.to_lowercase())
+                    .cloned()
+                    .unwrap_or_else(|| slug(&cname));
+                serde_json::json!({
+                    "slug": cslug,
+                    "name": title,
+                    "sub": sub,
+                    "icon": icon_url,
+                    "letter": first_letter(title),
+                    "shots": shots,
+                })
+            })
+            .collect();
+        panel_countries.insert(
+            cc.clone(),
+            serde_json::json!({
+                "query": query,
+                "comps": cc_comps,
+            }),
+        );
         let not_sold_here: Vec<String> = cs
             .iter()
             .filter(|c| !not_on_store(c))
@@ -1775,7 +2062,7 @@ fn compare_part(s: &Spec, dir: &Path, out: &Path) -> (String, String) {
         } else {
             format!(
                 "<p class=\"n mk-off\">Not sold in {}: {}.</p>",
-                e(cc.to_uppercase()),
+                e(&cc_upper),
                 e(not_sold_here.join(", "))
             )
         };
@@ -1784,8 +2071,9 @@ fn compare_part(s: &Spec, dir: &Path, out: &Path) -> (String, String) {
             e(cc),
             e(&head)
         ));
-        country_nav.push((format!("cc-{cc}"), cc.to_uppercase()));
+        country_nav.push((format!("cc-{cc}"), cc_upper));
     }
+    panel_sets.extend(store_sets.iter().cloned());
     sections.push_str("<h2 class=\"g\" id=\"research\" data-shut>Research</h2>");
     sections.push_str(&filter(
         "country",
@@ -1942,14 +2230,69 @@ fn compare_part(s: &Spec, dir: &Path, out: &Path) -> (String, String) {
     if let Some(warning) = thin_competitor_warning(s, dir) {
         head_notes.push_str(&format!("<p class=\"note thin\">{}</p>", e(warning)));
     }
-    (format!("{nav_html}{head_notes}{sections}"), default_draft)
+    let app_json = if mk.you {
+        let app_meta = store_meta_with_fallback(dir, &mk.app_name, &primary, &primary);
+        let display_name = app_meta
+            .as_ref()
+            .map(|(_, x)| x.name.as_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or(mk.app_name.as_str());
+        let app_icon =
+            resolve_app_icon(s, dir, &mk.app_name, &primary, &primary).map(|p| rel_media(out, &p));
+        serde_json::json!({
+            "slug": "me",
+            "name": display_name,
+            "sub": mk.subtitle,
+            "icon": app_icon,
+            "letter": first_letter(display_name),
+        })
+    } else {
+        serde_json::Value::Null
+    };
+    let sets_json: Vec<serde_json::Value> = panel_sets
+        .iter()
+        .map(|ps| {
+            let frames: Vec<serde_json::Value> = ps
+                .frames
+                .iter()
+                .take(3)
+                .map(|f| {
+                    let src = rel_media(out, &f.file);
+                    if let Some((si, total)) = f.slice {
+                        serde_json::json!({ "src": src, "slice": [si, total] })
+                    } else {
+                        serde_json::json!({ "src": src })
+                    }
+                })
+                .collect();
+            let mut m = serde_json::Map::new();
+            m.insert("id".into(), serde_json::json!(ps.id));
+            if let Some(alias) = &ps.alias {
+                m.insert("alias".into(), serde_json::json!(alias));
+            }
+            m.insert("label".into(), serde_json::json!(ps.label));
+            m.insert("cc".into(), serde_json::json!(ps.cc));
+            m.insert("ad".into(), serde_json::json!(ps.ad));
+            m.insert("frames".into(), serde_json::Value::Array(frames));
+            serde_json::Value::Object(m)
+        })
+        .collect();
+    let cmp_json = serde_json::json!({
+        "primary": primary,
+        "app": app_json,
+        "countries": panel_countries,
+        "sets": sets_json,
+    })
+    .to_string()
+    .replace('<', "\\u003c");
+    (format!("{nav_html}{head_notes}{sections}"), cmp_json)
 }
 
 pub fn compare_book(s: &Spec, _dir: &Path) -> String {
     let app = opt_string(get(s, "app.name")).unwrap_or_else(|| "App".into());
     if has_competitors(s) {
         format!(
-            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}: compare</title><script>(function(){{var h=location.hash.slice(1),t=\"design.html#part=compare\";if(h){{if(h.indexOf(\"=\")>=0){{var p=new URLSearchParams(h),c=p.get(\"cmp\");if(c)t+=\"&cmp=\"+encodeURIComponent(c).replace(/%2C/g,\",\")}}else{{t=\"design.html#\"+h}}}}location.replace(t)}})()</script><noscript><meta http-equiv=\"refresh\" content=\"0;url=design.html#part=compare\"></noscript></head><body><p>Compare is now part of the design book: <a href=\"design.html#part=compare\">open Compare in design.html</a>.</p></body></html>\n",
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}: compare</title><script>(function(){{var h=location.hash.slice(1),t=\"design.html#part=compare\";if(h){{if(h.indexOf(\"=\")>=0){{var p=new URLSearchParams(h),k=[\"cmp\",\"order\",\"hide\",\"w\"];for(var i=0;i<k.length;i++){{var v=p.get(k[i]);if(v!==null)t+=\"&\"+k[i]+\"=\"+encodeURIComponent(v).replace(/%2C/g,\",\")}}}}else{{t=\"design.html#\"+h}}}}location.replace(t)}})()</script><noscript><meta http-equiv=\"refresh\" content=\"0;url=design.html#part=compare\"></noscript></head><body><p>Compare is now part of the design book: <a href=\"design.html#part=compare\">open Compare in design.html</a>.</p></body></html>\n",
             e(&app)
         )
     } else {
@@ -3280,7 +3623,23 @@ fn locale_label(loc: &str) -> String {
         "de" => "Deutsch".into(),
         "es" => "Español".into(),
         "fr" => "Français".into(),
+        "it" => "Italiano".into(),
+        "pt" => "Português".into(),
+        "nl" => "Nederlands".into(),
+        "sv" => "Svenska".into(),
+        "da" => "Dansk".into(),
+        "nb" | "nn" | "no" => "Norsk".into(),
+        "fi" => "Suomi".into(),
+        "cs" => "Čeština".into(),
+        "pl" => "Polski".into(),
+        "uk" => "Українська".into(),
         "ru" => "Русский".into(),
+        "tr" => "Türkçe".into(),
+        "zh" => "中文".into(),
+        "ja" => "日本語".into(),
+        "ko" => "한국어".into(),
+        "vi" => "Tiếng Việt".into(),
+        "th" => "ไทย".into(),
         "id" => "Bahasa Indonesia".into(),
         other => {
             let mut c = other.chars();
@@ -3291,7 +3650,13 @@ fn locale_label(loc: &str) -> String {
     }
 }
 
-fn store_part(s: &Spec, dir: &Path, out: &Path, store: &Mapping) -> String {
+fn store_part(
+    s: &Spec,
+    dir: &Path,
+    out: &Path,
+    store: &Mapping,
+    allow_compare: bool,
+) -> (String, Vec<PanelSet>) {
     let play_files = scan_files(dir, store.get(yaml_key("play")), true);
     let play = if !play_files.is_empty() {
         format!(
@@ -3320,6 +3685,7 @@ fn store_part(s: &Spec, dir: &Path, out: &Path, store: &Mapping) -> String {
         String::new()
     };
     let locales = string_list(get(s, "market.locales"));
+    let ccs = countries(s);
     let unlisted: HashSet<String> = listify(store.get(yaml_key("unlisted")))
         .into_iter()
         .map(|x| x.to_lowercase())
@@ -3341,34 +3707,103 @@ fn store_part(s: &Spec, dir: &Path, out: &Path, store: &Mapping) -> String {
         };
         format!("{} ({}{})", locale_label(loc), dir_name(loc), suffix)
     };
-    let secs = locales
-        .iter()
-        .map(|loc| {
-            let d = dir_name(loc);
-            let pattern = dir.join(opt_string(store.get(yaml_key("frames"))).unwrap_or_default().replace("{locale}", &d));
-            let mut files = scan_files(dir, Some(&Value::String(pattern.to_string_lossy().to_string())), true);
-            let patstr = pattern.to_string_lossy().to_string();
-            if regex::Regex::new(r"(?:^|[\\/])\*\.(jpe?g|png|webp)$").unwrap().is_match(&patstr) {
-                let alt = regex::Regex::new(r"\*\.(jpe?g|png|webp)$").unwrap().replace(&patstr, "**/*.jpg").to_string();
-                files.extend(scan_files(dir, Some(&Value::String(alt)), true));
-                files.sort();
-                files.dedup();
+    let mut title_counts = BTreeMap::<String, usize>::new();
+    for loc in &locales {
+        *title_counts.entry(title(loc)).or_insert(0) += 1;
+    }
+    let mut panel_sets = Vec::new();
+    let mut secs = String::new();
+    let flat_glob_re = regex::Regex::new(r"(?:^|[\\/])\*\.(jpe?g|png|webp)$").unwrap();
+    let flat_ext_re = regex::Regex::new(r"\*\.(jpe?g|png|webp)$").unwrap();
+    for loc in &locales {
+        let d = dir_name(loc);
+        let pattern = dir.join(
+            opt_string(store.get(yaml_key("frames")))
+                .unwrap_or_default()
+                .replace("{locale}", &d),
+        );
+        let mut files = scan_files(
+            dir,
+            Some(&Value::String(pattern.to_string_lossy().to_string())),
+            true,
+        );
+        let patstr = pattern.to_string_lossy().to_string();
+        if flat_glob_re.is_match(&patstr) {
+            let alt = flat_ext_re.replace(&patstr, "**/*.jpg").to_string();
+            files.extend(scan_files(dir, Some(&Value::String(alt)), true));
+            files.sort();
+            files.dedup();
+        }
+        let name = title(loc);
+        let magic = patstr
+            .find(['*', '?', '{', '}', '[', ']'])
+            .unwrap_or(patstr.len());
+        let base = if magic < patstr.len() {
+            patstr[..magic].to_string()
+        } else {
+            format!("{}/", pattern.parent().unwrap_or(dir).to_string_lossy())
+        };
+        let tiles = files
+            .iter()
+            .map(|f| {
+                let r = e(rel_media(out, f));
+                let fs = f.to_string_lossy().replace('\\', "/");
+                let key = if fs.starts_with(&base) {
+                    fs[base.len()..].to_string()
+                } else {
+                    f.file_name()
+                        .and_then(|x| x.to_str())
+                        .unwrap_or("")
+                        .to_string()
+                };
+                format!("<a href=\"{r}\" target=\"_blank\" data-l=\"{}\" data-k=\"store\" data-kinds=\"store\" data-key=\"store-{}\"><img src=\"{r}\" loading=\"lazy\" alt=\"{} · {}\"></a>", e(loc), e(&key), e(&name), e(f.file_name().and_then(|x| x.to_str()).unwrap_or("")))
+            })
+            .join("");
+        let cmp_btn = if allow_compare && !files.is_empty() {
+            let set_id = format!("store-{}", slug(loc));
+            let (cc, matched) = country_for_locale(&d, loc, &ccs);
+            let panel_name = if title_counts.get(&name).copied().unwrap_or(0) > 1
+                && !d.eq_ignore_ascii_case(loc)
+            {
+                format!("{name} · {loc}")
+            } else {
+                name.clone()
+            };
+            let label = if matched {
+                format!("Store · {panel_name}")
+            } else {
+                format!("Store · {panel_name} · beside {}", cc.to_uppercase())
+            };
+            panel_sets.push(PanelSet {
+                id: set_id.clone(),
+                alias: None,
+                label: label.clone(),
+                cc,
+                ad: false,
+                frames: expand_slices(files, 1),
+            });
+            format!(
+                "<div class=\"cmp-act\"><button type=\"button\" class=\"cmpb\" data-cmp=\"{}\" aria-pressed=\"false\" aria-label=\"Compare {}\">+ Compare</button></div>",
+                e(&set_id),
+                e(&label)
+            )
+        } else {
+            String::new()
+        };
+        secs.push_str(&format!(
+            "<h2 class=\"g\" id=\"as-{}\">{}</h2>{cmp_btn}{}",
+            e(loc),
+            e(&name),
+            if tiles.is_empty() {
+                format!(
+                    "<p class=\"note\" data-l=\"{}\" data-k=\"store\">No store frames yet.</p>",
+                    e(loc)
+                )
+            } else {
+                format!("<div class=\"asf\">{tiles}</div>")
             }
-            let name = title(loc);
-            let magic = patstr.find(['*', '?', '{', '}', '[', ']']).unwrap_or(patstr.len());
-            let base = if magic < patstr.len() { patstr[..magic].to_string() } else { format!("{}/", pattern.parent().unwrap_or(dir).to_string_lossy()) };
-            let tiles = files
-                .iter()
-                .map(|f| {
-                    let r = e(rel_media(out, f));
-                    let fs = f.to_string_lossy().replace('\\', "/");
-                    let key = if fs.starts_with(&base) { fs[base.len()..].to_string() } else { f.file_name().and_then(|x| x.to_str()).unwrap_or("").to_string() };
-                    format!("<a href=\"{r}\" target=\"_blank\" data-l=\"{}\" data-k=\"store\" data-kinds=\"store\" data-key=\"store-{}\"><img src=\"{r}\" loading=\"lazy\" alt=\"{} · {}\"></a>", e(loc), e(&key), e(&name), e(f.file_name().and_then(|x| x.to_str()).unwrap_or("")))
-                })
-                .join("");
-            format!("<h2 class=\"g\" id=\"as-{}\">{}</h2>{}", e(loc), e(&name), if tiles.is_empty() { format!("<p class=\"note\" data-l=\"{}\" data-k=\"store\">No store frames yet.</p>", e(loc)) } else { format!("<div class=\"asf\">{tiles}</div>") })
-        })
-        .join("");
+        ));
+    }
     let nav = if !locales.is_empty() {
         format!(
             "<div class=\"nav\">{}{}</div>",
@@ -3385,7 +3820,7 @@ fn store_part(s: &Spec, dir: &Path, out: &Path, store: &Mapping) -> String {
     } else {
         String::new()
     };
-    nav + &play + &secs
+    (nav + &play + &secs, panel_sets)
 }
 
 fn reference_part(s: &Spec, dir: &Path, out: &Path) -> String {
@@ -3617,7 +4052,7 @@ input[type=radio]{position:absolute;opacity:0}.fb{position:sticky;top:0;z-index:
 .b .tn{position:relative;width:calc(390px*var(--s));height:calc(844px*var(--s));overflow:hidden;border-radius:14px;border:1px solid var(--hair);background:#fff}.tn img{display:block;max-width:none;position:relative}.tn:has(> img) .nc{visibility:hidden}.tn .nc{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:10px;font-size:12px;color:var(--muted);background:var(--surface)}.b .tn img{transform:scale(var(--s));transform-origin:0 0}.b .tn a{position:absolute;inset:0}.tn a.cap{position:absolute;inset:0;z-index:1;background:#fff}.tn a.cap img{width:100%;height:100%;object-fit:cover;object-position:top;transform:none;margin:0;left:0}.tn a.cap.fit img{object-fit:contain;background:var(--surface)}figure.c:not(:has(a.cap)) figcaption b::after{content:" · board"}.b .tn:hover{outline:2px solid var(--accent)}
 .tl{margin-top:4px;font-size:11px;line-height:1.4;color:var(--muted);max-width:min(448px,42vw)}.b .tl{max-width:calc(390px*var(--s))}h3.rs{font-size:17px;margin:26px 0 0}h4.sub,.row h4{font-size:13px;margin:16px 0 0;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}.pr .s.n .sh{width:150px;max-height:325px}.pr .s.w .sh{width:340px;max-height:260px}.pr .s.w figcaption{max-width:340px}.lv .tn{position:relative;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.lv,.lv .tn{max-width:100%}.lv .tn img[width]{width:100%;height:auto}.lv .tn a{position:absolute;inset:0}.lv figcaption a{color:var(--accent)}figcaption{margin-top:6px;font-size:12px;color:var(--muted);max-width:calc(390px*var(--s))}
 .s .sh{border-radius:12px;border:1px solid var(--hair);overflow:hidden;background:#fff}.s.n .sh{width:200px;max-height:440px;overflow-y:auto}.s.w .sh{width:min(560px,100%);max-height:380px;overflow-y:auto}.s img{display:block;width:100%}.s figcaption{max-width:min(560px,100%)}.s.n figcaption{max-width:200px}.s span{color:var(--muted)}
-.note{color:var(--muted)}.asf{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px}.asf img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc{display:grid;grid-template-columns:61fr 39fr;gap:12px;align-items:start;margin-top:12px}.asc img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc figcaption{max-width:none}@media (max-width:900px){.asc{grid-template-columns:1fr}.asf{grid-template-columns:repeat(3,minmax(0,1fr))}}.prow{width:100%}.prow .fs{flex-wrap:nowrap;align-items:center;overflow-x:auto;padding:2px 2px 8px}.prow .fs>*{flex:none}.pair.w .sh{width:min(440px,40vw);max-height:280px}.pair.n .sh{width:180px;max-height:390px}.sh.none{display:flex;align-items:center;justify-content:center;height:180px;color:var(--muted);font-size:13px;background:var(--surface)}.arr{font-size:22px;color:var(--muted)}.wb .tn{position:relative;width:min(448px,42vw);aspect-ratio:1280/800;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.wb .tn img{transform:scale(.35);transform-origin:0 0}.wb .tn a{position:absolute;inset:0}.wb .tn img.ph{position:absolute;left:50%;margin-left:-195px;transform:scale(.33);transform-origin:50% 0}@media (max-width:900px){.prow .fs{flex-wrap:wrap}}
+.note{color:var(--muted)}.asf{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px}.asf img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc{display:grid;grid-template-columns:61fr 39fr;gap:12px;align-items:start;margin-top:12px}.asc img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc figcaption{max-width:none}@media (max-width:900px){.asc{grid-template-columns:1fr}.asf{grid-template-columns:repeat(3,minmax(0,1fr))}}.prow{width:100%}.prow .fs{flex-wrap:nowrap;align-items:center;overflow-x:auto;padding:2px 2px 8px}.prow .fs>*{flex:none}.pair.w .sh{width:min(440px,40vw);max-width:100%;max-height:280px}.pair.n .sh{width:180px;max-height:390px}.sh.none{display:flex;align-items:center;justify-content:center;height:180px;color:var(--muted);font-size:13px;background:var(--surface)}.arr{font-size:22px;color:var(--muted)}.wb .tn{position:relative;width:min(448px,42vw);max-width:100%;aspect-ratio:1280/800;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.wb .tn img{transform:scale(.35);transform-origin:0 0}.wb .tn a{position:absolute;inset:0}.wb .tn img.ph{position:absolute;left:50%;margin-left:-195px;transform:scale(.33);transform-origin:50% 0}@media (max-width:900px){.prow .fs{flex-wrap:wrap}}
 details.c>summary{list-style:none;cursor:pointer;display:flex;align-items:baseline;gap:8px}details.c>summary::-webkit-details-marker{display:none}details.c>summary::before{content:"";width:7px;height:7px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:translateY(-2px) rotate(-45deg);transition:transform .15s;flex:none;align-self:center}details.c[open]>summary::before{transform:translateY(-3px) rotate(45deg)}details.c>summary>*{margin-bottom:0}details.c>summary>h3,details.c>summary>h4.sub{margin:0}details.c.l2{margin-top:22px}details.c.l3{margin-top:14px}details.c.l1>summary{border-top:1px solid var(--hair);margin-top:40px;padding-top:8px}details.c.l1>summary>h2.g{border-top:0;margin:0;padding:0}.xa{display:flex;gap:8px;margin:14px 0 0}.xa button{font:600 12px/1 system-ui,sans-serif;color:var(--muted);background:var(--surface);border:1px solid var(--hair);border-radius:8px;padding:7px 10px;cursor:pointer}@media (prefers-reduced-motion:reduce){details.c>summary::before{transition:none}}
 "##;
 
@@ -3821,22 +4256,23 @@ pub fn design_book(s: &Spec, dir: &Path) -> String {
             },
         );
     }
-    if has_store {
-        panes.insert(
-            "store",
-            if has_store_content {
-                store_part(s, dir, &out, store.unwrap())
-            } else {
-                empty_part("store", "App Store & Play")
-            },
-        );
-    }
     let has_compare = has_competitors(s);
-    let mut default_cmp = String::new();
+    let mut store_panel_sets = Vec::new();
+    if has_store {
+        let store_html = if has_store_content {
+            let (html, sets) = store_part(s, dir, &out, store.unwrap(), has_compare);
+            store_panel_sets = sets;
+            html
+        } else {
+            empty_part("store", "App Store & Play")
+        };
+        panes.insert("store", store_html);
+    }
+    let mut cmp_data_json = String::new();
     if has_compare {
-        let (compare_html, def_cmp) = compare_part(s, dir, &out);
+        let (compare_html, json) = compare_part(s, dir, &out, &store_panel_sets);
         panes.insert("compare", compare_html);
-        default_cmp = def_cmp;
+        cmp_data_json = json;
     }
     if has_reference {
         panes.insert(
@@ -3968,26 +4404,32 @@ pub fn design_book(s: &Spec, dir: &Path) -> String {
     let pane_html = order
         .iter()
         .map(|(k, _, cls)| {
-            let extra = if *k == "compare" && !default_cmp.is_empty() {
-                format!(" data-default-cmp=\"{}\"", e(&default_cmp))
-            } else {
-                String::new()
-            };
             format!(
-                "<div class=\"pane {cls}\"{extra}>{}</div>",
+                "<div class=\"pane {cls}\">{}</div>",
                 panes.get(k).cloned().unwrap_or_default()
             )
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let extra_css = if has_compare { COMPARE_CSS } else { "" };
+    let extra_css = if has_compare {
+        format!("{COMPARE_CSS}{COMPARE_PANEL_CSS}")
+    } else {
+        String::new()
+    };
+    let panel_html = if has_compare {
+        format!(
+            "<aside id=\"cmpd\" role=\"region\" aria-label=\"Compare store sets\" hidden></aside><button type=\"button\" id=\"cmpbar\" hidden></button><script type=\"application/json\" id=\"cmp-data\">{cmp_data_json}</script>"
+        )
+    } else {
+        String::new()
+    };
     let extra_script = if has_compare {
-        COMPARE_BOARD_SCRIPT
+        COMPARE_PANEL_SCRIPT
     } else {
         ""
     };
     format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{} design book</title><style>{}{extra_css}</style></head><body><div class=\"wrap\">\n<h1>{} design book</h1><p class=\"lede\">{}</p>{}{}\n<div class=\"fb\">{}<div class=\"f\" data-fb=\"part\"><span>App part</span>{}</div></div>\n{}\n</div><script>{DESIGN_SCRIPT}{extra_script}</script></body></html>",
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{} design book</title><style>{}{extra_css}</style></head><body><div class=\"wrap\">\n<h1>{} design book</h1><p class=\"lede\">{}</p>{}{}\n<div class=\"fb\">{}<div class=\"f\" data-fb=\"part\"><span>App part</span>{}</div></div>\n{}\n</div>{panel_html}<script>{DESIGN_SCRIPT}{extra_script}</script></body></html>",
         e(opt_string(get(s, "app.name")).unwrap_or_else(|| "App".into())),
         design_css(s),
         e(opt_string(get(s, "app.name")).unwrap_or_else(|| "App".into())),

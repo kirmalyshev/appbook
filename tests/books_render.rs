@@ -934,12 +934,12 @@ fn compare_board_sets_then_country_columns_current_and_drafts() {
     assert!(c.find("id=\"cc-de\"").unwrap() < c.find("id=\"research\"").unwrap());
     assert!(!c.contains("data-flt=\"set\""));
 
-    // One card per set; Live is current, the others carry + Compare
+    // One card per set; Live keeps current badge and every set carries + Compare
     assert!(sets.contains("<div class=\"c top\" data-set=\"live\">"));
     assert!(sets.contains("<span class=\"tag cur\">current</span>"));
-    assert!(sets.contains("data-cmp=\"draft-a\""));
-    assert!(sets.contains("data-cmp=\"panorama\""));
-    assert!(!sets.contains("data-cmp=\"live\""));
+    assert!(sets.contains("data-cmp=\"us-live\""));
+    assert!(sets.contains("data-cmp=\"us-draft-a\""));
+    assert!(sets.contains("data-cmp=\"us-panorama\""));
     assert_eq!(
         sets.matches("creatives/pano/banner.png\" loading").count(),
         1
@@ -956,14 +956,15 @@ fn compare_board_sets_then_country_columns_current_and_drafts() {
     let us = section(&c, "id=\"cc-us\"", "id=\"cc-de\"");
     let de = section(&c, "id=\"cc-de\"", "id=\"research\"");
 
-    // CURRENT column + Draft A shown by default, Panorama hidden until + Compare
-    assert!(us.contains("<div class=\"c col cur\">"));
-    assert!(us.contains("<div class=\"c col\" data-col=\"draft-a\">"));
-    assert!(us.contains("<div class=\"c col\" data-col=\"panorama\" hidden>"));
-    assert!(c.contains("data-default-cmp=\"draft-a\""));
+    // CURRENT column + all draft columns visible, each with + Compare into the side panel
+    assert!(us.contains("<div class=\"c col cur\" data-col=\"us-live\">"));
+    assert!(us.contains("<div class=\"c col\" data-col=\"us-draft-a\">"));
+    assert!(us.contains("<div class=\"c col\" data-col=\"us-panorama\">"));
+    assert!(de.contains("data-cmp=\"de-draft-a\""));
+    assert!(c.contains("id=\"cmp-data\""));
 
     // Inside the current search phone: app row first, then NutriFaux, then FitFable, 3 shots each
-    let cur = section(us, "c col cur", "data-col=\"draft-a\"");
+    let cur = section(us, "c col cur", "data-col=\"us-draft-a\"");
     let us_search = section(cur, "dev mk-search", "dev mk-product");
     let app_pos = us_search.find("mk-row mk-you").expect("no app row");
     let nf_pos = us_search.find("NutriFaux Tracker").expect("no NutriFaux");
@@ -977,14 +978,14 @@ fn compare_board_sets_then_country_columns_current_and_drafts() {
     assert!(!us_search.contains("../store/fitfable/us/04.jpg"));
 
     // Panorama column: 3 slices and an Ad-tinted row
-    let pano = &us[us.find("data-col=\"panorama\"").unwrap()..];
+    let pano = &us[us.find("data-col=\"us-panorama\"").unwrap()..];
     let pano_search = section(pano, "dev mk-search", "dev mk-product");
     assert!(pano_search.contains("mk-row mk-you ad"));
     assert!(pano_search.contains("<div class=\"mk-adt\">Ad</div>"));
     assert_eq!(pano_search.matches("class=\"mk-slice\"").count(), 3);
 
     // Draft A product phone has the full 4-frame strip
-    let draft = section(us, "data-col=\"draft-a\"", "data-col=\"panorama\"");
+    let draft = section(us, "data-col=\"us-draft-a\"", "data-col=\"us-panorama\"");
     let prod = &draft[draft.find("dev mk-product").expect("no product phone")..];
     assert!(prod.contains("../creatives/store/a/04.png"));
     assert!(prod.contains("src=\"../assets/icon.png\""));
@@ -1022,10 +1023,12 @@ fn compare_board_final_set_on_top_and_per_country_query_map() {
     assert!(c.contains(
         "<h2 class=\"g\" id=\"cc-de\" data-cc=\"de\">DE · Germany — kalorienzähler</h2>"
     ));
-    // no Live fetched: no CURRENT column, the first set is the default compare column
+    // no Live fetched: no CURRENT column, all sets visible with country-scoped + Compare
     assert!(!c.contains("c col cur"));
-    assert!(c.contains("<div class=\"c col\" data-col=\"first\">"));
-    assert!(c.contains("<div class=\"c col\" data-col=\"chosen\" hidden>"));
+    assert!(c.contains("<div class=\"c col\" data-col=\"us-first\">"));
+    assert!(c.contains("<div class=\"c col\" data-col=\"us-chosen\">"));
+    assert!(c.contains("<div class=\"c col\" data-col=\"de-first\">"));
+    assert!(c.contains("<div class=\"c col\" data-col=\"de-chosen\">"));
 }
 
 #[test]
@@ -1427,4 +1430,183 @@ fn compare_html_is_short_redirect_stub_for_books_with_competitors() {
     let d = design_book(&s, dir);
     assert!(d.contains("name=\"part\" value=\"compare\""));
     assert!(d.contains("<div class=\"pane pc\""));
+}
+
+#[test]
+fn store_sets_map_languages_to_countries_and_name_fallback_in_title() {
+    let t = tmp();
+    let dir = t.path();
+    let parse_sets = |yaml_text: &str| -> Vec<serde_json::Value> {
+        let d = design_book(&yaml(yaml_text), dir);
+        let marker = "<script type=\"application/json\" id=\"cmp-data\">";
+        let start = d.find(marker).expect("missing cmp-data") + marker.len();
+        let end = d[start..].find("</script>").expect("unterminated cmp-data");
+        let v: serde_json::Value = serde_json::from_str(&d[start..start + end]).unwrap();
+        v["sets"].as_array().unwrap().clone()
+    };
+
+    // Table test: (folder, locale, countries) -> (country, optional "beside XX" note)
+    // Covers every example across all four reviews.
+    type Case<'a> = (&'a str, &'a str, &'a [&'a str], &'a str, Option<&'a str>);
+    let cases: &[Case<'_>] = &[
+        // Review 1: language -> country mapping and primary-country fallback
+        (
+            "en",
+            "en",
+            &["US", "SE", "DK", "CZ", "UA", "CN"],
+            "us",
+            None,
+        ),
+        (
+            "sv",
+            "sv",
+            &["US", "SE", "DK", "CZ", "UA", "CN"],
+            "se",
+            None,
+        ),
+        (
+            "da",
+            "da",
+            &["US", "SE", "DK", "CZ", "UA", "CN"],
+            "dk",
+            None,
+        ),
+        (
+            "cs",
+            "cs",
+            &["US", "SE", "DK", "CZ", "UA", "CN"],
+            "cz",
+            None,
+        ),
+        (
+            "uk",
+            "uk",
+            &["US", "SE", "DK", "CZ", "UA", "CN"],
+            "ua",
+            None,
+        ),
+        (
+            "zh",
+            "zh",
+            &["US", "SE", "DK", "CZ", "UA", "CN"],
+            "cn",
+            None,
+        ),
+        ("sv", "sv", &["US", "DE"], "us", Some("beside US")),
+        // Review 2: missing named region carries "beside XX" even on language hit
+        ("de", "de", &["US", "GB", "DE"], "de", None),
+        (
+            "de-CH",
+            "de-CH",
+            &["US", "GB", "DE"],
+            "de",
+            Some("beside DE"),
+        ),
+        ("pt-PT", "pt-PT", &["US", "BR"], "br", Some("beside BR")),
+        ("de-CH", "de-CH", &["US", "CH"], "ch", None),
+        // Review 3: parts.store.dirs folder region, 3-digit regions, es-419 LatAm before ES
+        ("en-GB", "en", &["US", "GB", "ES", "MX"], "gb", None),
+        ("en-AU", "en", &["US", "ES"], "us", Some("beside US")),
+        ("german", "de", &["US", "GB", "DE"], "de", None),
+        ("es-419", "es-419", &["US", "GB", "ES", "MX"], "mx", None),
+        ("es-419", "es-419", &["US", "AR", "ES"], "ar", None),
+        ("es-419", "es-419", &["US", "ES"], "es", Some("beside ES")),
+        ("en-001", "en-001", &["US", "GB"], "us", Some("beside US")),
+        // Review 4: regional locale reusing bare language folder, en_GB, and nested folder paths
+        ("en", "en-GB", &["US", "GB"], "gb", None),
+        ("de", "de-CH", &["DE", "CH"], "ch", None),
+        ("pt", "pt-PT", &["BR", "PT"], "pt", None),
+        ("de", "de-CH", &["US", "DE"], "de", Some("beside DE")),
+        ("en_GB", "en", &["US", "GB"], "gb", None),
+        ("en-GB/iphone", "en", &["US", "GB"], "gb", None),
+        ("ios/en-GB/iphone", "en", &["US", "GB"], "gb", None),
+        ("en/en-GB", "en", &["US", "GB"], "gb", None),
+        ("ui/en-GB", "en", &["US", "GB"], "gb", None),
+        ("tv/en-GB", "en", &["US", "GB"], "gb", None),
+        ("my/de", "de", &["US", "MY", "DE"], "de", None),
+        ("gb", "en", &["US", "GB"], "gb", None),
+        ("au", "en", &["US", "AU"], "au", None),
+        ("mx", "es", &["ES", "MX"], "mx", None),
+        ("at", "de", &["DE", "AT"], "at", None),
+        ("gb/en", "en", &["US", "GB"], "us", None),
+        ("en-US", "en-GB", &["US", "GB"], "us", None),
+        ("en-AU", "en-GB", &["US", "GB"], "gb", None),
+    ];
+
+    for &(folder, loc, ccs, want_cc, want_note) in cases {
+        let p = dir.join("frames").join(folder);
+        fs::create_dir_all(&p).unwrap();
+        fs::write(p.join("01.jpg"), "").unwrap();
+        let cc_list = ccs.join(", ");
+        let dirs_block = if folder == loc {
+            String::new()
+        } else {
+            format!("    dirs:\n      \"{loc}\": \"{folder}\"\n")
+        };
+        let yaml_text = format!(
+            "app:\n  name: Demo\nmarket:\n  countries: [{cc_list}]\n  locales: [\"{loc}\"]\nparts:\n  store:\n    frames: frames/{{locale}}/*.jpg\n{dirs_block}competitors:\n  - name: Rival\n    app_store_id: ''\n"
+        );
+        let sets = parse_sets(&yaml_text);
+        let set_id = format!("store-{}", loc.to_ascii_lowercase().replace('_', "-"));
+        let s = sets
+            .iter()
+            .find(|x| x["id"].as_str() == Some(set_id.as_str()))
+            .unwrap_or_else(|| {
+                panic!("missing set {set_id} for folder={folder} loc={loc}: {sets:?}")
+            });
+        assert_eq!(
+            s["cc"].as_str(),
+            Some(want_cc),
+            "folder={folder} loc={loc} ccs={ccs:?}: {s}"
+        );
+        let label = s["label"].as_str().unwrap();
+        match want_note {
+            Some(note) => assert!(
+                label.ends_with(&format!(" · {note}")),
+                "expected '{note}' in label for folder={folder} loc={loc} ccs={ccs:?}, got '{label}'"
+            ),
+            None => assert!(
+                !label.contains("beside"),
+                "unexpected fallback note for folder={folder} loc={loc} ccs={ccs:?}, got '{label}'"
+            ),
+        }
+    }
+
+    // Equal folder labels must never yield duplicate set titles: show the locale too
+    let dup_shared = parse_sets(
+        "app:\n  name: Demo\nmarket:\n  countries: [US, GB]\n  locales: [en, en-GB]\nparts:\n  store:\n    frames: frames/{locale}/*.jpg\n    dirs:\n      en-GB: en\ncompetitors:\n  - name: Rival\n    app_store_id: ''\n",
+    );
+    let find = |sets: &[serde_json::Value], id: &str| {
+        sets.iter()
+            .find(|x| x["id"].as_str() == Some(id))
+            .unwrap_or_else(|| panic!("missing set {id}"))
+            .clone()
+    };
+    let s_en = find(&dup_shared, "store-en");
+    let s_gb = find(&dup_shared, "store-en-gb");
+    assert_eq!(s_en["cc"], serde_json::json!("us"));
+    assert_eq!(s_gb["cc"], serde_json::json!("gb"));
+    assert_eq!(s_en["label"], serde_json::json!("Store · English (en)"));
+    assert_eq!(
+        s_gb["label"],
+        serde_json::json!("Store · English (en) · en-GB")
+    );
+    assert_ne!(s_en["label"], s_gb["label"]);
+
+    let dup_both = parse_sets(
+        "app:\n  name: Demo\nmarket:\n  countries: [US, GB]\n  locales: [en-US, en-GB]\nparts:\n  store:\n    frames: frames/{locale}/*.jpg\n    dirs:\n      en-US: en\n      en-GB: en\ncompetitors:\n  - name: Rival\n    app_store_id: ''\n",
+    );
+    let s_us2 = find(&dup_both, "store-en-us");
+    let s_gb2 = find(&dup_both, "store-en-gb");
+    assert_eq!(s_us2["cc"], serde_json::json!("us"));
+    assert_eq!(s_gb2["cc"], serde_json::json!("gb"));
+    assert_eq!(
+        s_us2["label"],
+        serde_json::json!("Store · English (en) · en-US")
+    );
+    assert_eq!(
+        s_gb2["label"],
+        serde_json::json!("Store · English (en) · en-GB")
+    );
+    assert_ne!(s_us2["label"], s_gb2["label"]);
 }

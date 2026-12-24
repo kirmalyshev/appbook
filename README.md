@@ -27,8 +27,8 @@ The agent installs appbook, asks you three questions, and builds both books.
 
 ## What you get
 
-- **compare-book** (`book/compare.html`): your app first (name, pitch and price points, even with no App Store listing), then your competitors side by side, with their App Store listings, prices and claims.
-- **design-book** (`book/design.html`): six app parts behind one switch — Landing, Mobile app, Web application, Desktop app, App Store & Play, and Reference — with locale, design-type and part filters kept in the URL hash and collapsible sections.
+- **design-book** (`book/design.html`): one page with the app parts behind one switch — Landing, Mobile app, Web application, Desktop app, App Store & Play, Compare, and Reference — with locale, design-type and part filters kept in the URL hash, collapsible sections, and a resizable Compare side panel for comparing several store sets side by side beside competitors.
+- **compare redirect** (`book/compare.html`): a short page that redirects to `book/design.html#part=compare` (or `book/design.html` when there are no competitors) and keeps `#cmp=` from old links.
 
 ## Install details
 
@@ -89,11 +89,11 @@ product/appbook/
 It asks only the questions your file does not answer yet, saves after every answer, downloads the competitors'
 App Store listings, captures their public pages (`competitors[].url`) for Reference, takes pictures of your screen
 designs, builds both pages and prints where they are. A competitor
-with `app_store_id: ""` is answered as not on the App Store: no search, and one line saying so in the compare-book.
-A confirmed id missing from one market country's store is likewise a fact, not a failure: fetch prints `not sold in <CC>`, caches it, and compare.html shows it for that country.
+with `app_store_id: ""` is answered as not on the App Store: no search, and one line saying so in the Compare part of `design.html`.
+A confirmed id missing from one market country's store is likewise a fact, not a failure: fetch prints `not sold in <CC>`, caches it, and `design.html#part=compare` shows it for that country.
 A competitor with no id is searched by name; fetch prints the proposed match, its store URL and the other candidates, uses the
 match only for that run's gitignored store cache, and never writes it into `appbook.yaml`. Write the id there only after the person confirms it.
-Optional `app.keywords` are App Store search phrases used by `appbook discover`; when absent, discovery derives up to five phrases from the app's name and pitch. Discovery prints at most ten cache-only candidates and writes nothing. When fewer than three competitors have store or landing capture data, the build and compare-book warn to run discovery.
+Optional `app.keywords` are App Store search phrases used by `appbook discover`; when absent, discovery derives up to five phrases from the app's name and pitch. Discovery prints at most ten cache-only candidates and writes nothing. When fewer than three competitors have store or landing capture data, the build and `design.html#part=compare` warn to run discovery.
 Run it again any time: it redoes only what changed. `appbook path/to/appbook.yaml` still works with an explicit file.
 
 ## Try the demo

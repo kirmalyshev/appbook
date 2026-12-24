@@ -1,6 +1,6 @@
 ---
 name: appbook
-description: Grill the person about an App Store app (competitors and where to find info about them, the App Store market, the visual direction) into appbook.yaml, then build a compare-book (competitors side by side) and a design-book (six filterable app parts: Landing, Mobile, Web, Desktop, Store, Reference). USE WHEN appbook, compare-book, design-book, competitor book, "research my competitors for the App Store", "build a design book for my app". NOT FOR writing the boards themselves or App Store listing copy.
+description: Grill the person about an App Store app (competitors and where to find info about them, the App Store market, the visual direction) into appbook.yaml, then build design.html (Landing, Mobile, Web, Desktop, Store, Compare with side panel, Reference). USE WHEN appbook, compare-book, design-book, competitor book, "research my competitors for the App Store", "build a design book for my app". NOT FOR writing the boards themselves or App Store listing copy.
 ---
 
 # appbook
@@ -52,7 +52,7 @@ The tree, each node with what to look up first and the recommended answer:
      they live and who records them. Captured folders also go under `captures:` named like the app's sections.
    - `creatives`: Meta Ad Library, TikTok Creative Center, Apple Ads, Google Ads Transparency Center, YouTube. Per
      competitor, recommend the query or URL for each (e.g. the Ad Library search URL with the app's name). Ask the
-     person to screenshot the ads worth keeping into `creatives/<competitor>/` (file names free); the compare-book shows
+     person to screenshot the ads worth keeping into `creatives/<competitor>/` (file names free); `design.html#part=compare` shows
      them as a strip, and always adds a Meta Ad Library search per country by the app's name.
    - `reviews`: `appbook fetch` already reads the latest App Store reviews per country; ask only what to look for in
      them (complaints, praised features).
@@ -84,16 +84,16 @@ survive. Schema: `src/spec.rs` `Spec`; the demo `examples/mealmark/product/appbo
 
 `appbook fetch <yaml>` pulls every competitor's App Store listing (icon, screenshots, price, rating, description) and its latest reviews (`reviews.json`, up to 50)
 from Apple's public lookup API into `store/<slug>/<cc>/` next to appbook.yaml, one folder per country in `market.countries`
-(a confirmed id with no listing in one country is cached and printed as `not sold in <CC>`, shown in compare.html for that country, and is not a failure; the table row reads the first country). An old
+(a confirmed id with no listing in one country is cached and printed as `not sold in <CC>`, shown in `design.html#part=compare` for that country, and is not a failure; the table row reads the first country). An old
 `store/<slug>/meta.json` is not read: run `appbook fetch --refresh` once. A competitor whose id is absent is searched by name; the printed proposal
 (name, title, seller, id, store URL) and candidates are used for that run only, and fetch never writes them to appbook.yaml. Read the proposal to the
 person and ask `Is this <title> by <seller>? (y / id / -)`: `y` writes the proposed id, an id or store URL writes that id, `-` writes `app_store_id: ""`,
 and blank leaves it unanswered. Until one is written, `appbook missing` keeps naming `competitors.<i>.app_store_id`. `app_store_id: ""` means not on the App Store:
-no search, no failure, and the compare-book says so once per section rather than per country. `--refresh` fetches again.
+no search, no failure, and `design.html#part=compare` says so once per section rather than per country. `--refresh` fetches again.
 
-`appbook build <yaml>` writes `book/compare.html` and the six-part `book/design.html` next to appbook.yaml (the folder's own .gitignore
+`appbook build <yaml>` writes `book/design.html` (with the Compare part and side panel at `design.html#part=compare`) and a short `book/compare.html` redirect next to appbook.yaml (the folder's own .gitignore
 already lists book/ and store/). Then `appbook thumbs <yaml>` captures every board the design book shows that is
 missing or stale, plus every landing URL and competitor `url`, in one Chromium (it installs Chromium itself on first run); run it again
 after a board changes, it renders only what moved. A competitor page that blocks or fails is logged with the competitor
-and URL and skipped without failing the run. Open both, take a screenshot of each, and show the person; say what is still missing
-from `appbook missing` rather than calling the books done.
+and URL and skipped without failing the run. Open `design.html` (and `design.html#part=compare`), take screenshots, and show the person; say what is still missing
+from `appbook missing` rather than calling the book done.

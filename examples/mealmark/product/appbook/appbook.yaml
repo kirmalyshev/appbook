@@ -2,8 +2,22 @@
 # `appbook build examples/mealmark/product/appbook/appbook.yaml` builds both books from it; `fetch` fills the store listing.
 app:
   name: Mealmark
+  subtitle: Snap a plate, get macros
   pitch: Photo calorie tracker that turns one photo of a plate into calories and macros, with a coach in chat
   app_store_id: ""  # not live on the App Store; the glance table still shows Mealmark as "(you)"
+  keywords:
+    US: calorie counter
+    GB: calorie counter
+    DE: kalorienzähler
+  store:
+    sets:
+      - name: Plate hero
+        note: One plate photo and instant macro breakdown.
+        final: true
+        frames: store-frames/{locale}/*.jpg
+      - name: Coach chat
+        note: Leads with the AI coach reply before the meal log.
+        frames: store-sets/coach/{locale}/*.jpg
 market:
   category: Health & Fitness
   countries: [US, GB, DE]
@@ -58,7 +72,8 @@ competitors:
       reviews: []
       pricing: [https://www.platepal.example]
     prices: []  # not captured yet
-    captures: {}
+    captures:
+      store: ref/platepal/appstore
     claims: ["Personal calorie counter, diet planner, nutrition-focused food tracker"]
 direction:
   mood: "Plate & Plan: laconic, white ground, one dark primary button, pictures and simple diagrams over text"
