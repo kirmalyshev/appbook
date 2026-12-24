@@ -1250,7 +1250,7 @@ fn compare_side_panel_add_remove_move_hide_width_reload_and_unknown_link() {
         vec![&json!("us-plate-hero"), &json!("us-coach-chat")]
     );
 
-    // Remove sets with ✕; removing the last one closes the panel
+    // Remove sets with ✕; removing the last one closes the panel and survives reload
     br.eval(
         &legacy,
         r#"document.querySelector('#cmpd .cw[data-set="us-plate-hero"] .cx').click()"#,
@@ -1270,6 +1270,38 @@ fn compare_side_panel_add_remove_move_hide_width_reload_and_unknown_link() {
     );
     assert_eq!(closed["paddingRight"], json!(""));
     assert!(!closed["hash"].as_str().unwrap_or("").contains("cmp="));
+
+    let closed_url = br
+        .eval(&legacy, "location.href")
+        .as_str()
+        .unwrap()
+        .to_string();
+    let after_reload = br.page(&closed_url);
+    let reloaded_closed = br.eval(&after_reload, read_panel);
+    assert_eq!(
+        reloaded_closed["hidden"],
+        json!(true),
+        "removing the last set stays closed on reload: {reloaded_closed}"
+    );
+
+    // An explicit empty #cmp= through compare.html means none (panel stays closed)
+    let empty_cmp = br.page(&format!(
+        "file://{}#cmp=",
+        dir.path().join("book/compare.html").display()
+    ));
+    let empty_state = br.eval(
+        &empty_cmp,
+        r##"({ href: location.href, hidden: document.getElementById("cmpd").hidden, cols: document.querySelectorAll("#cmpd .cw").length })"##,
+    );
+    assert!(
+        empty_state["href"]
+            .as_str()
+            .unwrap_or("")
+            .contains("design.html#part=compare&cmp="),
+        "empty cmp= preserved through compare.html: {empty_state}"
+    );
+    assert_eq!(empty_state["hidden"], json!(true));
+    assert_eq!(empty_state["cols"], json!(0));
 }
 
 #[test]
