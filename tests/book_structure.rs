@@ -149,9 +149,13 @@ impl Browser {
         let sid = a["sessionId"].as_str().unwrap().to_string();
         self.rpc("Page.navigate", json!({ "url": url }), Some(&sid));
         let deadline = Instant::now() + Duration::from_secs(15);
+        let ready_expr = if url.contains("compare.html") {
+            r#"location.pathname.endsWith("design.html") && document.readyState === "complete""#
+        } else {
+            r#"location.href !== "about:blank" && document.readyState === "complete""#
+        };
         loop {
-            let state = self.eval(&sid, "document.readyState");
-            if state.as_str() == Some("complete") {
+            if self.eval(&sid, ready_expr) == json!(true) {
                 break;
             }
             assert!(
@@ -2143,11 +2147,39 @@ fn compare_side_panel_store_cards_switch_address_countries_order_hide_and_respon
                       const panel = document.getElementById("cmpd");
                       const pBox = panel.getBoundingClientRect();
                       const pageOver = document.documentElement.scrollWidth - document.documentElement.clientWidth;
-                      const cutCards = [...panel.querySelectorAll(".srow.card-row .scard")].filter(el => {
-                        const b = el.getBoundingClientRect();
-                        return b.width === 0 || b.height === 0;
-                      }).length;
-                      return { pageOver, cutCards, panelW: Math.round(pBox.width) };
+                      const cutCards = [];
+                      const narrowCaps = [];
+                      for (const col of panel.querySelectorAll(".cw[data-cc]")) {
+                        const dev = col.querySelector(".dev.cards");
+                        const cBox = dev.getBoundingClientRect();
+                        if (dev.scrollWidth > dev.clientWidth + 1) {
+                          cutCards.push({ kind: "dev-overflow", cc: col.dataset.cc, sw: dev.scrollWidth, cw: dev.clientWidth });
+                        }
+                        for (const card of col.querySelectorAll(".srow.card-row .scard")) {
+                          const b = card.getBoundingClientRect();
+                          if (b.width <= 0 || b.height <= 0 || b.left < cBox.left - 1 || b.right > cBox.right + 1) {
+                            cutCards.push({ kind: "card", w: b.width, h: b.height, l: b.left, r: b.right, cl: cBox.left, cr: cBox.right });
+                          }
+                          const img = card.querySelector(".card-media img");
+                          if (img) {
+                            const ib = img.getBoundingClientRect();
+                            if (ib.width <= 0 || ib.height <= 0 || ib.left < cBox.left - 1 || ib.right > cBox.right + 1) {
+                              cutCards.push({ kind: "img", w: ib.width, h: ib.height, l: ib.left, r: ib.right, cl: cBox.left, cr: cBox.right });
+                            }
+                          }
+                          const cap = card.querySelector(".card-cap");
+                          if (cap) {
+                            const cb = cap.getBoundingClientRect();
+                            if (cb.width <= 0 || cb.height <= 0 || cb.left < cBox.left - 1 || cb.right > cBox.right + 1 || cap.scrollWidth > cap.clientWidth + 1) {
+                              cutCards.push({ kind: "cap", w: cb.width, h: cb.height, l: cb.left, r: cb.right, cl: cBox.left, cr: cBox.right, sw: cap.scrollWidth, cw: cap.clientWidth });
+                            }
+                            if (cb.width < b.width - 2) {
+                              narrowCaps.push({ capW: Math.round(cb.width), cardW: Math.round(b.width) });
+                            }
+                          }
+                        }
+                      }
+                      return { pageOver, cutCards, narrowCaps, panelW: Math.round(pBox.width) };
                     })()"##,
                 );
                 assert!(
@@ -2156,8 +2188,13 @@ fn compare_side_panel_store_cards_switch_address_countries_order_hide_and_respon
                 );
                 assert_eq!(
                     layout["cutCards"],
-                    json!(0),
-                    "cut/collapsed card at {width}px {scheme} {view}: {layout}"
+                    json!([]),
+                    "cut/clipped card, image, or caption at {width}px {scheme} {view}: {layout}"
+                );
+                assert_eq!(
+                    layout["narrowCaps"],
+                    json!([]),
+                    "caption must use full card width at {width}px {scheme} {view}: {layout}"
                 );
             }
         }
@@ -2242,5 +2279,221 @@ fn compare_side_panel_store_cards_switch_address_countries_order_hide_and_respon
             "srcLinks": 0,
             "srcText": "javascript:alert(1)",
         })
+    );
+}
+
+#[test]
+fn compare_card_views_show_all_card_competitors_not_sold_fallback_and_country_close() {
+    let _guard = test_lock();
+    let dir = mk();
+    let root = dir.path();
+
+    // 8 store competitors (Rival marked not_sold in DE, plus C1..C7) all with a header card,
+    // plus an off-store card-only competitor (OffStore) with a search card.
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"320\" height=\"180\"><rect width=\"320\" height=\"180\" fill=\"#eee\"/></svg>";
+    fs::create_dir_all(root.join("cards")).unwrap();
+    fs::write(root.join("cards/rival-us.svg"), svg).unwrap();
+    fs::write(root.join("cards/generic.svg"), svg).unwrap();
+
+    let write_meta = |slug_name: &str,
+                      cc: &str,
+                      id: usize,
+                      name: &str,
+                      ratings: u64,
+                      not_sold: bool| {
+        let p = root.join(format!("store/{slug_name}/{cc}"));
+        fs::create_dir_all(&p).unwrap();
+        let body = if not_sold {
+            format!(r#"{{"id":"{id}","name":"{name}","screenshots":[],"not_sold":true}}"#)
+        } else {
+            format!(
+                r#"{{"id":"{id}","name":"{name}","seller":"{name} Co","price":"Free","rating":4.5,"ratings":{ratings},"genre":"Health","screenshots":[]}}"#
+            )
+        };
+        fs::write(p.join("meta.json"), body).unwrap();
+    };
+
+    write_meta("rival", "us", 100001, "Rival", 900, false);
+    write_meta("rival", "de", 100001, "Rival", 0, true);
+    let mut comps_yaml = String::from(
+        "  - name: Rival\n    app_store_id: '100001'\n    store_cards:\n      - kind: header\n        file: cards/rival-us.svg\n        medium: picture\n        country: US\n",
+    );
+    for i in 1..=7 {
+        let name = format!("C{i}");
+        let sl = format!("c{i}");
+        let ratings = (800 - i * 50) as u64;
+        write_meta(&sl, "us", 100001 + i, &name, ratings, false);
+        write_meta(&sl, "de", 100001 + i, &name, ratings, false);
+        comps_yaml.push_str(&format!(
+            "  - name: {name}\n    app_store_id: '{}'\n    store_cards:\n      - kind: header\n        file: cards/generic.svg\n        medium: picture\n",
+            100001 + i
+        ));
+    }
+    comps_yaml.push_str(
+        "  - name: OffStore\n    app_store_id: ''\n    store_cards:\n      - kind: search\n        file: null\n        medium: checked\n",
+    );
+
+    let mut s = load(&root.join("appbook.yaml"));
+    set(&mut s, "market.countries", yaml("[US, DE]\n"));
+    set(&mut s, "competitors", yaml(&comps_yaml));
+    build(&s, root);
+
+    let mut br = Browser::launch();
+    let design_url = format!("file://{}", root.join("book/design.html").display());
+    // Open two US sets + one DE set in Header view.
+    let page = br.page(&format!(
+        "{design_url}#part=compare&cmp=us-plate-hero,us-coach-chat,de-coach-chat&view=header"
+    ));
+    br.rpc(
+        "Emulation.setDeviceMetricsOverride",
+        json!({ "width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": false }),
+        Some(&page),
+    );
+    sleep(Duration::from_millis(150));
+
+    let facts = br.eval(
+        &page,
+        r##"(() => ({
+          usApps: [...document.querySelectorAll('#cmpd .cw[data-cc="us"] .srow[data-app]')].map(r => r.dataset.app),
+          deApps: [...document.querySelectorAll('#cmpd .cw[data-cc="de"] .srow[data-app]')].map(r => r.dataset.app),
+          appsList: [...document.querySelectorAll('#cmpd details.apps input[type=checkbox]')].map(i => i.value),
+          deRivalImg: document.querySelector('#cmpd .cw[data-cc="de"] .srow[data-app="rival"] figure.scard img')?.getAttribute("src") ?? null,
+          deRivalCc: document.querySelector('#cmpd .cw[data-cc="de"] .srow[data-app="rival"] .card-cc')?.textContent ?? null,
+          usSetNames: document.querySelector('#cmpd .cw[data-cc="us"] .ch-sets')?.textContent ?? null,
+          deSetNames: document.querySelector('#cmpd .cw[data-cc="de"] .ch-sets')?.textContent ?? null,
+          offNote: document.querySelector('.pc .mk-off')?.textContent ?? "",
+        }))()"##,
+    );
+    let expected_all = json!(["me", "rival", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "offstore"]);
+    assert_eq!(
+        facts["usApps"], expected_all,
+        "US Header column must list own app + all 8 header competitors + OffStore"
+    );
+    assert_eq!(
+        facts["deApps"], expected_all,
+        "DE Header column must list own app + all 8 header competitors (including not_sold Rival) + OffStore"
+    );
+    assert_eq!(
+        facts["appsList"], expected_all,
+        "Apps checklist in Header view must offer the same apps"
+    );
+    assert_eq!(
+        facts["deRivalImg"],
+        json!("../cards/rival-us.svg"),
+        "not_sold Rival must show its US header card in DE"
+    );
+    assert_eq!(
+        facts["deRivalCc"],
+        json!("US"),
+        "Rival's fallback US card in DE must show US in caption"
+    );
+    assert_eq!(facts["usSetNames"], json!("Plate hero · Coach chat"));
+    assert_eq!(facts["deSetNames"], json!("Coach chat"));
+    assert!(
+        facts["offNote"].as_str().unwrap_or("").contains("OffStore"),
+        "OffStore must stay in Not on the App Store note: {}",
+        facts["offNote"]
+    );
+
+    // Hide c7 and move c6 up in Header -> switch to Frames -> reorder in Frames -> back to Header:
+    // Frames keeps only its 4 competitors per country, and returning to Header keeps c6/c7 order & hide!
+    br.eval(
+        &page,
+        r#"(() => {
+          document.querySelector('#cmpd details.apps input[value="c7"]').click();
+          document.querySelector('#cmpd .cw[data-cc="us"] .srow[data-app="c6"] .mv-btn.up').click();
+          document.querySelector('#cmpd .view-sw button[data-view="frames"]').click();
+        })()"#,
+    );
+    let frames_check = br.eval(
+        &page,
+        r##"({
+          usFramesApps: [...document.querySelectorAll('#cmpd .cw[data-set="us-plate-hero"] .srow[data-app]')].map(r => r.dataset.app),
+          deFramesApps: [...document.querySelectorAll('#cmpd .cw[data-set="de-coach-chat"] .srow[data-app]')].map(r => r.dataset.app),
+          appsList: [...document.querySelectorAll('#cmpd details.apps input[type=checkbox]')].map(i => i.value),
+        })"##,
+    );
+    assert_eq!(
+        frames_check["usFramesApps"],
+        json!(["me", "rival", "c1", "c2", "c3"])
+    );
+    assert_eq!(
+        frames_check["deFramesApps"],
+        json!(["me", "c1", "c2", "c3", "c4"])
+    );
+    assert_eq!(
+        frames_check["appsList"],
+        json!(["me", "rival", "c1", "c2", "c3", "c4"])
+    );
+
+    // Move me down in Frames, then return to Header: c6 must still precede c5, and c7 must stay hidden!
+    br.eval(
+        &page,
+        r#"(() => {
+          document.querySelector('#cmpd .cw[data-set="us-plate-hero"] .srow[data-app="me"] .mv-btn.dn').click();
+          document.querySelector('#cmpd .view-sw button[data-view="header"]').click();
+        })()"#,
+    );
+    let back_to_header = br.eval(
+        &page,
+        r##"({
+          usApps: [...document.querySelectorAll('#cmpd .cw[data-cc="us"] .srow[data-app]')].map(r => r.dataset.app),
+          c7Checked: document.querySelector('#cmpd details.apps input[value="c7"]')?.checked,
+        })"##,
+    );
+    assert_eq!(
+        back_to_header["usApps"],
+        json!(["rival", "me", "c1", "c2", "c3", "c4", "c6", "c5", "offstore"]),
+        "reordering in Frames must not lose card-only / 5th-8th apps or their order"
+    );
+    assert_eq!(back_to_header["c7Checked"], json!(false));
+
+    // Close button on US country column removes BOTH US sets (us-plate-hero and us-coach-chat), leaving DE open
+    br.eval(
+        &page,
+        r#"document.querySelector('#cmpd .cw[data-cc="us"] .cx').click()"#,
+    );
+    let after_us_close = br.eval(
+        &page,
+        r##"({
+          cols: [...document.querySelectorAll('#cmpd .cw[data-cc]')].map(c => c.dataset.cc),
+          hash: location.hash,
+          focusedCc: document.activeElement?.closest(".cw")?.dataset.cc ?? null,
+        })"##,
+    );
+    assert_eq!(after_us_close["cols"], json!(["de"]));
+    assert!(
+        after_us_close["hash"]
+            .as_str()
+            .unwrap_or("")
+            .contains("cmp=de-coach-chat")
+            && !after_us_close["hash"]
+                .as_str()
+                .unwrap_or("")
+                .contains("us-plate-hero")
+            && !after_us_close["hash"]
+                .as_str()
+                .unwrap_or("")
+                .contains("us-coach-chat"),
+        "closing US column must remove all US sets from hash: {after_us_close}"
+    );
+    assert_eq!(after_us_close["focusedCc"], json!("de"));
+
+    // Closing the last country column closes the panel and restores focus to its trigger button
+    br.eval(
+        &page,
+        r#"document.querySelector('#cmpd .cw[data-cc="de"] .cx').click()"#,
+    );
+    let after_last_close = br.eval(
+        &page,
+        r#"({
+          hidden: document.getElementById("cmpd").hidden,
+          activeTag: document.activeElement?.tagName,
+          activeCmp: document.activeElement?.dataset?.cmp ?? null,
+        })"#,
+    );
+    assert_eq!(
+        after_last_close,
+        json!({ "hidden": true, "activeTag": "BUTTON", "activeCmp": "de-coach-chat" })
     );
 }

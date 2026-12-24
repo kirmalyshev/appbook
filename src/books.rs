@@ -1512,9 +1512,7 @@ pub fn store_card_warnings(s: &Spec, dir: &Path) -> Vec<String> {
 }
 
 fn competitor_on_search(ctx: &BuildCache, c: &Value, dir: &Path) -> bool {
-    !not_on_store(c)
-        || !captures(ctx, c, "store", dir).is_empty()
-        || has_valid_yaml_store_cards_list(prop(Some(c), "store_cards"))
+    !not_on_store(c) || !captures(ctx, c, "store", dir).is_empty()
 }
 
 fn first_letter(name: &str) -> String {
@@ -3075,6 +3073,8 @@ fn compare_part(
     );
     let mut card_warnings = Vec::new();
     let mut cards_by_slug: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
+    let mut card_comps: Vec<serde_json::Value> = Vec::new();
+    let mut card_comp_seen: HashSet<String> = HashSet::new();
     let mut has_store_cards = false;
     let own_cards = parse_store_cards_list(
         ctx,
@@ -3094,8 +3094,8 @@ fn compare_part(
         }
     }
     for (i, c) in cs.iter().enumerate() {
-        let cname = opt_trimmed(prop(Some(c), "name"));
-        let owner = match &cname {
+        let cname_opt = opt_trimmed(prop(Some(c), "name"));
+        let owner = match &cname_opt {
             Some(name) => format!("{name} store_cards"),
             None => format!("competitors.{i}.store_cards"),
         };
@@ -3109,11 +3109,67 @@ fn compare_part(
         );
         if !cards.is_empty() {
             has_store_cards = true;
-            if let Some(cslug) = comp_slugs.get(&cname.unwrap_or_default().to_lowercase()) {
-                cards_by_slug
-                    .entry(cslug.clone())
-                    .or_default()
-                    .extend(cards.iter().map(StoreCard::to_json));
+            let cname = cname_opt.unwrap_or_else(|| format!("Competitor {}", i + 1));
+            let key = cname.to_lowercase();
+            let cslug = if let Some(existing) = comp_slugs.get(&key) {
+                existing.clone()
+            } else {
+                let base = slug(&cname);
+                let base = if base.is_empty() || base == "me" {
+                    "app".to_string()
+                } else {
+                    base
+                };
+                let mut s_id = base.clone();
+                let mut n = 2usize;
+                while !used_slugs.insert(s_id.clone()) {
+                    s_id = format!("{base}-{n}");
+                    n += 1;
+                }
+                comp_slugs.insert(key, s_id.clone());
+                s_id
+            };
+            cards_by_slug
+                .entry(cslug.clone())
+                .or_default()
+                .extend(cards.iter().map(StoreCard::to_json));
+            if card_comp_seen.insert(cslug.clone()) {
+                let meta_pair = if not_on_store(c) {
+                    None
+                } else {
+                    store_meta_with_fallback(ctx, dir, &cname, &primary, &primary).or_else(|| {
+                        ccs.iter().find_map(|cc| {
+                            ctx.store_meta(dir, &cname, cc)
+                                .filter(|m| !m.is_not_sold())
+                                .map(|m| (cc.clone(), m))
+                        })
+                    })
+                };
+                let title = meta_pair
+                    .as_ref()
+                    .map(|(_, x)| x.name.as_str())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(cname.as_str());
+                let sub = meta_pair
+                    .as_ref()
+                    .and_then(|(_, x)| x.genre.as_deref().or(x.seller.as_deref()))
+                    .unwrap_or("");
+                let icon_url = meta_pair
+                    .as_ref()
+                    .and_then(|(mcc, x)| {
+                        x.icon
+                            .as_ref()
+                            .map(|ic| store_dir(dir).join(slug(&cname)).join(mcc).join(ic))
+                            .filter(|p| ctx.is_file(p))
+                    })
+                    .map(|p| ctx.rel_media(out, &p));
+                card_comps.push(serde_json::json!({
+                    "slug": cslug,
+                    "name": title,
+                    "sub": sub,
+                    "icon": icon_url,
+                    "letter": first_letter(title),
+                }));
             }
         }
     }
@@ -3197,6 +3253,7 @@ fn compare_part(
             "country_names".into(),
             serde_json::Value::Object(country_names_map),
         );
+        cmp_obj.insert("card_comps".into(), serde_json::Value::Array(card_comps));
         let cards_map: serde_json::Map<String, serde_json::Value> = cards_by_slug
             .into_iter()
             .map(|(k, v)| (k, serde_json::Value::Array(v)))
@@ -5977,7 +6034,7 @@ parts:
     }
 
     #[test]
-    fn store_card_lookups_use_build_cache_and_stay_fast_on_large_book() {
+    fn store_card_lookups_use_build_cache_without_repeating_disk_checks() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
 
@@ -5985,39 +6042,50 @@ parts:
         write(&root.join("cards/own-header.png"), "img");
         write(&root.join("cards/own-search.png"), "img");
 
-        let mut comps_yaml = String::new();
+        let mut base_comps = String::new();
+        let mut cards_comps = String::new();
         for i in 0..25 {
             let file = format!("cards/comp-{i}.png");
             write(&root.join(&file), "img");
-            comps_yaml.push_str(&format!(
+            base_comps.push_str(&format!("  - name: Comp {i}\n    app_store_id: ''\n"));
+            cards_comps.push_str(&format!(
                 "  - name: Comp {i}\n    app_store_id: ''\n    store_cards:\n      - kind: header\n        file: {file}\n        medium: picture\n        country: US\n      - kind: header\n        file: cards/shared.png\n        medium: picture\n        country: DE\n      - kind: search\n        file: cards/shared.png\n        medium: first screenshots\n"
             ));
         }
 
-        let spec: Spec = serde_norway::from_str(&format!(
-            "app:\n  name: BigDemo\n  store:\n    cards:\n      - kind: header\n        file: cards/own-header.png\n        medium: picture\n      - kind: search\n        file: cards/own-search.png\n        medium: first screenshots\nmarket:\n  countries: [US, GB, DE, FR, ES]\n  locales: [en, de]\ncompetitors:\n{comps_yaml}"
+        let base_spec: Spec = serde_norway::from_str(&format!(
+            "app:\n  name: BigDemo\nmarket:\n  countries: [US, GB, DE, FR, ES]\n  locales: [en, de]\ncompetitors:\n{base_comps}"
+        ))
+        .unwrap();
+        let cards_spec: Spec = serde_norway::from_str(&format!(
+            "app:\n  name: BigDemo\n  store:\n    cards:\n      - kind: header\n        file: cards/own-header.png\n        medium: picture\n      - kind: search\n        file: cards/own-search.png\n        medium: first screenshots\nmarket:\n  countries: [US, GB, DE, FR, ES]\n  locales: [en, de]\ncompetitors:\n{cards_comps}"
         ))
         .unwrap();
 
-        let cached_ctx = BuildCache::new();
-        let started = std::time::Instant::now();
-        let cached_html = design_book_with_cache(&spec, root, &cached_ctx);
-        let elapsed = started.elapsed();
+        let base_cached = BuildCache::new();
+        let _ = design_book_with_cache(&base_spec, root, &base_cached);
+        let base_uncached = BuildCache::uncached();
+        let _ = design_book_with_cache(&base_spec, root, &base_uncached);
 
+        let cached_ctx = BuildCache::new();
+        let cached_html = design_book_with_cache(&cards_spec, root, &cached_ctx);
         let uncached_ctx = BuildCache::uncached();
-        let uncached_html = design_book_with_cache(&spec, root, &uncached_ctx);
+        let uncached_html = design_book_with_cache(&cards_spec, root, &uncached_ctx);
 
         assert_eq!(cached_html, uncached_html);
-        // 25 competitors share cards/shared.png twice (50 mentions) plus 25 unique + 2 own = 77 mentions -> 28 distinct files.
-        let cached_checks = cached_ctx.stats.borrow().is_file_checks;
-        let uncached_checks = uncached_ctx.stats.borrow().is_file_checks;
-        assert!(
-            cached_checks < uncached_checks,
-            "BuildCache must dedup is_file checks: cached={cached_checks} uncached={uncached_checks}"
+
+        // 2 own + 25 unique competitor files + 1 shared file referenced 50 times = 77 mentions across 28 distinct files.
+        let cached_delta =
+            cached_ctx.stats.borrow().is_file_checks - base_cached.stats.borrow().is_file_checks;
+        let uncached_delta = uncached_ctx.stats.borrow().is_file_checks
+            - base_uncached.stats.borrow().is_file_checks;
+        assert_eq!(
+            cached_delta, 28,
+            "BuildCache must check each of the 28 distinct card files once"
         );
-        assert!(
-            elapsed < std::time::Duration::from_millis(500),
-            "large book with 25 competitors x 5 countries x store_cards took {elapsed:?}"
+        assert_eq!(
+            uncached_delta, 77,
+            "uncached build visits all 77 card file mentions"
         );
     }
 }

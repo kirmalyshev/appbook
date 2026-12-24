@@ -1970,3 +1970,72 @@ competitors:
     );
     assert!(dir.join("book/design.html").is_file());
 }
+
+#[test]
+fn off_store_card_only_competitor_leaves_frames_mocks_and_research_unchanged() {
+    let t = tmp();
+    let dir = t.path();
+    fs::create_dir_all(dir.join("store/live-rival/us")).unwrap();
+    fs::write(
+        dir.join("store/live-rival/us/meta.json"),
+        r#"{"id":"100001","name":"Live Rival","seller":"Live Co","price":"Free","rating":4.6,"ratings":200,"genre":"Utilities","screenshots":[]}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(dir.join("cards")).unwrap();
+    fs::write(dir.join("cards/off.svg"), "<svg/>").unwrap();
+
+    let without_cards = yaml(
+        r#"app:
+  name: Demo
+market:
+  countries: [US, DE]
+competitors:
+  - name: Live Rival
+    app_store_id: "100001"
+  - name: OffStore
+    app_store_id: ""
+"#,
+    );
+    let with_cards = yaml(
+        r#"app:
+  name: Demo
+market:
+  countries: [US, DE]
+competitors:
+  - name: Live Rival
+    app_store_id: "100001"
+  - name: OffStore
+    app_store_id: ""
+    store_cards:
+      - kind: search
+        file: null
+        date: "2026-04-10"
+      - kind: header
+        file: cards/off.svg
+        medium: picture
+"#,
+    );
+
+    let html_without = design_book(&without_cards, dir);
+    let html_with = design_book(&with_cards, dir);
+
+    // Search mocks (from #sets through #research) and Research (from #research through end of .pane.pc) are identical.
+    let cmp_without = section(&html_without, "id=\"sets\"", "<aside id=\"cmpd\"");
+    let cmp_with = section(&html_with, "id=\"sets\"", "<aside id=\"cmpd\"");
+    assert_eq!(
+        cmp_with, cmp_without,
+        "Compare search mocks, Not on the App Store note, and Research must be identical with and without store_cards"
+    );
+    assert!(cmp_with.contains("Not on the App Store: OffStore."));
+
+    // Frames panel data (`countries`) is identical, while `card_comps` and `cards` carry OffStore for card views.
+    let data_without = parse_cmp_data(&html_without);
+    let data_with = parse_cmp_data(&html_with);
+    assert_eq!(
+        data_with["countries"], data_without["countries"],
+        "Frames panel competitor lists must be identical with and without store_cards"
+    );
+    assert_eq!(data_with["card_comps"].as_array().unwrap().len(), 1);
+    assert_eq!(data_with["card_comps"][0]["slug"], "offstore");
+    assert_eq!(data_with["cards"]["offstore"].as_array().unwrap().len(), 2);
+}

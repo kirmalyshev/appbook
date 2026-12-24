@@ -33,7 +33,7 @@
     return null;
   };
 
-  // Every app known to the book across all countries (own app first).
+  // Every app known to the book across all countries and card lists (own app first).
   const appMeta = new Map();
   const defaultApps = [];
   const registerApp = (slug, name) => {
@@ -42,11 +42,19 @@
       defaultApps.push(slug);
     }
   };
+  const cardComps = Array.isArray(data.card_comps) ? data.card_comps : [];
   if (data.app) registerApp(data.app.slug, data.app.name);
-  for (const cc of Object.keys(data.countries || {})) {
+  const countryKeys = Object.keys(data.countries || {});
+  if (data.primary && data.countries?.[data.primary]) {
+    countryKeys.sort((a, b) => (a === data.primary ? -1 : b === data.primary ? 1 : 0));
+  }
+  for (const cc of countryKeys) {
     for (const c of data.countries[cc].comps || []) {
       registerApp(c.slug, c.name);
     }
+  }
+  for (const c of cardComps) {
+    registerApp(c.slug, c.name);
   }
 
   const phone = matchMedia("(max-width:700px)");
@@ -220,6 +228,22 @@
   const orderedApps = slugs =>
     [...slugs].sort((a, b) => rank(a) - rank(b));
 
+  const cardEntriesForCountry = ccCode => {
+    const cc = data.countries[ccCode] || { query: "", comps: [] };
+    const out = [];
+    const seen = new Set();
+    const push = item => {
+      if (item && !seen.has(item.slug)) {
+        seen.add(item.slug);
+        out.push(item);
+      }
+    };
+    if (data.app) push(data.app);
+    for (const comp of cc.comps || []) push(comp);
+    for (const comp of cardComps) push(comp);
+    return out;
+  };
+
   const activeApps = () => {
     const present = [];
     const seen = new Set();
@@ -230,10 +254,16 @@
       }
     };
     if (data.app) push(data.app.slug);
-    for (const id of state.cmp) {
-      const s = byId.get(id);
-      const cc = s && data.countries[s.cc];
-      for (const c of cc ? cc.comps : []) push(c.slug);
+    if (hasCards && state.view !== VIEW.FRAMES) {
+      for (const ccCode of activeCountries()) {
+        for (const item of cardEntriesForCountry(ccCode)) push(item.slug);
+      }
+    } else {
+      for (const id of state.cmp) {
+        const s = byId.get(id);
+        const cc = s && data.countries[s.cc];
+        for (const c of cc ? cc.comps : []) push(c.slug);
+      }
     }
     return present;
   };
@@ -315,10 +345,13 @@
 
   const moveApp = (colKey, ccCode, slug, delta, dirCls) => {
     const cc = ccCode && data.countries[ccCode];
-    const colSlugs = [
-      ...(data.app ? [data.app.slug] : []),
-      ...(cc ? cc.comps.map(c => c.slug) : []),
-    ];
+    const colSlugs =
+      hasCards && state.view !== VIEW.FRAMES
+        ? cardEntriesForCountry(ccCode).map(item => item.slug)
+        : [
+            ...(data.app ? [data.app.slug] : []),
+            ...(cc ? cc.comps.map(c => c.slug) : []),
+          ];
     const visible = orderedApps(colSlugs).filter(s => !state.hide.includes(s));
     const idx = visible.indexOf(slug);
     const to = idx + delta;
@@ -508,6 +541,29 @@
     return row;
   };
 
+  const shortSetName = (set, ccUpper) => {
+    const prefix = `${ccUpper} · `;
+    return set.label.startsWith(prefix) ? set.label.slice(prefix.length) : set.label;
+  };
+
+  const removeCountry = (ccCode, at) => {
+    const removed = state.cmp.filter(id => byId.get(id)?.cc === ccCode);
+    const remaining = state.cmp.filter(id => byId.get(id)?.cc !== ccCode);
+    state.cmp = remaining;
+    if (!remaining.length) phoneOpen = false;
+    writeState();
+    draw();
+    if (remaining.length) {
+      const nextCcs = activeCountries();
+      const nextCc = nextCcs[Math.min(at, nextCcs.length - 1)];
+      if (nextCc) {
+        panel.querySelector(`.cw[data-cc="${CSS.escape(nextCc)}"] .cx`)?.focus();
+      }
+    } else if (removed.length) {
+      focusTriggerFor(removed[0]);
+    }
+  };
+
   const buildCardColumn = (ccCode, at, totalCols, view) => {
     const col = el("div", "cw");
     col.dataset.cc = ccCode;
@@ -519,13 +575,18 @@
     const title = el("b", "", label);
     title.title = label;
     const of = el("span", "of", `${at + 1} of ${totalCols}`);
-    head.append(title, of);
+    const rm = el("button", "cx", "✕");
+    rm.type = "button";
+    rm.setAttribute("aria-label", `Remove ${label} from compare`);
+    rm.onclick = () => removeCountry(ccCode, at);
+    head.append(title, of, rm);
+
+    const ccSets = state.cmp.map(id => byId.get(id)).filter(s => s && s.cc === ccCode);
+    const setNames = ccSets.map(s => shortSetName(s, ccUpper)).join(" · ");
+    const setsLine = setNames ? el("div", "ch-sets", setNames) : null;
 
     const dev = el("div", "dev cards");
-    const cc = data.countries[ccCode] || { query: "", comps: [] };
-    const entries = [];
-    if (data.app) entries.push(data.app);
-    for (const comp of cc.comps || []) entries.push(comp);
+    const entries = cardEntriesForCountry(ccCode);
     const visible = entries
       .filter(item => !state.hide.includes(item.slug))
       .sort((a, b) => rank(a.slug) - rank(b.slug));
@@ -539,7 +600,8 @@
         dev.append(makeCardRow(ccCode, ccCode, item, view, idx, visible.length));
       });
     }
-    col.append(head, dev);
+    if (setsLine) col.append(head, setsLine, dev);
+    else col.append(head, dev);
     return col;
   };
 

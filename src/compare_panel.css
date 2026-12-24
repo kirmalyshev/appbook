@@ -27,6 +27,7 @@
 #cmpd .ch b{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #cmpd .ch .of{display:none;font-size:11px;color:var(--muted);flex:none}
 #cmpd .ch .cx{padding:3px 8px;flex:none;line-height:1}
+#cmpd .ch-sets{font-size:11px;line-height:1.3;color:var(--muted);margin:-3px 0 6px;overflow-wrap:anywhere}
 #cmpd .dev{zoom:var(--z,1);width:300px;max-width:none;height:auto;border:1px solid var(--hair);border-radius:14px;box-shadow:none;padding:0 0 6px;overflow:hidden}
 #cmpd .dev .mk-top{padding:8px 12px}
 #cmpd .srow{padding:8px 8px 6px;border-bottom:1px solid #f0f0f3;cursor:grab;user-select:none;touch-action:pan-x pan-y;background:#fff;color:#111}
@@ -65,7 +66,7 @@
 #cmpd figure.scard.card-phone .card-media{background:var(--bg);padding:4px}
 #cmpd figure.scard.card-phone .card-media img{width:auto;max-width:100%;max-height:420px;margin:0 auto}
 #cmpd .card-empty{display:flex;align-items:center;justify-content:center;min-height:60px;padding:10px 12px;border:1px dashed var(--hair);border-radius:8px;color:var(--muted);font-size:12px;text-align:center;overflow-wrap:anywhere}
-#cmpd .card-cap{font-size:11.5px;line-height:1.4;color:var(--muted);overflow-wrap:anywhere}
+#cmpd .card-cap{margin-top:0;max-width:none;width:100%;font-size:11.5px;line-height:1.4;color:var(--muted);overflow-wrap:anywhere}
 #cmpd .card-meta{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 8px}
 #cmpd .card-meta .card-medium{color:var(--ink);font-weight:500}
 #cmpd .card-meta .card-tag{font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.03em;padding:1px 5px;border-radius:4px;border:1px solid var(--hair);background:var(--bg);color:var(--ink)}
