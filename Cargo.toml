@@ -1,6 +1,6 @@
 [package]
 name = "appbook"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license = "MIT"
 description = "Interview an App Store app idea into compare and design books"
@@ -28,7 +28,7 @@ serde_norway = "0.9.42"
 sha2 = "0.11"
 tungstenite = "0.30"
 url = "2"
-zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "=9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
 tempfile = "3"
