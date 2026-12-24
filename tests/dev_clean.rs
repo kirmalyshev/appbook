@@ -3430,6 +3430,105 @@ fn dev_clean_keeps_worktree_containing_separate_git_clone() {
 }
 
 #[test]
+fn dev_clean_keeps_worktree_containing_bare_repository() {
+    let sb = CleanSandbox::new();
+
+    fs::write(sb.main.join(".gitignore"), "target/\nbook/\n").unwrap();
+    run_git(&sb.main, &["add", ".gitignore"]);
+    run_git(&sb.main, &["commit", "-m", "ignore book"]);
+    run_git(&sb.main, &["push", "origin", "main"]);
+
+    // Clean, merged worktree with a bare repository (no .git entry) inside ignored book/.
+    let outer = sb.root.join("out-bare");
+    run_git(
+        &sb.main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-out-bare",
+            outer.to_str().unwrap(),
+        ],
+    );
+    let bare = outer.join("book/backup.git");
+    fs::create_dir_all(&bare).unwrap();
+    run_git(&bare, &["init", "--bare", "-b", "main"]);
+    assert!(!bare.join(".git").exists());
+    assert!(
+        run_git(&outer, &["status", "--porcelain"]).is_empty(),
+        "outer worktree should look clean"
+    );
+
+    let out = sb.run(&["clean", "--yes"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(
+        stdout.contains(&format!(
+            "KEEP {} contains another git checkout",
+            outer.display()
+        )),
+        "merged worktree containing a bare repository must be KEPT:\n{stdout}"
+    );
+    assert!(!stdout.contains("STALE worktree "));
+    assert!(outer.exists());
+    assert!(bare.join("HEAD").exists());
+    assert!(branch_exists(&sb.main, "wt-out-bare"));
+}
+
+#[test]
+fn dev_clean_keeps_symlinked_worktree_containing_nested_checkout() {
+    let sb = CleanSandbox::new();
+
+    fs::write(sb.main.join(".gitignore"), "target/\nbook/\n").unwrap();
+    run_git(&sb.main, &["add", ".gitignore"]);
+    run_git(&sb.main, &["commit", "-m", "ignore book"]);
+    run_git(&sb.main, &["push", "origin", "main"]);
+
+    // Registered worktree whose registered path is a symlink to the real folder.
+    let wt_link = sb.root.join("wt-sym-link");
+    let wt_real = sb.root.join("wt-sym-real");
+    run_git(
+        &sb.main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-sym-link",
+            wt_link.to_str().unwrap(),
+        ],
+    );
+    fs::rename(&wt_link, &wt_real).unwrap();
+    symlink(&wt_real, &wt_link).unwrap();
+
+    let nested = wt_link.join("book/nested-clone");
+    fs::create_dir_all(wt_link.join("book")).unwrap();
+    run_git(
+        &sb.root,
+        &[
+            "clone",
+            sb.origin.to_str().unwrap(),
+            nested.to_str().unwrap(),
+        ],
+    );
+    fs::write(nested.join("notes.txt"), "uncommitted in symlinked wt\n").unwrap();
+
+    let out = sb.run(&["clean", "--yes"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(
+        stdout.contains(&format!(
+            "KEEP {} contains another git checkout",
+            wt_link.display()
+        )),
+        "symlinked worktree containing a nested checkout must be KEPT:\n{stdout}"
+    );
+    assert!(!stdout.contains("STALE worktree "));
+    assert!(wt_link.exists());
+    assert!(wt_real.join("book/nested-clone/notes.txt").exists());
+    assert!(branch_exists(&sb.main, "wt-sym-link"));
+}
+
+#[test]
 fn dev_clean_ps_ww_keeps_target_when_columns_is_exported() {
     let sb = CleanSandbox::new();
     make_cargo_target(&sb.main.join("target"), 8_192);
@@ -3455,19 +3554,60 @@ fn dev_clean_ps_ww_keeps_target_when_columns_is_exported() {
             .expect("failed to spawn long-argv cargo guard"),
     );
 
-    let out = sb.run_in(&sb.main, &["clean", "--yes"], &[("COLUMNS", "80")], &[]);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success(), "clean failed:\n{stdout}");
+    let real_ps = String::from_utf8_lossy(
+        &Command::new("sh")
+            .args(["-c", "command -v ps"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    // 1. Test `unset COLUMNS` alone: simulate a ps that truncates to 80 cols if COLUMNS is set
+    //    even when -ww is passed.
+    sb.write_stub(
+        "ps",
+        &format!(
+            "#!/bin/sh\nif [ -n \"${{COLUMNS:-}}\" ]; then\n  {real_ps} \"$@\" | awk '{{ print substr($0, 1, 80) }}'\n  exit 0\nfi\nexec {real_ps} \"$@\"\n"
+        ),
+    );
+    let out_cols = sb.run_in(&sb.main, &["clean", "--yes"], &[("COLUMNS", "80")], &[]);
+    let stdout_cols = String::from_utf8_lossy(&out_cols.stdout);
+    assert!(out_cols.status.success(), "clean failed:\n{stdout_cols}");
     assert!(
-        stdout.contains(&format!(
+        stdout_cols.contains(&format!(
             "KEEP {}/target running cargo/rustc pid ",
             sb.main.display()
         )),
-        "COLUMNS=80 must not truncate ps args and hide running cargo:\n{stdout}"
+        "COLUMNS=80 must be unset before ps so long cargo args are not truncated:\n{stdout_cols}"
     );
     assert!(
         sb.main.join("target").exists(),
-        "main/target was removed while cargo ran with COLUMNS=80"
+        "main/target was removed when COLUMNS=80 was exported"
+    );
+
+    // 2. Test `ps -ww` alone: with COLUMNS removed, simulate a ps that truncates to 80 cols
+    //    unless -ww is passed to `ps -A`.
+    sb.write_stub(
+        "ps",
+        &format!(
+            "#!/bin/sh\ncase \" $* \" in\n  *\" -A \"*)\n    case \" $* \" in\n      *\" -ww \"*) exec {real_ps} \"$@\" ;;\n      *) {real_ps} \"$@\" | awk '{{ print substr($0, 1, 80) }}'; exit 0 ;;\n    esac\n    ;;\n  *) exec {real_ps} \"$@\" ;;\nesac\n"
+        ),
+    );
+    let out_ww = sb.run_in(&sb.main, &["clean", "--yes"], &[], &["COLUMNS"]);
+    let stdout_ww = String::from_utf8_lossy(&out_ww.stdout);
+    assert!(out_ww.status.success(), "clean failed:\n{stdout_ww}");
+    assert!(
+        stdout_ww.contains(&format!(
+            "KEEP {}/target running cargo/rustc pid ",
+            sb.main.display()
+        )),
+        "ps must pass -ww so long cargo args are not truncated without COLUMNS:\n{stdout_ww}"
+    );
+    assert!(
+        sb.main.join("target").exists(),
+        "main/target was removed when ps required -ww"
     );
 }
 
