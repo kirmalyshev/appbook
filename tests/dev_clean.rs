@@ -15,6 +15,21 @@ impl Drop for KillOnDrop {
     }
 }
 
+thread_local! {
+    static LAST_SCRIPT_OUTPUT: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn record_script_output(label: &str, out: &Output) {
+    let dump = format!(
+        "=== last {label} ({}) ===\nstdout:\n{}\nstderr:\n{}\n=== end script output ===",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    LAST_SCRIPT_OUTPUT.with(|cell| *cell.borrow_mut() = Some(dump));
+}
+
 fn repo_dev_script() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("dev")
 }
@@ -73,6 +88,7 @@ impl CleanSandbox {
     }
 
     fn with_prefix(prefix: &str) -> Self {
+        LAST_SCRIPT_OUTPUT.with(|cell| *cell.borrow_mut() = None);
         let tmp = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         Self::assert_outside_real_repo(&root);
@@ -217,7 +233,9 @@ impl CleanSandbox {
         for (key, value) in extra_env {
             cmd.env(key, value);
         }
-        cmd.output().expect("failed to execute ./dev")
+        let out = cmd.output().expect("failed to execute ./dev");
+        record_script_output(&format!("./dev {}", args.join(" ")), &out);
+        out
     }
 
     #[cfg(target_os = "linux")]
@@ -239,7 +257,20 @@ exit [lindex $result 3]
         cmd.env("TEST_DEV", repo_dev_script())
             .env("TEST_ANSWER", answer)
             .env("TEST_MUTATION", mutation);
-        cmd.output().expect("failed to execute ./dev in a pty")
+        let out = cmd.output().expect("failed to execute ./dev in a pty");
+        record_script_output(&format!("./dev clean (pty answer={answer})"), &out);
+        out
+    }
+}
+
+impl Drop for CleanSandbox {
+    fn drop(&mut self) {
+        let dump = LAST_SCRIPT_OUTPUT.with(|cell| cell.borrow_mut().take());
+        if std::thread::panicking() {
+            if let Some(dump) = dump {
+                eprintln!("{dump}");
+            }
+        }
     }
 }
 
@@ -1163,7 +1194,14 @@ fn dev_clean_shared_targets_require_cargo_marker_no_git_and_count_outermost_once
 #[test]
 fn dev_clean_darwin_uses_dot_cache_and_cleans_targets_without_procfs() {
     let sb = CleanSandbox::new();
-    sb.write_stub("uname", "#!/bin/sh\nprintf 'Darwin\\n'\n");
+    #[cfg(not(target_os = "macos"))]
+    {
+        sb.write_stub("uname", "#!/bin/sh\nprintf 'Darwin\\n'\n");
+        sb.write_stub(
+            "lsof",
+            "#!/bin/sh\nprintf 'p1\\nfcwd\\nn/\\nftxt\\nn/sbin/launchd\\n'\n",
+        );
+    }
 
     // Finding 6: main target/ must be cleaned on macOS without procfs.
     make_cargo_target(&sb.main.join("target"), 8_192);
@@ -1471,6 +1509,42 @@ fn dev_clean_partial_output_failing_ps_and_lsof_fail_closed() {
         dead_lock.display()
     )));
     assert!(wt.exists() && dead_lock.exists());
+}
+
+#[test]
+fn dev_clean_lsof_timeout_keeps_items_and_exits_zero() {
+    let sb = CleanSandbox::new();
+    let wt = sb.root.join("wt-lsof-timeout");
+    run_git(
+        &sb.main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-lsof-timeout",
+            wt.to_str().unwrap(),
+        ],
+    );
+    make_cargo_target(&sb.main.join("target"), 4_096);
+
+    sb.write_stub("uname", "#!/bin/sh\nprintf 'Darwin\\n'\n");
+    sb.write_stub("lsof", "#!/bin/sh\nexit 124\n");
+
+    let out = sb.run(&["clean", "--yes"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "clean must exit 0 on lsof timeout:\n{stdout}"
+    );
+    assert!(stdout.contains(&format!(
+        "KEEP {} process cwd table unreadable",
+        wt.display()
+    )));
+    assert!(stdout.contains(&format!(
+        "KEEP {}/target process cwd table unreadable",
+        sb.main.display()
+    )));
+    assert!(wt.exists() && sb.main.join("target").exists());
 }
 
 #[test]
@@ -1904,22 +1978,39 @@ fn dev_clean_keeps_target_when_binary_inside_it_is_running() {
     );
     assert!(target_bin.exists());
 
-    // Also verify the Darwin/lsof txt path explicitly when uname is stubbed as Darwin.
-    sb.write_stub("uname", "#!/bin/sh\nprintf 'Darwin\\n'\n");
-    let out_darwin = sb.run(&["clean", "--yes"]);
-    let stdout_darwin = String::from_utf8_lossy(&out_darwin.stdout);
-    assert!(
-        out_darwin.status.success(),
-        "Darwin clean failed:\n{stdout_darwin}"
-    );
-    assert!(
-        stdout_darwin.contains(&format!(
-            "KEEP {}/target running cargo/rustc open file",
-            sb.main.display()
-        )),
-        "Darwin lsof txt must catch running executable inside target/:\n{stdout_darwin}"
-    );
-    assert!(target_bin.exists());
+    // On non-macOS, also verify the simulated Darwin/lsof txt path with real lsof scoped to bin_pid.
+    #[cfg(not(target_os = "macos"))]
+    {
+        let real_lsof = String::from_utf8_lossy(
+            &Command::new("sh")
+                .args(["-c", "command -v lsof"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        let bin_pid = _bin_guard.0.id();
+        sb.write_stub("uname", "#!/bin/sh\nprintf 'Darwin\\n'\n");
+        sb.write_stub(
+            "lsof",
+            &format!("#!/bin/sh\nexec {real_lsof} \"$@\" -p {bin_pid}\n"),
+        );
+        let out_darwin = sb.run(&["clean", "--yes"]);
+        let stdout_darwin = String::from_utf8_lossy(&out_darwin.stdout);
+        assert!(
+            out_darwin.status.success(),
+            "Darwin clean failed:\n{stdout_darwin}"
+        );
+        assert!(
+            stdout_darwin.contains(&format!(
+                "KEEP {}/target running cargo/rustc open file",
+                sb.main.display()
+            )),
+            "Darwin lsof txt must catch running executable inside target/:\n{stdout_darwin}"
+        );
+        assert!(target_bin.exists());
+    }
 }
 
 #[test]
@@ -3174,7 +3265,24 @@ fn dev_clean_keeps_active_processes_with_non_ascii_paths_and_unset_locale() {
     // On Linux, also verify the simulated Darwin/lsof path with LC_ALL and LANG unset.
     #[cfg(target_os = "linux")]
     {
+        let real_lsof = String::from_utf8_lossy(
+            &Command::new("sh")
+                .args(["-c", "command -v lsof"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
         sb.write_stub("uname", "#!/bin/sh\nprintf 'Darwin\\n'\n");
+        sb.write_stub(
+            "lsof",
+            &format!(
+                "#!/bin/sh\nexec {real_lsof} \"$@\" -p {},{}\n",
+                _cwd_guard.0.id(),
+                _cargo_guard.0.id()
+            ),
+        );
         let out_darwin = sb.run_in(
             &sb.main,
             &["clean", "--yes"],
@@ -3199,6 +3307,7 @@ fn dev_clean_keeps_active_processes_with_non_ascii_paths_and_unset_locale() {
         );
         assert!(wt_busy.exists() && sb.main.join("target").exists());
         fs::remove_file(sb.stub_bin.join("uname")).unwrap();
+        fs::remove_file(sb.stub_bin.join("lsof")).unwrap();
     }
 
     // Fail-closed when no UTF-8 locale is available: PS_OK=0 and lsof is not OK.
