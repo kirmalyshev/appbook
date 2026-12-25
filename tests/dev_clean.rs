@@ -3102,6 +3102,66 @@ fn dev_clean_remote_ref_plan_marks_unmerged_with_short_sha() {
 }
 
 #[test]
+fn dev_clean_fleet_sweep_keeps_unproven_remote_ref_but_manual_removes_it() {
+    let sb = CleanSandbox::new();
+
+    run_git(&sb.main, &["checkout", "-b", "unmerged-fleet-gone"]);
+    fs::write(sb.main.join("unmerged-fleet.txt"), "unmerged\n").unwrap();
+    run_git(&sb.main, &["add", "unmerged-fleet.txt"]);
+    run_git(&sb.main, &["commit", "-m", "unmerged fleet commit"]);
+    let unmerged_sha = run_git(&sb.main, &["rev-parse", "HEAD"]);
+    run_git(&sb.main, &["push", "-u", "origin", "unmerged-fleet-gone"]);
+    run_git(&sb.main, &["checkout", "main"]);
+    run_git(&sb.main, &["branch", "-D", "unmerged-fleet-gone"]);
+    run_git(&sb.origin, &["branch", "-D", "unmerged-fleet-gone"]);
+
+    let has_remote_ref = || {
+        Command::new("git")
+            .current_dir(&sb.main)
+            .args([
+                "show-ref",
+                "--verify",
+                "--quiet",
+                "refs/remotes/origin/unmerged-fleet-gone",
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+
+    assert!(has_remote_ref());
+    for mode in ["daily", "pressure"] {
+        let out = sb.run_in(&sb.main, &["clean"], &[("AGENT_FLEET_CLEAN", mode)], &[]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{mode} clean failed:\n{stdout}");
+        assert!(
+            stdout.contains(&format!(
+                "KEEP remote-ref origin/unmerged-fleet-gone fleet sweep keeps ref not proven merged, last seen at {unmerged_sha}"
+            )),
+            "{mode} sweep must keep the unproven ref and name its sha:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains("REMOVED remote-ref origin/unmerged-fleet-gone"),
+            "{mode} sweep must not remove the unproven ref:\n{stdout}"
+        );
+        assert!(has_remote_ref(), "{mode} sweep removed the ref");
+    }
+
+    let manual = sb.run(&["clean"]);
+    let manual_out = String::from_utf8_lossy(&manual.stdout);
+    assert!(
+        manual.status.success(),
+        "manual clean failed:\n{manual_out}"
+    );
+    assert!(
+        manual_out.contains("STALE remote-ref origin/unmerged-fleet-gone — no longer exists on origin; unmerged, last seen at"),
+        "manual run must still plan the unproven ref:\n{manual_out}"
+    );
+    assert!(manual_out.contains("REMOVED remote-ref origin/unmerged-fleet-gone (0 B)"));
+    assert!(!has_remote_ref(), "manual run must remove the ref");
+}
+
+#[test]
 fn dev_clean_forces_c_locale_and_unsets_language() {
     let sb = CleanSandbox::new();
 
@@ -3805,6 +3865,55 @@ fn dev_ls_refusal_is_stderr_only() {
     assert!(
         stderr.contains("refusing to list leftovers"),
         "ls refusal must explain itself on stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn dev_ls_rejects_non_appbook_origin_on_stderr_only() {
+    let sb = CleanSandbox::new();
+    // Keep HOME sandboxed while lifting APPBOOK_CLEAN_TEST_ROOT: with `id` unavailable,
+    // real_user_home is empty and the HOME equality check is skipped.
+    sb.write_stub("id", "#!/bin/sh\nexit 1\n");
+
+    let other_origin = sb.root.join("someone/other.git");
+    fs::create_dir_all(&other_origin).unwrap();
+    run_git(&other_origin, &["init", "--bare", "-b", "main"]);
+    run_git(
+        &sb.main,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            other_origin.to_str().unwrap(),
+        ],
+    );
+
+    let out = sb.run_in(&sb.main, &["ls"], &[], &["APPBOOK_CLEAN_TEST_ROOT"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        out.stdout.is_empty(),
+        "ls origin refusal must leave stdout empty: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("refusing to list leftovers")
+            && stderr.contains("not an */appbook repository"),
+        "ls origin refusal must explain itself on stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn dev_ls_checks_all_arguments() {
+    let sb = CleanSandbox::new();
+
+    let out = sb.run(&["ls", "", "--bogus"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("unknown option for ls:"),
+        "ls must reject an empty first argument before looking at later ones:\n{stderr}"
     );
 }
 

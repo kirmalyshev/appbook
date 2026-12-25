@@ -7,7 +7,8 @@
 #                         3. target/ in every idle worktree and main checkout
 #                         4. old Chrome for Testing builds except the version pinned in src/thumbs.rs
 #                         5. stale appbook temp entries (24 h), shared cargo targets (7 d), dead locks
-#                         6. stale remote-tracking refs (`git branch -d -r`)
+#                         6. stale remote-tracking refs (`git branch -d -r`); with AGENT_FLEET_CLEAN
+#                            set, refs not proven merged are kept with their last-seen sha
 #                         7. names (never deletes/stops) leftover processes, cache checkouts, gate-tmp entries
 #                         Prints every action, reason, bytes, and total while applying.
 #                         AGENT_FLEET_CLEAN=daily skips target/ removals.
@@ -189,6 +190,20 @@ check_sandbox_guard() {
 
   if [ -n "$csg_real" ] && [ "$csg_home" != "$csg_real" ]; then
     refuse_clean "HOME (${HOME:-<unset>}) is not the user's home ($csg_real) and APPBOOK_CLEAN_TEST_ROOT is not set"
+  fi
+}
+
+check_origin_slug_guard() {
+  [ -z "$TEST_ROOT" ] || return 0
+  case "$slug" in
+    */appbook) return 0 ;;
+  esac
+  if [ -z "$origin_url" ]; then
+    refuse_clean "origin remote is missing or unreadable (expected */appbook)"
+  elif [ -n "$slug" ]; then
+    refuse_clean "origin remote ($slug) is not an */appbook repository"
+  else
+    refuse_clean "origin remote slug is not an */appbook repository"
   fi
 }
 
@@ -1009,7 +1024,11 @@ plan_remote_refs() {
         add_plan "remote-ref" "$ref" "" "0" "no longer exists on origin"
       else
         rr_short=$(git -C "$REPO_ROOT" rev-parse --short "refs/remotes/$ref" </dev/null 2>/dev/null || printf '%s\n' "$rr_tip")
-        add_plan "remote-ref" "$ref" "" "0" "no longer exists on origin; unmerged, last seen at $rr_short"
+        if [ -n "${AGENT_FLEET_CLEAN:-}" ]; then
+          printf 'KEEP remote-ref %s fleet sweep keeps ref not proven merged, last seen at %s\n' "$ref" "$rr_tip"
+        else
+          add_plan "remote-ref" "$ref" "" "0" "no longer exists on origin; unmerged, last seen at $rr_short"
+        fi
       fi
     fi
   done < "$REMOTE_REFS_FILE"
@@ -1156,20 +1175,7 @@ cmd_clean() {
   check_sandbox_guard
   origin_url=$(git -C "$REPO_ROOT" remote get-url origin </dev/null 2>/dev/null || true)
   slug=$(url_slug "$origin_url")
-  if [ -z "$TEST_ROOT" ]; then
-    case "$slug" in
-      */appbook) ;;
-      *)
-        if [ -z "$origin_url" ]; then
-          refuse_clean "origin remote is missing or unreadable (expected */appbook)"
-        elif [ -n "$slug" ]; then
-          refuse_clean "origin remote ($slug) is not an */appbook repository"
-        else
-          refuse_clean "origin remote slug is not an */appbook repository"
-        fi
-        ;;
-    esac
-  fi
+  check_origin_slug_guard
 
   tw_base=${TMPDIR:-/tmp}; [ "$tw_base" = "/" ] || tw_base=${tw_base%/}
   TMP_WORK=$(mktemp -d "${tw_base}/appbook-dev-clean.XXXXXX")
@@ -1233,15 +1239,16 @@ emit_left_plan() {
 # It reports the global caches and temporary files clean can reclaim. Worktree-local targets,
 # branches and worktrees themselves are outside the fleet's left-behind contract.
 cmd_ls() {
-  case "${1:-}" in
-    "") ;;
-    -h|--help) usage; exit 0 ;;
-    *) die "unknown option for ls: $1 (try ./dev help)" ;;
-  esac
+  for ls_arg in "$@"; do
+    case "$ls_arg" in -h|--help) usage; exit 0 ;; *) die "unknown option for ls: $ls_arg (try ./dev help)" ;; esac
+  done
 
   REPO_ROOT=$(resolve_repo_root)
   REFUSE_LISTING=1
   check_sandbox_guard
+  origin_url=$(git -C "$REPO_ROOT" remote get-url origin </dev/null 2>/dev/null || true)
+  slug=$(url_slug "$origin_url")
+  check_origin_slug_guard
   tw_base=${TMPDIR:-/tmp}; [ "$tw_base" = "/" ] || tw_base=${tw_base%/}
   TMP_WORK=$(mktemp -d "${tw_base}/appbook-dev-clean.XXXXXX")
   TMP_WORK_PHYS=$(phys_path "$TMP_WORK")
