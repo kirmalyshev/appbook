@@ -1883,7 +1883,7 @@ fn dev_clean_refreshes_runtime_snapshot_before_each_removal() {
     sb.write_stub(
         "agent-fleet",
         &format!(
-            "#!/bin/sh\ncase \"${{1:-}}\" in\n  ps)\n    printf 'AGENT STATE STUCK FOR KIND ROLE LEAD PENDING TASK\\n'\n    ;;\n  retire)\n    printf '%s\\n' \"$3\" >> \"{log}\"\n    git -C \"{main}\" worktree remove \"$3\"\n    ( cd \"{main}\" && bash -c 'exec -a cargo sleep 20' >/dev/null 2>&1 & echo $! > \"{pid_path}\" )\n    sleep 0.2\n    ;;\nesac\n"
+            "#!/bin/sh\ncase \"${{1:-}}\" in\n  ps)\n    printf 'AGENT STATE STUCK FOR KIND ROLE LEAD PENDING TASK\\n'\n    ;;\n  retire)\n    printf '%s\\n' \"$3\" >> \"{log}\"\n    git -C \"{main}\" worktree remove \"$3\"\n    ( cd \"{main}\" && exec bash -c 'exec -a cargo sleep 60' ) >/dev/null 2>&1 & echo $! > \"{pid_path}\"\n    sleep 0.2\n    ;;\nesac\n"
         ),
     );
     // Ensure we clean up the spawned sleep process when the test exits.
@@ -1939,7 +1939,7 @@ fn dev_clean_rechecks_changed_items_before_removal() {
     sb.write_stub(
         "git",
         &format!(
-            "#!/bin/sh\ncase \" $* \" in\n  *\" remote prune origin --dry-run \"*)\n    if [ -f \"$APPBOOK_CLEAN_TEST_ROOT/probe-seen\" ]; then\n      printf changed > \"$APPBOOK_CLEAN_TEST_ROOT/wt-recheck/changed.txt\"\n      printf '1\\n' > \"$APPBOOK_CLEAN_TEST_ROOT/locks/recheck.lock/pid\"\n      printf new > \"$APPBOOK_CLEAN_TEST_ROOT/tmp/appbook-chrome-2000001/new-state\"\n      ( cd \"$APPBOOK_CLEAN_TEST_ROOT/main\" && bash -c 'exec -a cargo sleep 15' >/dev/null 2>&1 & echo $! > \"$APPBOOK_CLEAN_TEST_ROOT/spawned-cargo.pid\" )\n      sleep 0.2\n    else\n      : > \"$APPBOOK_CLEAN_TEST_ROOT/probe-seen\"\n    fi\n    ;;\nesac\nexec {real_git} \"$@\"\n"
+            "#!/bin/sh\ncase \" $* \" in\n  *\" remote prune origin --dry-run \"*)\n    if [ -f \"$APPBOOK_CLEAN_TEST_ROOT/probe-seen\" ]; then\n      printf changed > \"$APPBOOK_CLEAN_TEST_ROOT/wt-recheck/changed.txt\"\n      printf '1\\n' > \"$APPBOOK_CLEAN_TEST_ROOT/locks/recheck.lock/pid\"\n      printf new > \"$APPBOOK_CLEAN_TEST_ROOT/tmp/appbook-chrome-2000001/new-state\"\n      ( cd \"$APPBOOK_CLEAN_TEST_ROOT/main\" && exec bash -c 'exec -a cargo sleep 60' ) >/dev/null 2>&1 & echo $! > \"$APPBOOK_CLEAN_TEST_ROOT/spawned-cargo.pid\"\n      sleep 0.2\n    else\n      : > \"$APPBOOK_CLEAN_TEST_ROOT/probe-seen\"\n    fi\n    ;;\nesac\nexec {real_git} \"$@\"\n"
         ),
     );
     let _cleanup = PidFileCleanup(pid_file);
