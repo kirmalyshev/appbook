@@ -61,3 +61,7 @@ args = ["--model", "opus", "--permission-mode", "auto"]
 unset_env = ["CLAUDE_CONFIG_DIR"]
 prefix = "v-"
 cap = 2
+
+[sweep]
+# scripts/dev.sh is the deleting file the fleet verifies; ./dev is only a shim.
+clean = ["scripts/dev.sh", "clean"]

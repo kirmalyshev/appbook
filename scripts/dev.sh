@@ -1,16 +1,19 @@
 #!/bin/sh
 # Dev utilities for appbook. Plain sh + git + gh — never builds anything.
 #
-#   ./dev clean [--yes]   one pass that frees everything stale:
+#   ./dev clean           one pass that frees everything stale:
 #                         1. merged and idle worktrees via `agent-fleet retire --worktree` (named only if absent)
 #                         2. merged local branches (`git branch -D` after refs/remotes/origin/main ancestor or merged-PR proof + tip recheck)
 #                         3. target/ in every idle worktree and main checkout
 #                         4. old Chrome for Testing builds except the version pinned in src/thumbs.rs
 #                         5. stale appbook temp entries (24 h), shared cargo targets (7 d), dead locks
-#                         6. stale remote-tracking refs (`git branch -d -r` on apply only)
+#                         6. stale remote-tracking refs (`git branch -d -r`); with AGENT_FLEET_CLEAN
+#                            set, refs not proven merged are kept with their last-seen sha
 #                         7. names (never deletes/stops) leftover processes, cache checkouts, gate-tmp entries
-#                         Prints every action, reason, bytes, and total. On a terminal it asks
-#                         before applying; --yes skips the question. Piped without --yes it removes nothing.
+#                         Prints every action, reason, bytes, and total while applying.
+#                         AGENT_FLEET_CLEAN=daily skips target/ removals.
+#   ./dev ls              list what ./dev clean would remove outside worktrees and branches,
+#                         one line as "<bytes or -> <name>"; deletes nothing
 #   ./dev help            show this usage block
 set -eu
 export LC_ALL=C
@@ -134,9 +137,13 @@ real_user_home() {
 }
 
 refuse_clean() {
-  printf 'REFUSED %s %s\n' "$REPO_ROOT" "$1"
-  printf 'Total: 0 actions, 0 B (0 bytes) — refused; nothing will be removed\n'
-  if [ "$APPLY" -eq 1 ]; then printf 'error: refusing to remove anything: %s\n' "$1" >&2; fi
+  if [ "${REFUSE_LISTING:-0}" = "1" ]; then
+    printf 'error: refusing to list leftovers: %s\n' "$1" >&2
+  else
+    printf 'REFUSED %s %s\n' "$REPO_ROOT" "$1"
+    printf 'Total: 0 actions, 0 B (0 bytes) — refused; nothing will be removed\n'
+    printf 'error: refusing to remove anything: %s\n' "$1" >&2
+  fi
   exit 2
 }
 
@@ -186,6 +193,20 @@ check_sandbox_guard() {
   fi
 }
 
+check_origin_slug_guard() {
+  [ -z "$TEST_ROOT" ] || return 0
+  case "$slug" in
+    */appbook) return 0 ;;
+  esac
+  if [ -z "$origin_url" ]; then
+    refuse_clean "origin remote is missing or unreadable (expected */appbook)"
+  elif [ -n "$slug" ]; then
+    refuse_clean "origin remote ($slug) is not an */appbook repository"
+  else
+    refuse_clean "origin remote slug is not an */appbook repository"
+  fi
+}
+
 os_cache_dir() {
   case "$(uname -s)" in Darwin) printf '%s/Library/Caches\n' "$HOME" ;; *) printf '%s\n' "${XDG_CACHE_HOME:-$HOME/.cache}" ;; esac
 }
@@ -201,15 +222,25 @@ worktrees_root() {
   else case "$slug" in */appbook) printf '%s/.herdr/worktrees/appbook\n' "$HOME" ;; esac; fi
 }
 collect_pinned_chrome_versions() {
-  cpv_out="$1"; : > "$cpv_out"; CHROME_PINS_OK=0
+  cpv_out="$1"; : > "$cpv_out"; CHROME_PINS_OK=0; CHROME_PINS_BLOCKER=""
   [ "$WTS_OK" = "1" ] && [ -s "$WTS_FILE" ] || return 0
   cpv_any=0
   while IFS="$US" read -r cpv_wt _ _ _ _ cpv_prunable; do
     [ -n "$cpv_wt" ] || continue
     cpv_any=1
-    if [ "$cpv_prunable" = "1" ] || [ ! -d "$cpv_wt" ] || [ ! -r "$cpv_wt/src/thumbs.rs" ]; then return 0; fi
+    if [ "$cpv_prunable" = "1" ] || [ ! -d "$cpv_wt" ]; then
+      CHROME_PINS_BLOCKER="worktree $cpv_wt folder is missing"
+      return 0
+    fi
+    if [ ! -r "$cpv_wt/src/thumbs.rs" ]; then
+      CHROME_PINS_BLOCKER="worktree $cpv_wt has no readable src/thumbs.rs"
+      return 0
+    fi
     cpv_v=$(sed -n 's/.*CHROME_VERSION[^"]*"\([^"]*\)".*/\1/p' "$cpv_wt/src/thumbs.rs" | head -n 1)
-    [ -n "$cpv_v" ] || return 0
+    if [ -z "$cpv_v" ]; then
+      CHROME_PINS_BLOCKER="worktree $cpv_wt has no pinned Chrome version"
+      return 0
+    fi
     printf '%s\n' "$cpv_v" >> "$cpv_out"
   done < "$WTS_FILE"
   if [ "$cpv_any" -eq 1 ]; then
@@ -665,7 +696,11 @@ judge_chrome() {
   [ -e "$jc_e" ] || { set_keep "already gone"; return 1; }
   [ ! -L "$jc_e" ] || { set_keep "symlink"; return 1; }
   [ "$WTS_OK" = "1" ] || { set_keep "worktree list unreadable"; return 1; }
-  [ "$CHROME_PINS_OK" = "1" ] || { set_keep "pinned Chrome version unknown"; return 1; }
+  if [ "$CHROME_PINS_OK" != "1" ]; then
+    jc_pin="pinned Chrome version unknown"
+    [ -z "${CHROME_PINS_BLOCKER:-}" ] || jc_pin="$jc_pin ($CHROME_PINS_BLOCKER)"
+    set_keep "$jc_pin"; return 1
+  fi
   jc_ver=$(basename "$jc_e")
   if grep -qxF "$jc_ver" "$CHROME_PINS_FILE" 2>/dev/null; then
     set_keep "pinned Chrome version ($jc_ver)"; return 1
@@ -809,7 +844,12 @@ plan_targets() {
 plan_chrome() {
   cdir=$(chrome_cache_dir); [ -d "$cdir" ] || return 0
   if [ "$WTS_OK" != "1" ]; then printf 'KEEP %s worktree list unreadable\n' "$cdir"; return 0; fi
-  if [ "$CHROME_PINS_OK" != "1" ]; then printf 'KEEP %s pinned Chrome version unknown\n' "$cdir"; return 0; fi
+  if [ "$CHROME_PINS_OK" != "1" ]; then
+    pc_pin="pinned Chrome version unknown"
+    [ -z "${CHROME_PINS_BLOCKER:-}" ] || pc_pin="$pc_pin ($CHROME_PINS_BLOCKER)"
+    printf 'KEEP %s %s\n' "$cdir" "$pc_pin"
+    return 0
+  fi
   for entry in "$cdir"/*; do
     [ -e "$entry" ] || continue
     if judge_chrome "$entry"; then add_plan "chrome" "$entry" "" "$(dir_bytes "$entry")" "$VERDICT_REASON"
@@ -855,14 +895,16 @@ plan_temp_entries() {
   tidx=0
   while IFS= read -r troot; do
     [ -n "$troot" ] && [ -d "$troot" ] || continue
-    tidx=$((tidx + 1)); tsweep="$TMP_WORK/tmp_sweep_${tidx}.txt"; : > "$tsweep"
+    tidx=$((tidx + 1)); tsweep="$TMP_WORK/tmp_sweep_${tidx}.txt"; : > "$tsweep"; : > "$tsweep.sizes"
     ycount=0; ybytes=0; scount=0; sbytes=0
     for entry in "$troot"/appbook-chrome-* "$troot"/appbook-dev-clean.*; do
       [ -e "$entry" ] || [ -L "$entry" ] || continue
       [ "$(phys_path "$entry")" != "$TMP_WORK_PHYS" ] || continue
       owned_temp_entry_name "$(basename "$entry")" || continue
       if judge_temp_entry "$entry" 0; then
-        printf '%s\n' "$entry" >> "$tsweep"; scount=$((scount + 1)); sbytes=$(add_bytes "$sbytes" "$(dir_bytes "$entry")")
+        vb=$(dir_bytes "$entry")
+        printf '%s\n' "$entry" >> "$tsweep"; printf '%s\t%s\n' "$vb" "$entry" >> "$tsweep.sizes"
+        scount=$((scount + 1)); sbytes=$(add_bytes "$sbytes" "$vb")
       elif [ "$VERDICT" = "YOUNG" ]; then
         ycount=$((ycount + 1)); ybytes=$(add_bytes "$ybytes" "$(dir_bytes "$entry")")
       else printf 'KEEP %s %s\n' "$entry" "$VERDICT_REASON"; fi
@@ -982,7 +1024,11 @@ plan_remote_refs() {
         add_plan "remote-ref" "$ref" "" "0" "no longer exists on origin"
       else
         rr_short=$(git -C "$REPO_ROOT" rev-parse --short "refs/remotes/$ref" </dev/null 2>/dev/null || printf '%s\n' "$rr_tip")
-        add_plan "remote-ref" "$ref" "" "0" "no longer exists on origin; unmerged, last seen at $rr_short"
+        if [ -n "${AGENT_FLEET_CLEAN:-}" ]; then
+          printf 'KEEP remote-ref %s fleet sweep keeps ref not proven merged, last seen at %s\n' "$ref" "$rr_tip"
+        else
+          add_plan "remote-ref" "$ref" "" "0" "no longer exists on origin; unmerged, last seen at $rr_short"
+        fi
       fi
     fi
   done < "$REMOTE_REFS_FILE"
@@ -1121,30 +1167,15 @@ apply_plan() {
 }
 
 cmd_clean() {
-  APPLY=0
-  while [ $# -gt 0 ]; do
-    case "$1" in --yes) APPLY=1 ;; -h|--help) usage; exit 0 ;; *) die "unknown option for clean: $1 (try ./dev help)" ;; esac
-    shift
+  for clean_arg in "$@"; do
+    case "$clean_arg" in -h|--help) usage; exit 0 ;; *) die "unknown option for clean: $clean_arg (try ./dev help)" ;; esac
   done
 
   REPO_ROOT=$(resolve_repo_root)
   check_sandbox_guard
   origin_url=$(git -C "$REPO_ROOT" remote get-url origin </dev/null 2>/dev/null || true)
   slug=$(url_slug "$origin_url")
-  if [ -z "$TEST_ROOT" ]; then
-    case "$slug" in
-      */appbook) ;;
-      *)
-        if [ -z "$origin_url" ]; then
-          refuse_clean "origin remote is missing or unreadable (expected */appbook)"
-        elif [ -n "$slug" ]; then
-          refuse_clean "origin remote ($slug) is not an */appbook repository"
-        else
-          refuse_clean "origin remote slug is not an */appbook repository"
-        fi
-        ;;
-    esac
-  fi
+  check_origin_slug_guard
 
   tw_base=${TMPDIR:-/tmp}; [ "$tw_base" = "/" ] || tw_base=${tw_base%/}
   TMP_WORK=$(mktemp -d "${tw_base}/appbook-dev-clean.XXXXXX")
@@ -1164,33 +1195,113 @@ cmd_clean() {
   collect_snapshot "$TMP_WORK/plan-state"
   if [ -n "$slug" ] && [ "$GH_OK" != "1" ]; then printf 'KEEP merged-pull-request lookup unknown\n'; fi
 
-  plan_worktrees; plan_branches; plan_targets; plan_chrome; plan_processes
+  plan_worktrees; plan_branches
+  if [ "${AGENT_FLEET_CLEAN:-}" = "daily" ]; then
+    printf 'KEEP target/ removal skipped for daily fleet sweep\n'
+  else
+    plan_targets
+  fi
+  plan_chrome; plan_processes
   plan_temp_entries; plan_shared_targets; plan_named_cache_and_gate
   plan_remote_refs; plan_locks
 
   if [ "$PLAN_COUNT" -eq 0 ]; then printf 'Nothing stale (0 B).\n'; return 0; fi
   act_word="actions"; if [ "$PLAN_COUNT" -eq 1 ]; then act_word="action"; fi
 
-  if [ "$APPLY" -eq 0 ]; then
-    if [ -t 0 ] && [ -t 1 ]; then
-      printf 'Apply %s %s, %s (%s bytes)? [y/N] ' "$PLAN_COUNT" "$act_word" "$(fmt_bytes "$PLAN_BYTES")" "$PLAN_BYTES"
-      answer=""; read -r answer || answer=""
-      case "$answer" in
-        y|Y|yes|YES|Yes) APPLY=1 ;;
-        *) printf 'Not applied; run ./dev clean --yes to apply without asking\n'; return 0 ;;
-      esac
-    else
-      printf 'Total: %s %s, %s (%s bytes) — dry run; run ./dev clean --yes to apply\n' \
-        "$PLAN_COUNT" "$act_word" "$(fmt_bytes "$PLAN_BYTES")" "$PLAN_BYTES"
-      return 0
-    fi
-  fi
+  printf 'Total: %s %s, %s (%s bytes)\n' \
+    "$PLAN_COUNT" "$act_word" "$(fmt_bytes "$PLAN_BYTES")" "$PLAN_BYTES"
 
   apply_plan
+}
+
+# Print only leftovers that are not inside, and do not belong to, any existing worktree.
+# The detailed KEEP/STALE noise of the planners is irrelevant here; PLAN_FILE is their contract.
+emit_left_plan() {
+  while IFS="$US" read -r kind target extra bytes _ meta1 meta2 meta3; do
+    [ -n "$kind" ] || continue
+    case "$kind" in
+      chrome|lock|shared-target)
+        case "$bytes" in ''|*[!0-9]*) bytes=- ;; esac
+        if [ -e "$target" ]; then printf '%s %s\n' "$bytes" "$target"; fi
+        ;;
+      temp-group)
+        while IFS="$(printf '\t')" read -r vb victim; do
+          [ -n "$victim" ] || continue
+          case "$vb" in ''|*[!0-9]*) vb=- ;; esac
+          if [ -e "$victim" ]; then printf '%s %s\n' "$vb" "$victim"; fi
+        done < "$extra.sizes"
+        ;;
+    esac
+  done < "$PLAN_FILE" | awk '!seen[$0]++'
+}
+
+# `ls` is the read-only counterpart of `clean`: same ownership rules, no fetch, no deletion.
+# It reports the global caches and temporary files clean can reclaim. Worktree-local targets,
+# branches and worktrees themselves are outside the fleet's left-behind contract.
+cmd_ls() {
+  for ls_arg in "$@"; do
+    case "$ls_arg" in -h|--help) usage; exit 0 ;; *) die "unknown option for ls: $ls_arg (try ./dev help)" ;; esac
+  done
+
+  REPO_ROOT=$(resolve_repo_root)
+  REFUSE_LISTING=1
+  check_sandbox_guard
+  origin_url=$(git -C "$REPO_ROOT" remote get-url origin </dev/null 2>/dev/null || true)
+  slug=$(url_slug "$origin_url")
+  check_origin_slug_guard
+  tw_base=${TMPDIR:-/tmp}; [ "$tw_base" = "/" ] || tw_base=${tw_base%/}
+  TMP_WORK=$(mktemp -d "${tw_base}/appbook-dev-clean.XXXXXX")
+  TMP_WORK_PHYS=$(phys_path "$TMP_WORK")
+  trap 'rm -rf "$TMP_WORK"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  PLAN_FILE="$TMP_WORK/plan.tsv"
+  : > "$PLAN_FILE"
+  PLAN_COUNT=0; PLAN_BYTES=0
+
+  SNAP_DIR="$TMP_WORK/left-state"; mkdir -p "$SNAP_DIR"
+  PS_FILE="$SNAP_DIR/ps.tsv"; CWDS_FILE="$SNAP_DIR/cwds.tsv"; AGENTS_FILE="$SNAP_DIR/agents.txt"
+  WTS_FILE="$SNAP_DIR/worktrees.tsv"; SEEN_WTS="$SNAP_DIR/seen_wts.txt"
+  OPEN_PATHS="$SNAP_DIR/open_paths.txt"; ENV_TARGETS_FILE="$SNAP_DIR/cargo_target_envs.tsv"
+  CHROME_PINS_FILE="$SNAP_DIR/chrome_pins.txt"
+  : > "$SEEN_WTS"; : > "$CHROME_PINS_FILE"
+
+  collect_worktrees "$WTS_FILE"
+  refresh_worktrees
+  LSOF_FILE="$SNAP_DIR/lsof.raw"; LSOF_OK=0
+  if ! procfs_available && run_lsof_to_file "$LSOF_FILE" -nP -Fpfn; then LSOF_OK=1; fi
+  CWDS_OK=0; OPEN_PATHS_OK=0
+  collect_ps "$PS_FILE"
+  if [ "$PS_OK" = "1" ]; then
+    collect_proc_cwds "$CWDS_FILE" "$PS_FILE"
+    collect_open_paths "$OPEN_PATHS"
+    collect_cargo_target_envs "$ENV_TARGETS_FILE"
+  fi
+
+  { plan_chrome; plan_temp_entries; plan_shared_targets; plan_locks; } >/dev/null
+
+  ls_bad=""
+  [ "$WTS_OK" = "1" ] || ls_bad="worktree list unreadable"
+  [ "$PS_OK" = "1" ] || ls_bad="${ls_bad:+$ls_bad; }process table unreadable"
+  [ "$CWDS_OK" = "1" ] || ls_bad="${ls_bad:+$ls_bad; }process cwd table unreadable"
+  [ "$OPEN_PATHS_OK" = "1" ] || ls_bad="${ls_bad:+$ls_bad; }open files unreadable"
+  if [ -d "$(chrome_cache_dir)" ] && [ "$CHROME_PINS_OK" != "1" ]; then
+    pin_bad="pinned Chrome version unknown"
+    [ -z "${CHROME_PINS_BLOCKER:-}" ] || pin_bad="$pin_bad ($CHROME_PINS_BLOCKER)"
+    ls_bad="${ls_bad:+$ls_bad; }$pin_bad"
+  fi
+  if [ "${ENV_SCAN_OK:-0}" != "1" ] && [ -s "${SHARED_TARGETS_SEEN:-$TMP_WORK/shared_targets_outer.txt}" ]; then
+    ls_bad="${ls_bad:+$ls_bad; }cargo target environments unreadable"
+  fi
+  if [ -n "$ls_bad" ]; then printf 'dev ls: cannot prove leftovers: %s\n' "$ls_bad" >&2; exit 1; fi
+
+  emit_left_plan
 }
 
 case "${1:-}" in
   ""|help|-h|--help) usage; exit 0 ;;
   clean) shift; cmd_clean "$@" ;;
+  ls) shift; cmd_ls "$@" ;;
   *) usage >&2; exit 2 ;;
 esac
