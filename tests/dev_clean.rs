@@ -216,19 +216,6 @@ impl CleanSandbox {
         self.run_in(&self.main, args, &[], &[])
     }
 
-    fn run_fleet_script(&self, name: &str) -> Output {
-        Self::assert_outside_real_repo(&self.main);
-        let mut cmd = Command::new(real_repo_root().join(".agent-fleet").join(name));
-        cmd.current_dir(&self.main);
-        self.apply_sandbox_env(&mut cmd);
-        cmd.env("APPBOOK_REPO_ROOT", &self.main);
-        let out = cmd
-            .output()
-            .unwrap_or_else(|e| panic!("failed to execute .agent-fleet/{name}: {e}"));
-        record_script_output(&format!(".agent-fleet/{name}"), &out);
-        out
-    }
-
     fn run_in(
         &self,
         cwd: &Path,
@@ -3729,17 +3716,17 @@ fn dev_ls_lists_only_orphaned_leftovers_and_deletes_nothing() {
     assert!(!stdout.contains(&sb.main.join("target").display().to_string()));
     assert!(old_chrome.exists() && dead_lock.exists() && old_profile.exists() && shared.exists());
 
-    let wrapped_before = sb.run_fleet_script("left.sh");
-    assert!(wrapped_before.status.success());
-    assert_eq!(wrapped_before.stdout, out.stdout);
+    let before = sb.run(&["ls"]);
+    assert!(before.status.success());
+    assert_eq!(before.stdout, out.stdout);
 
-    let clean = sb.run_fleet_script("clean.sh");
+    let clean = sb.run(&["clean", "--yes"]);
     assert!(
         clean.status.success(),
         "clean failed:\n{}",
         String::from_utf8_lossy(&clean.stdout)
     );
-    let after = sb.run_fleet_script("left.sh");
+    let after = sb.run(&["ls"]);
     assert!(after.status.success());
     assert!(
         after.stdout.is_empty(),

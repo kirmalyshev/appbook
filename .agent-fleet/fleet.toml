@@ -61,3 +61,6 @@ args = ["--model", "opus", "--permission-mode", "auto"]
 unset_env = ["CLAUDE_CONFIG_DIR"]
 prefix = "v-"
 cap = 2
+
+[sweep]
+clean = ["./dev", "clean", "--yes"]
