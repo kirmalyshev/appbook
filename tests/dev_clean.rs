@@ -216,6 +216,19 @@ impl CleanSandbox {
         self.run_in(&self.main, args, &[], &[])
     }
 
+    fn run_fleet_script(&self, name: &str) -> Output {
+        Self::assert_outside_real_repo(&self.main);
+        let mut cmd = Command::new(real_repo_root().join(".agent-fleet").join(name));
+        cmd.current_dir(&self.main);
+        self.apply_sandbox_env(&mut cmd);
+        cmd.env("APPBOOK_REPO_ROOT", &self.main);
+        let out = cmd
+            .output()
+            .unwrap_or_else(|e| panic!("failed to execute .agent-fleet/{name}: {e}"));
+        record_script_output(&format!(".agent-fleet/{name}"), &out);
+        out
+    }
+
     fn run_in(
         &self,
         cwd: &Path,
@@ -3657,4 +3670,95 @@ fn dev_clean_ignores_git_dir_and_git_work_tree_env_vars() {
     );
     assert!(!stdout.contains("STALE worktree "));
     assert!(wt_dirty.join("unsaved.txt").exists());
+}
+
+#[test]
+fn dev_ls_lists_only_orphaned_leftovers_and_deletes_nothing() {
+    let sb = CleanSandbox::new();
+
+    let old_chrome = sb.chrome_cache().join("131.0.6778.87");
+    let pinned_chrome = sb.chrome_cache().join("156.0.8078.4");
+    fs::create_dir_all(&old_chrome).unwrap();
+    fs::create_dir_all(&pinned_chrome).unwrap();
+    fs::write(old_chrome.join("chrome"), b"old").unwrap();
+    fs::write(pinned_chrome.join("chrome"), b"pinned").unwrap();
+
+    let dead_lock = sb.lock_dir().join("stale.lock");
+    let live_lock = sb.lock_dir().join("active.lock");
+    fs::create_dir_all(&dead_lock).unwrap();
+    fs::create_dir_all(&live_lock).unwrap();
+    fs::write(dead_lock.join("pid"), "99999999\n").unwrap();
+    fs::write(live_lock.join("pid"), format!("{}\n", std::process::id())).unwrap();
+
+    let tmp_root = sb.tmp_root();
+    let old_profile = tmp_root.join("appbook-chrome-1000001");
+    let young_profile = tmp_root.join("appbook-chrome-1000002");
+    fs::create_dir_all(&old_profile).unwrap();
+    fs::create_dir_all(&young_profile).unwrap();
+    fs::write(old_profile.join("Local State"), b"old").unwrap();
+    fs::write(young_profile.join("Local State"), b"young").unwrap();
+    age_tree(&old_profile, 2 * 86400);
+
+    let shared = sb.dot_cache().join("appbook-target");
+    make_cargo_target(&shared, 128);
+    age_tree(&shared, 8 * 86400);
+    make_cargo_target(&sb.main.join("target"), 128);
+
+    let out = sb.run(&["ls"]);
+    assert!(
+        out.status.success(),
+        "dev ls failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in stdout.lines() {
+        let (bytes, name) = line.split_once(' ').expect("left line lacks a size field");
+        assert!(bytes == "-" || bytes.bytes().all(|b| b.is_ascii_digit()));
+        assert!(
+            name.starts_with('/'),
+            "left line has no absolute path: {line}"
+        );
+    }
+    assert!(stdout.contains(&format!(" {}", old_chrome.display())));
+    assert!(stdout.contains(&format!(" {}", dead_lock.display())));
+    assert!(stdout.contains(&format!(" {}", old_profile.display())));
+    assert!(stdout.contains(&format!(" {}", shared.display())));
+    assert!(!stdout.contains(&pinned_chrome.display().to_string()));
+    assert!(!stdout.contains(&live_lock.display().to_string()));
+    assert!(!stdout.contains(&young_profile.display().to_string()));
+    assert!(!stdout.contains(&sb.main.join("target").display().to_string()));
+    assert!(old_chrome.exists() && dead_lock.exists() && old_profile.exists() && shared.exists());
+
+    let wrapped_before = sb.run_fleet_script("left.sh");
+    assert!(wrapped_before.status.success());
+    assert_eq!(wrapped_before.stdout, out.stdout);
+
+    let clean = sb.run_fleet_script("clean.sh");
+    assert!(
+        clean.status.success(),
+        "clean failed:\n{}",
+        String::from_utf8_lossy(&clean.stdout)
+    );
+    let after = sb.run_fleet_script("left.sh");
+    assert!(after.status.success());
+    assert!(
+        after.stdout.is_empty(),
+        "leftovers after clean:\n{}",
+        String::from_utf8_lossy(&after.stdout)
+    );
+}
+
+#[test]
+fn dev_ls_fails_when_it_cannot_prove_process_ownership() {
+    let sb = CleanSandbox::new();
+    let old_profile = sb.tmp_root().join("appbook-chrome-1000001");
+    fs::create_dir_all(&old_profile).unwrap();
+    fs::write(old_profile.join("Local State"), b"old").unwrap();
+    age_tree(&old_profile, 2 * 86400);
+    sb.write_stub("ps", "#!/bin/sh\nexit 1\n");
+
+    let out = sb.run(&["ls"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot prove leftovers"));
+    assert!(old_profile.exists());
 }

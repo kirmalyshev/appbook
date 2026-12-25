@@ -11,6 +11,8 @@
 #                         7. names (never deletes/stops) leftover processes, cache checkouts, gate-tmp entries
 #                         Prints every action, reason, bytes, and total. On a terminal it asks
 #                         before applying; --yes skips the question. Piped without --yes it removes nothing.
+#   ./dev ls              list repository-owned leftovers that belong to no existing worktree,
+#                         one line as "<bytes or -> <name>"; deletes nothing
 #   ./dev help            show this usage block
 set -eu
 export LC_ALL=C
@@ -855,14 +857,16 @@ plan_temp_entries() {
   tidx=0
   while IFS= read -r troot; do
     [ -n "$troot" ] && [ -d "$troot" ] || continue
-    tidx=$((tidx + 1)); tsweep="$TMP_WORK/tmp_sweep_${tidx}.txt"; : > "$tsweep"
+    tidx=$((tidx + 1)); tsweep="$TMP_WORK/tmp_sweep_${tidx}.txt"; : > "$tsweep"; : > "$tsweep.sizes"
     ycount=0; ybytes=0; scount=0; sbytes=0
     for entry in "$troot"/appbook-chrome-* "$troot"/appbook-dev-clean.*; do
       [ -e "$entry" ] || [ -L "$entry" ] || continue
       [ "$(phys_path "$entry")" != "$TMP_WORK_PHYS" ] || continue
       owned_temp_entry_name "$(basename "$entry")" || continue
       if judge_temp_entry "$entry" 0; then
-        printf '%s\n' "$entry" >> "$tsweep"; scount=$((scount + 1)); sbytes=$(add_bytes "$sbytes" "$(dir_bytes "$entry")")
+        vb=$(dir_bytes "$entry")
+        printf '%s\n' "$entry" >> "$tsweep"; printf '%s\t%s\n' "$vb" "$entry" >> "$tsweep.sizes"
+        scount=$((scount + 1)); sbytes=$(add_bytes "$sbytes" "$vb")
       elif [ "$VERDICT" = "YOUNG" ]; then
         ycount=$((ycount + 1)); ybytes=$(add_bytes "$ybytes" "$(dir_bytes "$entry")")
       else printf 'KEEP %s %s\n' "$entry" "$VERDICT_REASON"; fi
@@ -1189,8 +1193,149 @@ cmd_clean() {
   apply_plan
 }
 
+# Print only leftovers that are not inside, and do not belong to, any existing worktree.
+# The detailed KEEP/STALE noise of the planners is irrelevant here; PLAN_FILE is their contract.
+emit_left_plan() {
+  while IFS="$US" read -r kind target extra bytes _ meta1 meta2 meta3; do
+    [ -n "$kind" ] || continue
+    case "$kind" in
+      chrome|lock|shared-target)
+        case "$bytes" in ''|*[!0-9]*) bytes=- ;; esac
+        if [ -e "$target" ]; then printf '%s %s\n' "$bytes" "$target"; fi
+        ;;
+      temp-group)
+        while IFS="$(printf '\t')" read -r vb victim; do
+          [ -n "$victim" ] || continue
+          case "$vb" in ''|*[!0-9]*) vb=- ;; esac
+          if [ -e "$victim" ]; then printf '%s %s\n' "$vb" "$victim"; fi
+        done < "$extra.sizes"
+        ;;
+    esac
+  done < "$PLAN_FILE" | awk '!seen[$0]++'
+}
+
+left_tmp_root_has_candidates() {
+  [ -d "$1" ] || return 1
+  for lt_entry in "$1"/appbook-chrome-* "$1"/appbook-dev-clean.*; do
+    [ -e "$lt_entry" ] || [ -L "$lt_entry" ] || continue
+    return 0
+  done
+  return 1
+}
+
+left_has_candidates() {
+  lh_cdir=$(chrome_cache_dir)
+  if [ -d "$lh_cdir" ]; then
+    for lh_entry in "$lh_cdir"/*; do
+      [ -e "$lh_entry" ] || [ -L "$lh_entry" ] || continue
+      return 0
+    done
+  fi
+
+  if [ -n "$TEST_ROOT" ]; then
+    left_tmp_root_has_candidates "$TEST_ROOT/tmp" && return 0
+  else
+    left_tmp_root_has_candidates /tmp && return 0
+    if [ -n "${TMPDIR:-}" ]; then
+      lh_etmp=${TMPDIR%/}; [ -n "$lh_etmp" ] || lh_etmp="/"
+      if [ -d "$lh_etmp" ] && [ "$(phys_path "$lh_etmp")" != "$(phys_path /tmp)" ]; then
+        left_tmp_root_has_candidates "$lh_etmp" && return 0
+      fi
+    fi
+  fi
+
+  lh_dc=$(dot_cache_dir)
+  if [ -d "$lh_dc" ]; then
+    for lh_entry in "$lh_dc/appbook-target" "$lh_dc/appbook/target" "$lh_dc/cargo-targets/appbook" "$lh_dc"/*appbook*target* "$lh_dc"/*target*appbook*; do
+      [ -e "$lh_entry" ] || [ -L "$lh_entry" ] || continue
+      return 0
+    done
+  fi
+  if [ -n "$TEST_ROOT" ] && [ -d "$TEST_ROOT/locks" ]; then
+    for lh_entry in "$TEST_ROOT/locks"/*.lock; do
+      [ -e "$lh_entry" ] || [ -L "$lh_entry" ] || continue
+      return 0
+    done
+  fi
+  for lh_base in "$(os_cache_dir)/appbook" "$(dot_cache_dir)/appbook"; do
+    if [ -d "$lh_base" ]; then
+      for lh_entry in "$lh_base"/*.lock; do
+        [ -e "$lh_entry" ] || [ -L "$lh_entry" ] || continue
+        return 0
+      done
+    fi
+  done
+  if [ -z "$TEST_ROOT" ]; then
+    lh_tbase=${TMPDIR:-/tmp}; lh_tbase=${lh_tbase%/}
+    for lh_entry in "$lh_tbase"/appbook*.lock; do
+      [ -e "$lh_entry" ] || [ -L "$lh_entry" ] || continue
+      return 0
+    done
+  fi
+  return 1
+}
+
+# `ls` is the read-only counterpart of `clean`: same ownership rules, no fetch, no deletion.
+# It reports the global caches and temporary files clean can reclaim. Worktree-local targets,
+# branches and worktrees themselves are outside the fleet's left-behind contract.
+cmd_ls() {
+  case "${1:-}" in
+    "") ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "unknown option for ls: $1 (try ./dev help)" ;;
+  esac
+
+  REPO_ROOT=$(resolve_repo_root)
+  check_sandbox_guard
+  left_has_candidates || exit 0
+
+  tw_base=${TMPDIR:-/tmp}; [ "$tw_base" = "/" ] || tw_base=${tw_base%/}
+  TMP_WORK=$(mktemp -d "${tw_base}/appbook-dev-clean.XXXXXX")
+  TMP_WORK_PHYS=$(phys_path "$TMP_WORK")
+  trap 'rm -rf "$TMP_WORK"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  PLAN_FILE="$TMP_WORK/plan.tsv"
+  : > "$PLAN_FILE"
+  PLAN_COUNT=0; PLAN_BYTES=0
+
+  SNAP_DIR="$TMP_WORK/left-state"; mkdir -p "$SNAP_DIR"
+  PS_FILE="$SNAP_DIR/ps.tsv"; CWDS_FILE="$SNAP_DIR/cwds.tsv"; AGENTS_FILE="$SNAP_DIR/agents.txt"
+  WTS_FILE="$SNAP_DIR/worktrees.tsv"; SEEN_WTS="$SNAP_DIR/seen_wts.txt"
+  OPEN_PATHS="$SNAP_DIR/open_paths.txt"; ENV_TARGETS_FILE="$SNAP_DIR/cargo_target_envs.tsv"
+  CHROME_PINS_FILE="$SNAP_DIR/chrome_pins.txt"
+  : > "$SEEN_WTS"; : > "$CHROME_PINS_FILE"
+
+  collect_worktrees "$WTS_FILE"
+  refresh_worktrees
+  LSOF_FILE="$SNAP_DIR/lsof.raw"; LSOF_OK=0
+  if ! procfs_available && run_lsof_to_file "$LSOF_FILE" -nP -Fpfn; then LSOF_OK=1; fi
+  CWDS_OK=0; OPEN_PATHS_OK=0
+  collect_ps "$PS_FILE"
+  if [ "$PS_OK" = "1" ]; then
+    collect_proc_cwds "$CWDS_FILE" "$PS_FILE"
+    collect_open_paths "$OPEN_PATHS"
+    collect_cargo_target_envs "$ENV_TARGETS_FILE"
+  fi
+
+  ls_bad=""
+  [ "$WTS_OK" = "1" ] || ls_bad="worktree list unreadable"
+  [ "$PS_OK" = "1" ] || ls_bad="${ls_bad:+$ls_bad; }process table unreadable"
+  [ "$CWDS_OK" = "1" ] || ls_bad="${ls_bad:+$ls_bad; }process cwd table unreadable"
+  [ "$OPEN_PATHS_OK" = "1" ] || ls_bad="${ls_bad:+$ls_bad; }open files unreadable"
+  if [ -d "$(chrome_cache_dir)" ] && [ "$CHROME_PINS_OK" != "1" ]; then
+    ls_bad="${ls_bad:+$ls_bad; }pinned Chrome version unknown"
+  fi
+  if [ -n "$ls_bad" ]; then printf 'dev ls: cannot prove leftovers: %s\n' "$ls_bad" >&2; exit 1; fi
+
+  (plan_chrome; plan_temp_entries; plan_shared_targets; plan_locks) >/dev/null
+  emit_left_plan
+}
+
 case "${1:-}" in
   ""|help|-h|--help) usage; exit 0 ;;
   clean) shift; cmd_clean "$@" ;;
+  ls) shift; cmd_ls "$@" ;;
   *) usage >&2; exit 2 ;;
 esac
