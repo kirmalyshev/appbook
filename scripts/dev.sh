@@ -1214,67 +1214,6 @@ emit_left_plan() {
   done < "$PLAN_FILE" | awk '!seen[$0]++'
 }
 
-left_tmp_root_has_candidates() {
-  [ -d "$1" ] || return 1
-  for lt_entry in "$1"/appbook-chrome-* "$1"/appbook-dev-clean.*; do
-    [ -e "$lt_entry" ] || [ -L "$lt_entry" ] || continue
-    return 0
-  done
-  return 1
-}
-
-left_has_candidates() {
-  lh_cdir=$(chrome_cache_dir)
-  if [ -d "$lh_cdir" ]; then
-    for lh_entry in "$lh_cdir"/*; do
-      [ -e "$lh_entry" ] || [ -L "$lh_entry" ] || continue
-      return 0
-    done
-  fi
-
-  if [ -n "$TEST_ROOT" ]; then
-    left_tmp_root_has_candidates "$TEST_ROOT/tmp" && return 0
-  else
-    left_tmp_root_has_candidates /tmp && return 0
-    if [ -n "${TMPDIR:-}" ]; then
-      lh_etmp=${TMPDIR%/}; [ -n "$lh_etmp" ] || lh_etmp="/"
-      if [ -d "$lh_etmp" ] && [ "$(phys_path "$lh_etmp")" != "$(phys_path /tmp)" ]; then
-        left_tmp_root_has_candidates "$lh_etmp" && return 0
-      fi
-    fi
-  fi
-
-  lh_dc=$(dot_cache_dir)
-  if [ -d "$lh_dc" ]; then
-    for lh_entry in "$lh_dc/appbook-target" "$lh_dc/appbook/target" "$lh_dc/cargo-targets/appbook" "$lh_dc"/*appbook*target* "$lh_dc"/*target*appbook*; do
-      [ -e "$lh_entry" ] || [ -L "$lh_entry" ] || continue
-      return 0
-    done
-  fi
-  if [ -n "$TEST_ROOT" ] && [ -d "$TEST_ROOT/locks" ]; then
-    for lh_entry in "$TEST_ROOT/locks"/*.lock; do
-      [ -e "$lh_entry" ] || [ -L "$lh_entry" ] || continue
-      return 0
-    done
-  fi
-  for lh_base in "$(os_cache_dir)/appbook" "$(dot_cache_dir)/appbook"; do
-    if [ -d "$lh_base" ]; then
-      for lh_entry in "$lh_base"/*.lock; do
-        [ -e "$lh_entry" ] || [ -L "$lh_entry" ] || continue
-        return 0
-      done
-    fi
-  done
-  if [ -z "$TEST_ROOT" ]; then
-    lh_tbase=${TMPDIR:-/tmp}; lh_tbase=${lh_tbase%/}
-    for lh_entry in "$lh_tbase"/appbook*.lock; do
-      [ -e "$lh_entry" ] || [ -L "$lh_entry" ] || continue
-      return 0
-    done
-  fi
-  return 1
-}
-
 # `ls` is the read-only counterpart of `clean`: same ownership rules, no fetch, no deletion.
 # It reports the global caches and temporary files clean can reclaim. Worktree-local targets,
 # branches and worktrees themselves are outside the fleet's left-behind contract.
@@ -1287,8 +1226,6 @@ cmd_ls() {
 
   REPO_ROOT=$(resolve_repo_root)
   check_sandbox_guard
-  left_has_candidates || exit 0
-
   tw_base=${TMPDIR:-/tmp}; [ "$tw_base" = "/" ] || tw_base=${tw_base%/}
   TMP_WORK=$(mktemp -d "${tw_base}/appbook-dev-clean.XXXXXX")
   TMP_WORK_PHYS=$(phys_path "$TMP_WORK")
