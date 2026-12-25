@@ -14,19 +14,13 @@ echo "ready: cargo fetch"
 [ -e "$HOME/.cache/appbook/chrome" ] || echo "ready: Chromium is not downloaded yet; appbook thumbs downloads the pinned Chrome for Testing build on first run" >&2
 
 # Both files are the user's and shared by every spawn (a running claude rewrites ~/.claude.json too): the write is
-# atomic (tmp + rename) under a bounded pid lock. usage: trust <file> <label>
+# atomic (tmp + rename) under a bounded mkdir lock. usage: trust <file> <label>
 trust() {
-  local f=$1 label=$2 got='' owner=''
+  local f=$1 label=$2 got=
   [ -f "$f" ] || return 0
-  # The symlink is created atomically with its owner's pid as its target. Only a dead owner may be replaced:
-  # breaking a live lock lets two writers read the same old JSON and lose one path.
-  for _ in $(seq 50); do
-    ln -s "$$" "$f.lock" 2>/dev/null && { got=1; break; }
-    owner=$(readlink "$f.lock" 2>/dev/null || true)
-    case $owner in ''|*[!0-9]*) ;; *) kill -0 "$owner" 2>/dev/null || rm -f "$f.lock" 2>/dev/null || true;; esac
-    sleep 0.1
-  done
-  if [ -z "$got" ]; then echo "ready: $label trust skipped ($f is locked)" >&2; return 0; fi
+  for _ in $(seq 50); do mkdir "$f.lock" 2>/dev/null && { got=1; break; }; sleep 0.1; done
+  # 5 s without the lock: its holder died (a write takes milliseconds), so take it over.
+  if [ -z "$got" ]; then rmdir "$f.lock" 2>/dev/null || true; mkdir "$f.lock" 2>/dev/null && got=1 || true; fi
   if python3 -c '
 import json, os, sys
 f, w, label = sys.argv[1:4]
@@ -58,7 +52,7 @@ os.replace(tmp, f)
   else
     echo "ready: $label trust skipped ($f unreadable or not JSON)" >&2
   fi
-  rm -f "$f.lock" 2>/dev/null || true
+  [ -z "$got" ] || rmdir "$f.lock" 2>/dev/null || true
 }
 
 # agy: only an exact path in trustedWorkspaces satisfies it (a parent or glob does not work)
