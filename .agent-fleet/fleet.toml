@@ -63,4 +63,5 @@ prefix = "v-"
 cap = 2
 
 [sweep]
-clean = ["./dev", "clean"]
+# scripts/dev.sh is the deleting file the fleet verifies; ./dev is only a shim.
+clean = ["scripts/dev.sh", "clean"]

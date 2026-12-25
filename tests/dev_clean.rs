@@ -214,7 +214,8 @@ impl CleanSandbox {
     fn clear_clean_env(cmd: &mut Command) {
         cmd.env_remove("APPBOOK_REPO_ROOT")
             .env_remove("APPBOOK_CLEAN_TEST_ROOT")
-            .env_remove("XDG_CACHE_HOME");
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("AGENT_FLEET_CLEAN");
     }
 
     fn apply_sandbox_env(&self, cmd: &mut Command) {
@@ -285,6 +286,33 @@ fn pid_alive(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(target_os = "linux")]
+fn live_pid_with_unreadable_environ() -> Option<u32> {
+    fn usable(pid: u32) -> bool {
+        pid_alive(pid)
+            && fs::File::open(format!("/proc/{pid}/stat")).is_ok()
+            && fs::File::open(format!("/proc/{pid}/environ")).is_err()
+    }
+
+    if usable(1) {
+        return Some(1);
+    }
+    for entry in fs::read_dir("/proc").ok()? {
+        let name = entry.ok()?.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        if usable(pid) {
+            return Some(pid);
+        }
+    }
+    None
+}
+
 fn spawn_detached(cmd: &mut Command) -> Child {
     extern "C" {
         fn setsid() -> i32;
@@ -348,6 +376,10 @@ fn dev_usage_no_args_and_help() {
     assert!(out_no_args.status.success());
     let text = String::from_utf8_lossy(&out_no_args.stdout);
     assert!(text.contains("./dev clean"), "got: {text}");
+    assert!(
+        text.contains("outside worktrees and branches"),
+        "got: {text}"
+    );
     assert!(text.contains("./dev help"), "got: {text}");
 
     let out_help = sb.run_in(&non_git, &["help"], &[], &[]);
@@ -372,6 +404,52 @@ fn dev_clean_yes_is_unknown_and_removes_nothing() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(sb.main.join("target").exists());
+}
+
+#[test]
+fn dev_clean_daily_fleet_skips_targets_but_pressure_and_manual_remove() {
+    let sb = CleanSandbox::new();
+
+    make_cargo_target(&sb.main.join("target"), 4_096);
+    let daily = sb.run_in(&sb.main, &["clean"], &[("AGENT_FLEET_CLEAN", "daily")], &[]);
+    let daily_out = String::from_utf8_lossy(&daily.stdout);
+    assert!(daily.status.success(), "daily clean failed:\n{daily_out}");
+    assert!(
+        daily_out.contains("KEEP target/ removal skipped for daily fleet sweep"),
+        "daily sweep must say why targets stay:\n{daily_out}"
+    );
+    assert!(!daily_out.contains("STALE target "));
+    assert!(sb.main.join("target").exists());
+
+    let pressure = sb.run_in(
+        &sb.main,
+        &["clean"],
+        &[("AGENT_FLEET_CLEAN", "pressure")],
+        &[],
+    );
+    let pressure_out = String::from_utf8_lossy(&pressure.stdout);
+    assert!(
+        pressure.status.success(),
+        "pressure clean failed:\n{pressure_out}"
+    );
+    assert!(
+        pressure_out.contains(&format!("REMOVED target {}/target", sb.main.display())),
+        "pressure sweep must remove the rebuildable target:\n{pressure_out}"
+    );
+    assert!(!sb.main.join("target").exists());
+
+    make_cargo_target(&sb.main.join("target"), 4_096);
+    let manual = sb.run(&["clean"]);
+    let manual_out = String::from_utf8_lossy(&manual.stdout);
+    assert!(
+        manual.status.success(),
+        "manual clean failed:\n{manual_out}"
+    );
+    assert!(
+        manual_out.contains(&format!("REMOVED target {}/target", sb.main.display())),
+        "manual clean must remove the rebuildable target:\n{manual_out}"
+    );
+    assert!(!sb.main.join("target").exists());
 }
 
 #[test]
@@ -3710,4 +3788,84 @@ fn dev_ls_fails_when_it_cannot_prove_process_ownership() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("cannot prove leftovers"));
     assert!(old_profile.exists());
+}
+
+#[test]
+fn dev_ls_refusal_is_stderr_only() {
+    let sb = CleanSandbox::new();
+
+    let out = sb.run_in(&sb.main, &["ls"], &[("XDG_CACHE_HOME", "/tmp")], &[]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        out.stdout.is_empty(),
+        "ls refusal must leave stdout empty: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("refusing to list leftovers"),
+        "ls refusal must explain itself on stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn dev_ls_names_missing_worktree_that_hides_chrome_pins() {
+    let sb = CleanSandbox::new();
+    let wt = sb.root.join("wt-missing");
+    run_git(
+        &sb.main,
+        &["worktree", "add", "--detach", wt.to_str().unwrap()],
+    );
+    fs::remove_dir_all(&wt).unwrap();
+    fs::create_dir_all(sb.chrome_cache()).unwrap();
+
+    let out = sb.run(&["ls"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("pinned Chrome version unknown"),
+        "missing worktree must still fail closed:\n{stderr}"
+    );
+    assert!(
+        stderr.contains(&wt.display().to_string()),
+        "failure must name the missing worktree:\n{stderr}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dev_ls_fails_when_cargo_env_unreadable_and_shared_target_exists() {
+    let Some(unreadable_pid) = live_pid_with_unreadable_environ() else {
+        return;
+    };
+    let sb = CleanSandbox::new();
+    let shared = sb.dot_cache().join("appbook-target");
+    make_cargo_target(&shared, 128);
+    age_tree(&shared, 8 * 86400);
+
+    let sleeper = KillOnDrop(
+        Command::new("sleep")
+            .arg("60")
+            .current_dir(&sb.main)
+            .spawn()
+            .expect("failed to spawn cwd witness"),
+    );
+    let sleep_pid = sleeper.0.id();
+    sb.write_stub(
+        "ps",
+        &format!(
+            "#!/bin/sh\nprintf '{unreadable_pid} 0 00:01 cargo\\n'\nprintf '{sleep_pid} 1 00:01 sleep 60\\n'\n"
+        ),
+    );
+
+    let out = sb.run(&["ls"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("cargo target environments unreadable"),
+        "ls must fail closed on unreadable cargo environments:\n{stderr}"
+    );
+    assert!(shared.exists());
 }

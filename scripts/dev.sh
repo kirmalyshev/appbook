@@ -10,7 +10,8 @@
 #                         6. stale remote-tracking refs (`git branch -d -r`)
 #                         7. names (never deletes/stops) leftover processes, cache checkouts, gate-tmp entries
 #                         Prints every action, reason, bytes, and total while applying.
-#   ./dev ls              list repository-owned leftovers that belong to no existing worktree,
+#                         AGENT_FLEET_CLEAN=daily skips target/ removals.
+#   ./dev ls              list what ./dev clean would remove outside worktrees and branches,
 #                         one line as "<bytes or -> <name>"; deletes nothing
 #   ./dev help            show this usage block
 set -eu
@@ -135,9 +136,13 @@ real_user_home() {
 }
 
 refuse_clean() {
-  printf 'REFUSED %s %s\n' "$REPO_ROOT" "$1"
-  printf 'Total: 0 actions, 0 B (0 bytes) — refused; nothing will be removed\n'
-  printf 'error: refusing to remove anything: %s\n' "$1" >&2
+  if [ "${REFUSE_LISTING:-0}" = "1" ]; then
+    printf 'error: refusing to list leftovers: %s\n' "$1" >&2
+  else
+    printf 'REFUSED %s %s\n' "$REPO_ROOT" "$1"
+    printf 'Total: 0 actions, 0 B (0 bytes) — refused; nothing will be removed\n'
+    printf 'error: refusing to remove anything: %s\n' "$1" >&2
+  fi
   exit 2
 }
 
@@ -202,15 +207,25 @@ worktrees_root() {
   else case "$slug" in */appbook) printf '%s/.herdr/worktrees/appbook\n' "$HOME" ;; esac; fi
 }
 collect_pinned_chrome_versions() {
-  cpv_out="$1"; : > "$cpv_out"; CHROME_PINS_OK=0
+  cpv_out="$1"; : > "$cpv_out"; CHROME_PINS_OK=0; CHROME_PINS_BLOCKER=""
   [ "$WTS_OK" = "1" ] && [ -s "$WTS_FILE" ] || return 0
   cpv_any=0
   while IFS="$US" read -r cpv_wt _ _ _ _ cpv_prunable; do
     [ -n "$cpv_wt" ] || continue
     cpv_any=1
-    if [ "$cpv_prunable" = "1" ] || [ ! -d "$cpv_wt" ] || [ ! -r "$cpv_wt/src/thumbs.rs" ]; then return 0; fi
+    if [ "$cpv_prunable" = "1" ] || [ ! -d "$cpv_wt" ]; then
+      CHROME_PINS_BLOCKER="worktree $cpv_wt folder is missing"
+      return 0
+    fi
+    if [ ! -r "$cpv_wt/src/thumbs.rs" ]; then
+      CHROME_PINS_BLOCKER="worktree $cpv_wt has no readable src/thumbs.rs"
+      return 0
+    fi
     cpv_v=$(sed -n 's/.*CHROME_VERSION[^"]*"\([^"]*\)".*/\1/p' "$cpv_wt/src/thumbs.rs" | head -n 1)
-    [ -n "$cpv_v" ] || return 0
+    if [ -z "$cpv_v" ]; then
+      CHROME_PINS_BLOCKER="worktree $cpv_wt has no pinned Chrome version"
+      return 0
+    fi
     printf '%s\n' "$cpv_v" >> "$cpv_out"
   done < "$WTS_FILE"
   if [ "$cpv_any" -eq 1 ]; then
@@ -666,7 +681,11 @@ judge_chrome() {
   [ -e "$jc_e" ] || { set_keep "already gone"; return 1; }
   [ ! -L "$jc_e" ] || { set_keep "symlink"; return 1; }
   [ "$WTS_OK" = "1" ] || { set_keep "worktree list unreadable"; return 1; }
-  [ "$CHROME_PINS_OK" = "1" ] || { set_keep "pinned Chrome version unknown"; return 1; }
+  if [ "$CHROME_PINS_OK" != "1" ]; then
+    jc_pin="pinned Chrome version unknown"
+    [ -z "${CHROME_PINS_BLOCKER:-}" ] || jc_pin="$jc_pin ($CHROME_PINS_BLOCKER)"
+    set_keep "$jc_pin"; return 1
+  fi
   jc_ver=$(basename "$jc_e")
   if grep -qxF "$jc_ver" "$CHROME_PINS_FILE" 2>/dev/null; then
     set_keep "pinned Chrome version ($jc_ver)"; return 1
@@ -810,7 +829,12 @@ plan_targets() {
 plan_chrome() {
   cdir=$(chrome_cache_dir); [ -d "$cdir" ] || return 0
   if [ "$WTS_OK" != "1" ]; then printf 'KEEP %s worktree list unreadable\n' "$cdir"; return 0; fi
-  if [ "$CHROME_PINS_OK" != "1" ]; then printf 'KEEP %s pinned Chrome version unknown\n' "$cdir"; return 0; fi
+  if [ "$CHROME_PINS_OK" != "1" ]; then
+    pc_pin="pinned Chrome version unknown"
+    [ -z "${CHROME_PINS_BLOCKER:-}" ] || pc_pin="$pc_pin ($CHROME_PINS_BLOCKER)"
+    printf 'KEEP %s %s\n' "$cdir" "$pc_pin"
+    return 0
+  fi
   for entry in "$cdir"/*; do
     [ -e "$entry" ] || continue
     if judge_chrome "$entry"; then add_plan "chrome" "$entry" "" "$(dir_bytes "$entry")" "$VERDICT_REASON"
@@ -1165,7 +1189,13 @@ cmd_clean() {
   collect_snapshot "$TMP_WORK/plan-state"
   if [ -n "$slug" ] && [ "$GH_OK" != "1" ]; then printf 'KEEP merged-pull-request lookup unknown\n'; fi
 
-  plan_worktrees; plan_branches; plan_targets; plan_chrome; plan_processes
+  plan_worktrees; plan_branches
+  if [ "${AGENT_FLEET_CLEAN:-}" = "daily" ]; then
+    printf 'KEEP target/ removal skipped for daily fleet sweep\n'
+  else
+    plan_targets
+  fi
+  plan_chrome; plan_processes
   plan_temp_entries; plan_shared_targets; plan_named_cache_and_gate
   plan_remote_refs; plan_locks
 
@@ -1210,6 +1240,7 @@ cmd_ls() {
   esac
 
   REPO_ROOT=$(resolve_repo_root)
+  REFUSE_LISTING=1
   check_sandbox_guard
   tw_base=${TMPDIR:-/tmp}; [ "$tw_base" = "/" ] || tw_base=${tw_base%/}
   TMP_WORK=$(mktemp -d "${tw_base}/appbook-dev-clean.XXXXXX")
@@ -1241,17 +1272,23 @@ cmd_ls() {
     collect_cargo_target_envs "$ENV_TARGETS_FILE"
   fi
 
+  { plan_chrome; plan_temp_entries; plan_shared_targets; plan_locks; } >/dev/null
+
   ls_bad=""
   [ "$WTS_OK" = "1" ] || ls_bad="worktree list unreadable"
   [ "$PS_OK" = "1" ] || ls_bad="${ls_bad:+$ls_bad; }process table unreadable"
   [ "$CWDS_OK" = "1" ] || ls_bad="${ls_bad:+$ls_bad; }process cwd table unreadable"
   [ "$OPEN_PATHS_OK" = "1" ] || ls_bad="${ls_bad:+$ls_bad; }open files unreadable"
   if [ -d "$(chrome_cache_dir)" ] && [ "$CHROME_PINS_OK" != "1" ]; then
-    ls_bad="${ls_bad:+$ls_bad; }pinned Chrome version unknown"
+    pin_bad="pinned Chrome version unknown"
+    [ -z "${CHROME_PINS_BLOCKER:-}" ] || pin_bad="$pin_bad ($CHROME_PINS_BLOCKER)"
+    ls_bad="${ls_bad:+$ls_bad; }$pin_bad"
+  fi
+  if [ "${ENV_SCAN_OK:-0}" != "1" ] && [ -s "${SHARED_TARGETS_SEEN:-$TMP_WORK/shared_targets_outer.txt}" ]; then
+    ls_bad="${ls_bad:+$ls_bad; }cargo target environments unreadable"
   fi
   if [ -n "$ls_bad" ]; then printf 'dev ls: cannot prove leftovers: %s\n' "$ls_bad" >&2; exit 1; fi
 
-  (plan_chrome; plan_temp_entries; plan_shared_targets; plan_locks) >/dev/null
   emit_left_plan
 }
 
