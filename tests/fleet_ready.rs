@@ -46,16 +46,13 @@ fn ready_prepares_throwaway_worktrees_and_serializes_exact_path_trust() {
     run_git(&repo, &["add", "."]);
     run_git(&repo, &["commit", "-m", "initial"]);
 
-    let w1 = root.join("w1");
-    let w2 = root.join("w2");
-    run_git(
-        &repo,
-        &["worktree", "add", "--detach", w1.to_str().unwrap()],
-    );
-    run_git(
-        &repo,
-        &["worktree", "add", "--detach", w2.to_str().unwrap()],
-    );
+    let trees: Vec<PathBuf> = (0..6).map(|i| root.join(format!("w{i}"))).collect();
+    for tree in &trees {
+        run_git(
+            &repo,
+            &["worktree", "add", "--detach", tree.to_str().unwrap()],
+        );
+    }
 
     let agy = root.join("agy-settings.json");
     let claude = root.join("claude.json");
@@ -71,23 +68,30 @@ fn ready_prepares_throwaway_worktrees_and_serializes_exact_path_trust() {
             .env("CARGO_HOME", &cargo_home);
         cmd.spawn().expect("ready.sh failed to start")
     };
-    let first = spawn(&w1);
-    let second = spawn(&w2);
-    let first_out = wait_ok(first, "first ready.sh");
-    let second_out = wait_ok(second, "second ready.sh");
-    for (label, out) in [("first", &first_out), ("second", &second_out)] {
+    let children: Vec<_> = trees.iter().map(|tree| spawn(tree)).collect();
+    for (index, child) in children.into_iter().enumerate() {
+        let out = wait_ok(child, &format!("ready {index}"));
         assert!(
             out.status.success(),
-            "{label} ready.sh failed:\nstdout: {}\nstderr: {}",
+            "ready {index} failed:\nstdout: {}\nstderr: {}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
     }
 
+    let canonical_trees: Vec<PathBuf> = trees
+        .iter()
+        .map(|tree| fs::canonicalize(tree).unwrap())
+        .collect();
     let agy_json: serde_json::Value =
         serde_json::from_slice(&fs::read(&agy).unwrap()).expect("agy settings are not valid JSON");
     let trusted = agy_json["trustedWorkspaces"].as_array().unwrap();
-    for tree in [&w1, &w2] {
+    assert_eq!(
+        trusted.len(),
+        trees.len(),
+        "trusted workspaces: {trusted:?}"
+    );
+    for tree in &canonical_trees {
         assert!(trusted
             .iter()
             .any(|v| v.as_str() == Some(tree.to_str().unwrap())));
@@ -95,7 +99,11 @@ fn ready_prepares_throwaway_worktrees_and_serializes_exact_path_trust() {
 
     let claude_json: serde_json::Value = serde_json::from_slice(&fs::read(&claude).unwrap())
         .expect("claude settings are not valid JSON");
-    for tree in [&w1, &w2] {
+    assert_eq!(
+        claude_json["projects"].as_object().unwrap().len(),
+        trees.len()
+    );
+    for tree in &canonical_trees {
         assert_eq!(
             claude_json["projects"][tree.to_str().unwrap()]["hasTrustDialogAccepted"],
             true
