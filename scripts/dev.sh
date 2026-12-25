@@ -1,16 +1,15 @@
 #!/bin/sh
 # Dev utilities for appbook. Plain sh + git + gh — never builds anything.
 #
-#   ./dev clean [--yes]   one pass that frees everything stale:
+#   ./dev clean           one pass that frees everything stale:
 #                         1. merged and idle worktrees via `agent-fleet retire --worktree` (named only if absent)
 #                         2. merged local branches (`git branch -D` after refs/remotes/origin/main ancestor or merged-PR proof + tip recheck)
 #                         3. target/ in every idle worktree and main checkout
 #                         4. old Chrome for Testing builds except the version pinned in src/thumbs.rs
 #                         5. stale appbook temp entries (24 h), shared cargo targets (7 d), dead locks
-#                         6. stale remote-tracking refs (`git branch -d -r` on apply only)
+#                         6. stale remote-tracking refs (`git branch -d -r`)
 #                         7. names (never deletes/stops) leftover processes, cache checkouts, gate-tmp entries
-#                         Prints every action, reason, bytes, and total. On a terminal it asks
-#                         before applying; --yes skips the question. Piped without --yes it removes nothing.
+#                         Prints every action, reason, bytes, and total while applying.
 #   ./dev ls              list repository-owned leftovers that belong to no existing worktree,
 #                         one line as "<bytes or -> <name>"; deletes nothing
 #   ./dev help            show this usage block
@@ -138,7 +137,7 @@ real_user_home() {
 refuse_clean() {
   printf 'REFUSED %s %s\n' "$REPO_ROOT" "$1"
   printf 'Total: 0 actions, 0 B (0 bytes) — refused; nothing will be removed\n'
-  if [ "$APPLY" -eq 1 ]; then printf 'error: refusing to remove anything: %s\n' "$1" >&2; fi
+  printf 'error: refusing to remove anything: %s\n' "$1" >&2
   exit 2
 }
 
@@ -1125,10 +1124,8 @@ apply_plan() {
 }
 
 cmd_clean() {
-  APPLY=0
-  while [ $# -gt 0 ]; do
-    case "$1" in --yes) APPLY=1 ;; -h|--help) usage; exit 0 ;; *) die "unknown option for clean: $1 (try ./dev help)" ;; esac
-    shift
+  for clean_arg in "$@"; do
+    case "$clean_arg" in -h|--help) usage; exit 0 ;; *) die "unknown option for clean: $clean_arg (try ./dev help)" ;; esac
   done
 
   REPO_ROOT=$(resolve_repo_root)
@@ -1175,20 +1172,8 @@ cmd_clean() {
   if [ "$PLAN_COUNT" -eq 0 ]; then printf 'Nothing stale (0 B).\n'; return 0; fi
   act_word="actions"; if [ "$PLAN_COUNT" -eq 1 ]; then act_word="action"; fi
 
-  if [ "$APPLY" -eq 0 ]; then
-    if [ -t 0 ] && [ -t 1 ]; then
-      printf 'Apply %s %s, %s (%s bytes)? [y/N] ' "$PLAN_COUNT" "$act_word" "$(fmt_bytes "$PLAN_BYTES")" "$PLAN_BYTES"
-      answer=""; read -r answer || answer=""
-      case "$answer" in
-        y|Y|yes|YES|Yes) APPLY=1 ;;
-        *) printf 'Not applied; run ./dev clean --yes to apply without asking\n'; return 0 ;;
-      esac
-    else
-      printf 'Total: %s %s, %s (%s bytes) — dry run; run ./dev clean --yes to apply\n' \
-        "$PLAN_COUNT" "$act_word" "$(fmt_bytes "$PLAN_BYTES")" "$PLAN_BYTES"
-      return 0
-    fi
-  fi
+  printf 'Total: %s %s, %s (%s bytes)\n' \
+    "$PLAN_COUNT" "$act_word" "$(fmt_bytes "$PLAN_BYTES")" "$PLAN_BYTES"
 
   apply_plan
 }

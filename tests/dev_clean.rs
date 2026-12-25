@@ -15,6 +15,18 @@ impl Drop for KillOnDrop {
     }
 }
 
+struct PidFileCleanup(PathBuf);
+
+impl Drop for PidFileCleanup {
+    fn drop(&mut self) {
+        if let Ok(text) = fs::read_to_string(&self.0) {
+            if let Ok(pid) = text.trim().parse::<u32>() {
+                let _ = Command::new("kill").arg(pid.to_string()).status();
+            }
+        }
+    }
+}
+
 thread_local! {
     static LAST_SCRIPT_OUTPUT: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
@@ -237,30 +249,6 @@ impl CleanSandbox {
         record_script_output(&format!("./dev {}", args.join(" ")), &out);
         out
     }
-
-    #[cfg(target_os = "linux")]
-    fn run_pty(&self, answer: &str, mutation: &str) -> Output {
-        Self::assert_outside_real_repo(&self.main);
-        let expect_script = r#"
-set timeout 20
-spawn -noecho $env(TEST_DEV) clean
-expect "Apply "
-exec sh -c $env(TEST_MUTATION)
-if {$env(TEST_ANSWER) eq "yes"} { send "yes\r" } else { send "\r" }
-expect eof
-catch wait result
-exit [lindex $result 3]
-"#;
-        let mut cmd = Command::new("expect");
-        cmd.current_dir(&self.main).args(["-c", expect_script]);
-        self.apply_sandbox_env(&mut cmd);
-        cmd.env("TEST_DEV", repo_dev_script())
-            .env("TEST_ANSWER", answer)
-            .env("TEST_MUTATION", mutation);
-        let out = cmd.output().expect("failed to execute ./dev in a pty");
-        record_script_output(&format!("./dev clean (pty answer={answer})"), &out);
-        out
-    }
 }
 
 impl Drop for CleanSandbox {
@@ -272,20 +260,6 @@ impl Drop for CleanSandbox {
             }
         }
     }
-}
-
-#[cfg(target_os = "linux")]
-fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\"'\"'"))
-}
-
-#[cfg(target_os = "linux")]
-fn command_exists(name: &str) -> bool {
-    Command::new("sh")
-        .args(["-c", &format!("command -v {name} >/dev/null 2>&1")])
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
 }
 
 fn age_tree(path: &Path, seconds_ago: i64) {
@@ -373,7 +347,7 @@ fn dev_usage_no_args_and_help() {
     let out_no_args = sb.run_in(&non_git, &[], &[], &[]);
     assert!(out_no_args.status.success());
     let text = String::from_utf8_lossy(&out_no_args.stdout);
-    assert!(text.contains("./dev clean [--yes]"), "got: {text}");
+    assert!(text.contains("./dev clean"), "got: {text}");
     assert!(text.contains("./dev help"), "got: {text}");
 
     let out_help = sb.run_in(&non_git, &["help"], &[], &[]);
@@ -382,6 +356,22 @@ fn dev_usage_no_args_and_help() {
 
     let out_bad = sb.run_in(&non_git, &["does-not-exist"], &[], &[]);
     assert_eq!(out_bad.status.code(), Some(2));
+}
+
+#[test]
+fn dev_clean_yes_is_unknown_and_removes_nothing() {
+    let sb = CleanSandbox::new();
+    make_cargo_target(&sb.main.join("target"), 4_096);
+
+    let out = sb.run(&["clean", "--yes"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("unknown option for clean: --yes"),
+        "stderr must name the unknown option: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(sb.main.join("target").exists());
 }
 
 #[test]
@@ -416,21 +406,20 @@ fn dev_clean_never_falls_back_to_script_repo_and_accepts_explicit_repo_root() {
 
     make_cargo_target(&sb.main.join("target"), 4_096);
 
-    for args in [&["clean"][..], &["clean", "--yes"][..]] {
-        let out = sb.run_in(&non_git, args, &[], &["APPBOOK_CLEAN_TEST_ROOT"]);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            !out.status.success(),
-            "must fail outside git repo:\n{stdout}"
-        );
-        assert!(stderr.contains("not inside a git repository"), "{stderr}");
-        assert!(!stdout.contains("STALE ") && !stdout.contains("REMOVED "));
-    }
+    let args = &["clean"][..];
+    let out = sb.run_in(&non_git, args, &[], &["APPBOOK_CLEAN_TEST_ROOT"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "must fail outside git repo:\n{stdout}"
+    );
+    assert!(stderr.contains("not inside a git repository"), "{stderr}");
+    assert!(!stdout.contains("STALE ") && !stdout.contains("REMOVED "));
 
     let bad_explicit = sb.run_in(
         &non_git,
-        &["clean", "--yes"],
+        &["clean"],
         &[("APPBOOK_REPO_ROOT", non_git.to_str().unwrap())],
         &[],
     );
@@ -438,7 +427,7 @@ fn dev_clean_never_falls_back_to_script_repo_and_accepts_explicit_repo_root() {
 
     let explicit = sb.run_in(
         &non_git,
-        &["clean", "--yes"],
+        &["clean"],
         &[("APPBOOK_REPO_ROOT", sb.main.to_str().unwrap())],
         &[],
     );
@@ -475,60 +464,59 @@ fn dev_clean_sandbox_guard_refuses_mismatched_roots_and_non_user_home() {
         assert!(branch_exists(&target.main, "br-merged-guard"));
     };
 
-    for args in [&["clean"][..], &["clean", "--yes"][..]] {
+    let args = &["clean"][..];
+    assert_refused(
+        "repo outside test root",
+        other.run_in(&target.main, args, &[], &[]),
+        "does not lie inside APPBOOK_CLEAN_TEST_ROOT",
+    );
+    assert_refused(
+        "HOME outside test root",
+        target.run_in(
+            &target.main,
+            args,
+            &[("HOME", other.home.to_str().unwrap())],
+            &[],
+        ),
+        "HOME",
+    );
+    assert_refused(
+        "XDG_CACHE_HOME outside test root",
+        target.run_in(
+            &target.main,
+            args,
+            &[("XDG_CACHE_HOME", other.dot_cache().to_str().unwrap())],
+            &[],
+        ),
+        "XDG_CACHE_HOME",
+    );
+    assert_refused(
+        "test root is /tmp",
+        target.run_in(
+            &target.main,
+            args,
+            &[("APPBOOK_CLEAN_TEST_ROOT", "/tmp")],
+            &[],
+        ),
+        "not a throwaway root",
+    );
+    if let Ok(real_home) = std::env::var("HOME") {
         assert_refused(
-            "repo outside test root",
-            other.run_in(&target.main, args, &[], &[]),
-            "does not lie inside APPBOOK_CLEAN_TEST_ROOT",
-        );
-        assert_refused(
-            "HOME outside test root",
+            "test root contains real home",
             target.run_in(
                 &target.main,
                 args,
-                &[("HOME", other.home.to_str().unwrap())],
+                &[("APPBOOK_CLEAN_TEST_ROOT", &real_home)],
                 &[],
             ),
-            "HOME",
-        );
-        assert_refused(
-            "XDG_CACHE_HOME outside test root",
-            target.run_in(
-                &target.main,
-                args,
-                &[("XDG_CACHE_HOME", other.dot_cache().to_str().unwrap())],
-                &[],
-            ),
-            "XDG_CACHE_HOME",
-        );
-        assert_refused(
-            "test root is /tmp",
-            target.run_in(
-                &target.main,
-                args,
-                &[("APPBOOK_CLEAN_TEST_ROOT", "/tmp")],
-                &[],
-            ),
-            "not a throwaway root",
-        );
-        if let Ok(real_home) = std::env::var("HOME") {
-            assert_refused(
-                "test root contains real home",
-                target.run_in(
-                    &target.main,
-                    args,
-                    &[("APPBOOK_CLEAN_TEST_ROOT", &real_home)],
-                    &[],
-                ),
-                "contains the user's real home",
-            );
-        }
-        assert_refused(
-            "non-user HOME without test root",
-            target.run_in(&target.main, args, &[], &["APPBOOK_CLEAN_TEST_ROOT"]),
-            "APPBOOK_CLEAN_TEST_ROOT is not set",
+            "contains the user's real home",
         );
     }
+    assert_refused(
+        "non-user HOME without test root",
+        target.run_in(&target.main, args, &[], &["APPBOOK_CLEAN_TEST_ROOT"]),
+        "APPBOOK_CLEAN_TEST_ROOT is not set",
+    );
 
     let cross_wt = other.root.join("cross-wt");
     run_git(
@@ -536,13 +524,12 @@ fn dev_clean_sandbox_guard_refuses_mismatched_roots_and_non_user_home() {
         &["worktree", "add", "--detach", cross_wt.to_str().unwrap()],
     );
     make_cargo_target(&cross_wt.join("target"), 4_096);
-    for args in [&["clean"][..], &["clean", "--yes"][..]] {
-        let out = other.run_in(&cross_wt, args, &[], &[]);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(!out.status.success());
-        assert!(stdout.contains("REFUSED ") && stdout.contains("git dir"));
-        assert!(cross_wt.join("target").exists());
-    }
+    let args = &["clean"][..];
+    let out = other.run_in(&cross_wt, args, &[], &[]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success());
+    assert!(stdout.contains("REFUSED ") && stdout.contains("git dir"));
+    assert!(cross_wt.join("target").exists());
     run_git(
         &target.main,
         &["worktree", "remove", "--force", cross_wt.to_str().unwrap()],
@@ -550,7 +537,7 @@ fn dev_clean_sandbox_guard_refuses_mismatched_roots_and_non_user_home() {
 }
 
 #[test]
-fn dev_clean_end_to_end_dry_run_and_apply() {
+fn dev_clean_end_to_end_applies_and_keeps() {
     let sb = CleanSandbox::new();
 
     make_cargo_target(&sb.main.join("target"), 16_384);
@@ -715,43 +702,43 @@ fn dev_clean_end_to_end_dry_run_and_apply() {
         "printf 'agent:host/appbook/dv-30 working 5m devin impl appbook-lead - task:appbook/30\\n'",
     );
 
-    let dry = sb.run(&["clean"]);
-    let dry_out = String::from_utf8_lossy(&dry.stdout);
+    let clean = sb.run(&["clean"]);
+    let clean_out = String::from_utf8_lossy(&clean.stdout);
     assert!(
-        dry.status.success(),
-        "dry run failed:\n{dry_out}\n{}",
-        String::from_utf8_lossy(&dry.stderr)
+        clean.status.success(),
+        "clean failed:\n{clean_out}\n{}",
+        String::from_utf8_lossy(&clean.stderr)
     );
 
-    assert!(dry_out.contains(&format!("KEEP {} main checkout", sb.main.display())));
-    assert!(dry_out.contains(&format!("KEEP {} 2 uncommitted files", wt_dirty.display())));
-    assert!(dry_out.contains(&format!(
+    assert!(clean_out.contains(&format!("KEEP {} main checkout", sb.main.display())));
+    assert!(clean_out.contains(&format!("KEEP {} 2 uncommitted files", wt_dirty.display())));
+    assert!(clean_out.contains(&format!(
         "KEEP {} unmerged (wt-unmerged)",
         wt_unmerged.display()
     )));
-    assert!(dry_out.contains(&format!("KEEP {} live agent dv-30", wt_agent.display())));
-    assert!(dry_out.contains(&format!(
+    assert!(clean_out.contains(&format!("KEEP {} live agent dv-30", wt_agent.display())));
+    assert!(clean_out.contains(&format!(
         "KEEP {}/target live agent dv-30",
         wt_agent.display()
     )));
-    assert!(dry_out.contains(&format!("KEEP {} active process pid ", wt_busy.display())));
-    assert!(dry_out.contains("KEEP branch br-reused unmerged"));
-    assert!(dry_out.contains(&format!(
+    assert!(clean_out.contains(&format!("KEEP {} active process pid ", wt_busy.display())));
+    assert!(clean_out.contains("KEEP branch br-reused unmerged"));
+    assert!(clean_out.contains(&format!(
         "KEEP {} pinned Chrome version (156.0.8078.4)",
         pinned_chrome.display()
     )));
-    assert!(dry_out.contains(&format!(
+    assert!(clean_out.contains(&format!(
         "KEEP {} held by pid {}",
         live_lock.display(),
         std::process::id()
     )));
 
-    assert!(dry_out.contains(&format!(
+    assert!(clean_out.contains(&format!(
         "KEEP {} unmerged (wt-cherry)",
         wt_cherry.display()
     )));
-    let dry_stale = stale_items(&dry_out);
-    let has = |kind: &str, target: &str| dry_stale.iter().any(|(k, t)| k == kind && t == target);
+    let planned = stale_items(&clean_out);
+    let has = |kind: &str, target: &str| planned.iter().any(|(k, t)| k == kind && t == target);
     assert!(has("worktree", wt_merged.to_str().unwrap()));
     assert!(!has("worktree", wt_cherry.to_str().unwrap()));
     assert!(has("worktree", wt_squash.to_str().unwrap()));
@@ -766,17 +753,7 @@ fn dev_clean_end_to_end_dry_run_and_apply() {
     assert!(!has("target", wt_agent.join("target").to_str().unwrap()));
     assert!(has("chrome", old_chrome.to_str().unwrap()));
     assert!(has("lock", dead_lock.to_str().unwrap()));
-    assert!(!sb.retire_log.exists(), "dry run must not invoke retire");
-
-    let apply = sb.run(&["clean", "--yes"]);
-    let apply_out = String::from_utf8_lossy(&apply.stdout);
-    assert!(
-        apply.status.success(),
-        "--yes failed:\n{apply_out}\n{}",
-        String::from_utf8_lossy(&apply.stderr)
-    );
-    assert_eq!(stale_items(&apply_out), dry_stale);
-    assert_eq!(removed_items(&apply_out), dry_stale);
+    assert_eq!(removed_items(&clean_out), planned);
 
     let retired = fs::read_to_string(&sb.retire_log).unwrap();
     assert!(retired.contains(wt_merged.to_str().unwrap()));
@@ -817,7 +794,7 @@ fn dev_clean_names_stale_worktree_when_agent_fleet_missing() {
         .join(":");
     let path_env = format!("{}:{filtered_path}", sb.stub_bin.display());
 
-    let out = sb.run_in(&sb.main, &["clean", "--yes"], &[("PATH", &path_env)], &[]);
+    let out = sb.run_in(&sb.main, &["clean"], &[("PATH", &path_env)], &[]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "clean failed:\n{stdout}");
     assert!(
@@ -834,68 +811,6 @@ fn dev_clean_names_stale_worktree_when_agent_fleet_missing() {
     assert!(branch_exists(&sb.main, "wt-no-fleet"));
 }
 
-#[cfg(target_os = "linux")]
-#[test]
-fn dev_clean_terminal_default_no_and_rechecks_changed_items() {
-    if !command_exists("expect") || !command_exists("bash") {
-        return;
-    }
-    let sb = CleanSandbox::new();
-
-    make_cargo_target(&sb.main.join("target"), 4_096);
-    let wt = sb.root.join("wt-recheck");
-    run_git(
-        &sb.main,
-        &["worktree", "add", "-b", "wt-recheck", wt.to_str().unwrap()],
-    );
-    let dead_lock = sb.lock_dir().join("recheck.lock");
-    fs::create_dir_all(&dead_lock).unwrap();
-    fs::write(dead_lock.join("pid"), "99999999\n").unwrap();
-    let old_profile = sb.tmp_root().join("appbook-chrome-2000001");
-    fs::create_dir_all(&old_profile).unwrap();
-    fs::write(old_profile.join("old-state"), b"old").unwrap();
-    age_tree(&old_profile, 2 * 86400);
-
-    let no = sb.run_pty("no", ":");
-    let no_out = String::from_utf8_lossy(&no.stdout);
-    assert!(no.status.success(), "terminal dry run failed:\n{no_out}");
-    assert!(no_out.contains("Not applied"));
-    assert!(sb.main.join("target").exists() && wt.exists() && dead_lock.exists());
-
-    let mutation = format!(
-        "printf changed > {}; printf '1\\n' > {}; printf new > {}; ( cd {} && bash -c 'exec -a cargo sleep 15' >/dev/null 2>&1 ) & sleep 0.2",
-        shell_quote(wt.join("changed.txt").to_str().unwrap()),
-        shell_quote(dead_lock.join("pid").to_str().unwrap()),
-        shell_quote(old_profile.join("new-state").to_str().unwrap()),
-        shell_quote(sb.main.to_str().unwrap())
-    );
-    let yes = sb.run_pty("yes", &mutation);
-    let yes_out = String::from_utf8_lossy(&yes.stdout);
-    assert!(yes.status.success(), "terminal apply failed:\n{yes_out}");
-    assert!(yes_out.contains(&format!(
-        "KEEP target {}/target recheck:",
-        sb.main.display()
-    )));
-    assert!(yes_out.contains(&format!(
-        "KEEP worktree {} recheck: uncommitted work since plan",
-        wt.display()
-    )));
-    assert!(yes_out.contains(&format!(
-        "KEEP branch wt-recheck recheck: checked out in {}",
-        wt.display()
-    )));
-    assert!(yes_out.contains(&format!(
-        "KEEP lock {} recheck: holder pid changed",
-        dead_lock.display()
-    )));
-    assert!(yes_out.contains(&format!(
-        "KEEP temp-group {} recheck: modified since plan",
-        old_profile.display()
-    )));
-    assert!(sb.main.join("target").exists() && wt.join("changed.txt").exists());
-    assert!(dead_lock.exists() && old_profile.exists());
-}
-
 #[test]
 fn dev_clean_skips_target_when_cargo_is_running_in_worktree() {
     let sb = CleanSandbox::new();
@@ -910,7 +825,7 @@ fn dev_clean_skips_target_when_cargo_is_running_in_worktree() {
             .expect("failed to spawn fake cargo"),
     );
 
-    let out = sb.run(&["clean", "--yes"]);
+    let out = sb.run(&["clean"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "clean failed:\n{stdout}");
     assert!(
@@ -958,7 +873,7 @@ fn dev_clean_keeps_linked_worktree_target_while_any_process_has_cwd_there() {
             .expect("failed to spawn sleep in linked worktree"),
     );
 
-    let out = sb.run(&["clean", "--yes"]);
+    let out = sb.run(&["clean"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "clean failed:\n{stdout}");
     assert!(
@@ -1022,19 +937,16 @@ fn dev_clean_sweeps_only_appbook_temp_and_keeps_browser_and_held_entries() {
     fs::create_dir_all(&fresh_profile).unwrap();
     fs::write(fresh_profile.join("young-file"), b"young").unwrap();
 
-    let dry = sb.run(&["clean"]);
-    let dry_out = String::from_utf8_lossy(&dry.stdout);
-    assert!(dry.status.success(), "dry failed:\n{dry_out}");
-    assert!(dry_out.contains(&format!("STALE temp-group {} ", tmp_root.display())));
-    assert!(dry_out.contains(&format!("KEEP {} held by process", held_profile.display())));
-    assert!(dry_out.contains(&format!("KEEP {} symlink temp entry", linked.display())));
-    assert!(dry_out.contains(&format!(
+    let clean = sb.run(&["clean"]);
+    let clean_out = String::from_utf8_lossy(&clean.stdout);
+    assert!(clean.status.success(), "clean failed:\n{clean_out}");
+    assert!(clean_out.contains(&format!("STALE temp-group {} ", tmp_root.display())));
+    assert!(clean_out.contains(&format!("KEEP {} held by process", held_profile.display())));
+    assert!(clean_out.contains(&format!("KEEP {} symlink temp entry", linked.display())));
+    assert!(clean_out.contains(&format!(
         "KEEP {} 1 young appbook temp entry younger than 86400s",
         tmp_root.display()
     )));
-
-    let apply = sb.run(&["clean", "--yes"]);
-    assert!(apply.status.success());
     assert!(!old_profile.exists() && !old_clean_work.exists());
     assert!(old_chrome_file.exists() && old_chromium_file.exists());
     assert!(old_browser_dir.exists() && non_numeric_profile.exists());
@@ -1144,7 +1056,7 @@ fn dev_clean_shared_targets_require_cargo_marker_no_git_and_count_outermost_once
     fs::write(other.join("CACHEDIR.TAG"), b"cargo").unwrap();
     age_tree(&other, 8 * 86400);
 
-    let out = sb.run(&["clean", "--yes"]);
+    let out = sb.run(&["clean"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "clean failed:\n{stdout}");
 
@@ -1249,7 +1161,7 @@ fn dev_clean_darwin_uses_dot_cache_and_cleans_targets_without_procfs() {
         &["worktree", "add", "--detach", gate_wt.to_str().unwrap()],
     );
 
-    let out = sb.run(&["clean", "--yes"]);
+    let out = sb.run(&["clean"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -1323,7 +1235,7 @@ fn dev_clean_names_leftover_processes_by_cwd_only_and_never_stops_them() {
     fs::remove_dir_all(&gone_tree).unwrap();
     fs::remove_dir_all(&live_tree).unwrap();
 
-    let out = sb.run(&["clean", "--yes"]);
+    let out = sb.run(&["clean"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "clean failed:\n{stdout}");
     assert!(
@@ -1395,7 +1307,7 @@ fn dev_clean_names_cache_checkouts_and_missing_worktrees_without_deleting() {
     fs::create_dir_all(sb.gate_tmp()).unwrap();
     fs::rename(&moved_wt, &gate_copy).unwrap();
 
-    let out = sb.run(&["clean", "--yes"]);
+    let out = sb.run(&["clean"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "clean failed:\n{stdout}");
     assert!(stdout.contains(&format!("KEEP {} worktree locked", locked_wt.display())));
@@ -1417,7 +1329,7 @@ fn dev_clean_names_cache_checkouts_and_missing_worktrees_without_deleting() {
 }
 
 #[test]
-fn dev_clean_prunes_stale_remote_tracking_refs_only_on_apply() {
+fn dev_clean_prunes_stale_remote_tracking_refs() {
     let sb = CleanSandbox::new();
 
     run_git(&sb.main, &["checkout", "-b", "gone-upstream"]);
@@ -1443,14 +1355,14 @@ fn dev_clean_prunes_stale_remote_tracking_refs_only_on_apply() {
             .unwrap_or(false)
     };
 
-    let dry = sb.run(&["clean"]);
-    let dry_out = String::from_utf8_lossy(&dry.stdout);
-    assert!(dry.status.success(), "dry failed:\n{dry_out}");
-    assert!(dry_out.contains("STALE remote-ref origin/gone-upstream — no longer exists on origin"));
-    assert!(has_remote_ref(), "dry run must never prune remote refs");
-
-    let apply = sb.run(&["clean", "--yes"]);
-    assert!(apply.status.success());
+    assert!(has_remote_ref());
+    let clean = sb.run(&["clean"]);
+    let clean_out = String::from_utf8_lossy(&clean.stdout);
+    assert!(clean.status.success(), "clean failed:\n{clean_out}");
+    assert!(
+        clean_out.contains("STALE remote-ref origin/gone-upstream — no longer exists on origin")
+    );
+    assert!(clean_out.contains("REMOVED remote-ref origin/gone-upstream (0 B)"));
     assert!(
         !has_remote_ref(),
         "apply must prune stale remote-tracking ref"
@@ -1475,7 +1387,7 @@ fn dev_clean_partial_output_failing_ps_and_lsof_fail_closed() {
     sb.write_stub("uname", "#!/bin/sh\nprintf 'Darwin\\n'\n");
     sb.write_stub("lsof", "#!/bin/sh\nprintf 'p1\\nn/tmp\\n'\nexit 1\n");
 
-    let out = sb.run(&["clean", "--yes"]);
+    let out = sb.run(&["clean"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "clean failed:\n{stdout}");
     assert!(stdout.contains(&format!(
@@ -1500,7 +1412,7 @@ fn dev_clean_partial_output_failing_ps_and_lsof_fail_closed() {
     fs::write(dead_lock.join("pid"), "99999999\n").unwrap();
     sb.write_stub("ps", "#!/bin/sh\nprintf '1 0 00:01 init\\n'\nexit 1\n");
 
-    let out = sb.run(&["clean", "--yes"]);
+    let out = sb.run(&["clean"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "clean failed:\n{stdout}");
     assert!(stdout.contains(&format!("KEEP {} process table unreadable", wt.display())));
@@ -1530,7 +1442,7 @@ fn dev_clean_lsof_timeout_keeps_items_and_exits_zero() {
     sb.write_stub("uname", "#!/bin/sh\nprintf 'Darwin\\n'\n");
     sb.write_stub("lsof", "#!/bin/sh\nexit 124\n");
 
-    let out = sb.run(&["clean", "--yes"]);
+    let out = sb.run(&["clean"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         out.status.success(),
@@ -1564,7 +1476,7 @@ fn dev_clean_failed_inventory_tools_and_fetch_keep_dependents() {
     sb.write_stub("gh", "#!/bin/sh\nexit 1\n");
     sb.write_stub("agent-fleet", "#!/bin/sh\nexit 1\n");
 
-    let out = sb.run(&["clean", "--yes"]);
+    let out = sb.run(&["clean"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "clean failed:\n{stdout}");
     assert!(stdout.contains("KEEP merged-pull-request lookup unknown"));
@@ -1582,7 +1494,7 @@ fn dev_clean_failed_inventory_tools_and_fetch_keep_dependents() {
             sb.root.join("missing-origin.git").to_str().unwrap(),
         ],
     );
-    let out = sb.run(&["clean", "--yes"]);
+    let out = sb.run(&["clean"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "clean failed:\n{stdout}");
     assert!(stdout.contains(&format!("KEEP {} merge status unknown", wt.display())));
@@ -1619,7 +1531,7 @@ fn dev_clean_detached_worktrees_merged_vs_unmerged() {
     run_git(&wt_det_unmerged, &["add", "extra.txt"]);
     run_git(&wt_det_unmerged, &["commit", "-m", "detached commit"]);
 
-    let out = sb.run(&["clean", "--yes"]);
+    let out = sb.run(&["clean"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "detached clean failed:\n{stdout}");
     assert!(stdout.contains(&format!(
@@ -1690,7 +1602,7 @@ fn dev_clean_target_requires_cargo_marker_and_no_git_or_worktree_below() {
     fs::create_dir_all(&nested_repo).unwrap();
     run_git(&nested_repo, &["init", "-b", "main"]);
 
-    let out = sb.run(&["clean", "--yes"]);
+    let out = sb.run(&["clean"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "clean failed:\n{stdout}");
     assert!(stdout.contains(&format!(
@@ -1749,7 +1661,7 @@ fn dev_clean_keeps_cherry_picked_and_whitespace_only_branches_as_unmerged() {
         &["worktree", "add", wt_picked.to_str().unwrap(), "picked"],
     );
 
-    let out = sb.run(&["clean", "--yes"]);
+    let out = sb.run(&["clean"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "clean failed:\n{stdout}");
     assert!(
@@ -1770,7 +1682,7 @@ fn dev_clean_keeps_cherry_picked_and_whitespace_only_branches_as_unmerged() {
         &sb.main,
         &["worktree", "remove", wt_picked.to_str().unwrap()],
     );
-    let out2 = sb.run(&["clean", "--yes"]);
+    let out2 = sb.run(&["clean"]);
     let stdout2 = String::from_utf8_lossy(&out2.stdout);
     assert!(out2.status.success(), "clean failed:\n{stdout2}");
     assert!(
@@ -1793,7 +1705,7 @@ fn dev_clean_skips_symlinked_fixed_shared_target_base() {
     let fixed_link = cache.join("appbook-target");
     symlink(sb.root.join("other-projects"), &fixed_link).unwrap();
 
-    let out = sb.run(&["clean", "--yes"]);
+    let out = sb.run(&["clean"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "clean failed:\n{stdout}");
     assert!(
@@ -1859,7 +1771,7 @@ fn dev_clean_shared_target_sweep_skips_registered_worktree() {
         "printf 'agent:host/appbook/appbook-target-fix working 5m devin impl appbook-lead - task:appbook/99\\n'",
     );
 
-    let out = sb.run(&["clean", "--yes"]);
+    let out = sb.run(&["clean"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "clean failed:\n{stdout}");
     assert!(stdout.contains(&format!(
@@ -1884,7 +1796,6 @@ fn dev_clean_refreshes_runtime_snapshot_before_each_removal() {
         &sb.main,
         &["worktree", "add", "-b", "wt-trigger", wt.to_str().unwrap()],
     );
-
     // While retiring wt-trigger (item 1), start a fake `cargo` process in main;
     // item 2 (main/target) must see the new process and keep main/target.
     let pid_file = sb.root.join("spawned-cargo.pid");
@@ -1898,19 +1809,9 @@ fn dev_clean_refreshes_runtime_snapshot_before_each_removal() {
         ),
     );
     // Ensure we clean up the spawned sleep process when the test exits.
-    struct PidCleanup(PathBuf);
-    impl Drop for PidCleanup {
-        fn drop(&mut self) {
-            if let Ok(text) = fs::read_to_string(&self.0) {
-                if let Ok(pid) = text.trim().parse::<u32>() {
-                    let _ = Command::new("kill").arg(pid.to_string()).status();
-                }
-            }
-        }
-    }
-    let _cleanup = PidCleanup(pid_file.clone());
+    let _cleanup = PidFileCleanup(pid_file.clone());
 
-    let out = sb.run(&["clean", "--yes"]);
+    let out = sb.run(&["clean"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "clean failed:\n{stdout}");
     assert!(!wt.exists(), "trigger worktree should be retired");
@@ -1925,6 +1826,88 @@ fn dev_clean_refreshes_runtime_snapshot_before_each_removal() {
         sb.main.join("target").exists(),
         "main/target was deleted while cargo started during apply"
     );
+}
+
+#[test]
+fn dev_clean_rechecks_changed_items_before_removal() {
+    let sb = CleanSandbox::new();
+    make_cargo_target(&sb.main.join("target"), 4_096);
+
+    let wt = sb.root.join("wt-recheck");
+    run_git(
+        &sb.main,
+        &["worktree", "add", "-b", "wt-recheck", wt.to_str().unwrap()],
+    );
+    let dead_lock = sb.lock_dir().join("recheck.lock");
+    fs::create_dir_all(&dead_lock).unwrap();
+    fs::write(dead_lock.join("pid"), "99999999\n").unwrap();
+    let old_profile = sb.tmp_root().join("appbook-chrome-2000001");
+    fs::create_dir_all(&old_profile).unwrap();
+    fs::write(old_profile.join("old-state"), b"old").unwrap();
+    age_tree(&old_profile, 2 * 86400);
+
+    // The git snapshot probe runs once while planning and once before applying.
+    // On the second probe, change every planned kind that must be judged again.
+    let real_git = String::from_utf8_lossy(
+        &Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    let pid_file = sb.root.join("spawned-cargo.pid");
+    sb.write_stub(
+        "git",
+        &format!(
+            "#!/bin/sh\ncase \" $* \" in\n  *\" remote prune origin --dry-run \"*)\n    if [ -f \"$APPBOOK_CLEAN_TEST_ROOT/probe-seen\" ]; then\n      printf changed > \"$APPBOOK_CLEAN_TEST_ROOT/wt-recheck/changed.txt\"\n      printf '1\\n' > \"$APPBOOK_CLEAN_TEST_ROOT/locks/recheck.lock/pid\"\n      printf new > \"$APPBOOK_CLEAN_TEST_ROOT/tmp/appbook-chrome-2000001/new-state\"\n      ( cd \"$APPBOOK_CLEAN_TEST_ROOT/main\" && bash -c 'exec -a cargo sleep 15' >/dev/null 2>&1 & echo $! > \"$APPBOOK_CLEAN_TEST_ROOT/spawned-cargo.pid\" )\n      sleep 0.2\n    else\n      : > \"$APPBOOK_CLEAN_TEST_ROOT/probe-seen\"\n    fi\n    ;;\nesac\nexec {real_git} \"$@\"\n"
+        ),
+    );
+    let _cleanup = PidFileCleanup(pid_file);
+
+    let out = sb.run(&["clean"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(
+        stdout.contains(&format!(
+            "KEEP target {}/target recheck: running cargo/rustc",
+            sb.main.display()
+        )),
+        "target recheck must see the cargo process:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "KEEP worktree {} recheck: uncommitted work since plan",
+            wt.display()
+        )),
+        "worktree recheck must see uncommitted work:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "KEEP branch wt-recheck recheck: checked out in {}",
+            wt.display()
+        )),
+        "branch recheck must see the checked-out branch:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "KEEP lock {} recheck: holder pid changed",
+            dead_lock.display()
+        )),
+        "lock recheck must see the changed holder:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "KEEP temp-group {} recheck: modified since plan",
+            old_profile.display()
+        )),
+        "temp recheck must see the changed entry:\n{stdout}"
+    );
+    assert!(sb.main.join("target").exists());
+    assert!(wt.join("changed.txt").exists());
+    assert!(branch_exists(&sb.main, "wt-recheck"));
+    assert!(dead_lock.exists() && old_profile.exists());
 }
 
 #[test]
@@ -1966,7 +1949,7 @@ fn dev_clean_keeps_target_when_binary_inside_it_is_running() {
     });
 
     // Native check (Linux /proc/*/exe, or macOS lsof txt).
-    let out = sb.run(&["clean", "--yes"]);
+    let out = sb.run(&["clean"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "clean failed:\n{stdout}");
     assert!(
@@ -1996,7 +1979,7 @@ fn dev_clean_keeps_target_when_binary_inside_it_is_running() {
             "lsof",
             &format!("#!/bin/sh\nexec {real_lsof} \"$@\" -p {bin_pid}\n"),
         );
-        let out_darwin = sb.run(&["clean", "--yes"]);
+        let out_darwin = sb.run(&["clean"]);
         let stdout_darwin = String::from_utf8_lossy(&out_darwin.stdout);
         assert!(
             out_darwin.status.success(),
@@ -2040,7 +2023,7 @@ fn dev_clean_deletes_merged_branch_behind_head_and_keeps_missing_worktree_branch
     );
     fs::remove_dir_all(&missing_wt).unwrap();
 
-    let out = sb.run(&["clean", "--yes"]);
+    let out = sb.run(&["clean"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "clean failed:\n{stdout}");
     assert!(
@@ -2089,7 +2072,7 @@ fn dev_clean_chrome_keeps_all_worktree_pins_and_fails_closed_if_unreadable() {
         fs::write(dir.join("chrome"), vec![b'c'; 8_192]).unwrap();
     }
 
-    let out = sb.run(&["clean", "--yes"]);
+    let out = sb.run(&["clean"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "clean failed:\n{stdout}");
     assert!(stdout.contains(&format!(
@@ -2108,7 +2091,7 @@ fn dev_clean_chrome_keeps_all_worktree_pins_and_fails_closed_if_unreadable() {
     fs::write(old_ver.join("chrome"), vec![b'c'; 8_192]).unwrap();
     fs::remove_file(wt_new.join("src/thumbs.rs")).unwrap();
 
-    let out2 = sb.run(&["clean", "--yes"]);
+    let out2 = sb.run(&["clean"]);
     let stdout2 = String::from_utf8_lossy(&out2.stdout);
     assert!(out2.status.success(), "clean failed:\n{stdout2}");
     assert!(
@@ -2173,7 +2156,7 @@ fn dev_clean_recheck_catches_head_and_tip_changed_to_another_merged_commit() {
         ),
     );
 
-    let out = sb.run(&["clean", "--yes"]);
+    let out = sb.run(&["clean"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "clean failed:\n{stdout}");
     assert!(!wt_trigger.exists());
@@ -2216,7 +2199,7 @@ fn dev_clean_gh_pr_proof_requires_base_main() {
         ),
     );
 
-    let out = sb.run(&["clean", "--yes"]);
+    let out = sb.run(&["clean"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "clean failed:\n{stdout}");
     assert!(
@@ -2244,7 +2227,7 @@ fn dev_clean_fetch_conflict_reports_error_and_lists_prunable_refs() {
     run_git(&sb.origin, &["branch", "-D", "foo"]);
     run_git(&sb.origin, &["branch", "foo/bar", &foo_sha]);
 
-    let out = sb.run(&["clean", "--yes"]);
+    let out = sb.run(&["clean"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "clean failed:\n{stdout}");
     assert!(
@@ -2294,7 +2277,7 @@ fn dev_clean_failed_worktree_list_keeps_all_dependents() {
         ),
     );
 
-    let out = sb.run(&["clean", "--yes"]);
+    let out = sb.run(&["clean"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "clean failed:\n{stdout}");
     assert!(stdout.contains("KEEP worktrees worktree list unreadable"));
@@ -2333,7 +2316,7 @@ fn dev_clean_retire_exit_zero_leaving_folder_is_keep_not_removed() {
         "#!/bin/sh\ncase \"${1:-}\" in\n  ps) printf 'AGENT STATE\\n' ;;\n  retire) exit 0 ;;\nesac\n",
     );
 
-    let out = sb.run(&["clean", "--yes"]);
+    let out = sb.run(&["clean"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "clean failed:\n{stdout}");
     assert!(
@@ -2377,7 +2360,7 @@ fn dev_clean_retire_refusal_is_keep_with_reason_and_keeps_branch() {
         "#!/bin/sh\ncase \"${1:-}\" in\n  ps) printf 'AGENT STATE\\n' ;;\n  retire)\n    printf 'checking worktree\\n'\n    printf 'refused: worktree was not made by the fleet\\n' >&2\n    exit 1\n    ;;\nesac\n",
     );
 
-    let out = sb.run(&["clean", "--yes"]);
+    let out = sb.run(&["clean"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -2424,7 +2407,7 @@ fn dev_clean_child_reading_stdin_does_not_swallow_remaining_plan() {
         ),
     );
 
-    let out = sb.run(&["clean", "--yes"]);
+    let out = sb.run(&["clean"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "clean failed:\n{stdout}");
     assert!(!wt.exists(), "worktree should be retired");
@@ -2450,7 +2433,7 @@ fn dev_clean_refuses_non_appbook_or_missing_origin_outside_test_root() {
     make_cargo_target(&sb.main.join("target"), 8_192);
     run_git(&sb.main, &["branch", "br-merged-origin-guard"]);
 
-    // 1. Origin slug `someone/other` -> REFUSED (exit 2) for both plan and --yes without test root.
+    // 1. Origin slug `someone/other` -> REFUSED (exit 2) without test root.
     let other_origin = sb.root.join("someone/other.git");
     fs::create_dir_all(&other_origin).unwrap();
     run_git(&other_origin, &["init", "--bare", "-b", "main"]);
@@ -2465,22 +2448,21 @@ fn dev_clean_refuses_non_appbook_or_missing_origin_outside_test_root() {
     );
     run_git(&sb.main, &["push", "-u", "origin", "main"]);
 
-    for args in [&["clean"][..], &["clean", "--yes"][..]] {
-        let out = sb.run_in(&sb.main, args, &[], &["APPBOOK_CLEAN_TEST_ROOT"]);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert_eq!(
-            out.status.code(),
-            Some(2),
-            "non-appbook origin must exit 2 for {args:?}:\n{stdout}"
-        );
-        assert!(
-            stdout.contains("REFUSED ") && stdout.contains("not an */appbook repository"),
-            "non-appbook origin must print REFUSED with reason:\n{stdout}"
-        );
-        assert!(!stdout.contains("STALE ") && !stdout.contains("REMOVED "));
-        assert!(sb.main.join("target").exists());
-        assert!(branch_exists(&sb.main, "br-merged-origin-guard"));
-    }
+    let args = &["clean"][..];
+    let out = sb.run_in(&sb.main, args, &[], &["APPBOOK_CLEAN_TEST_ROOT"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "non-appbook origin must exit 2 for {args:?}:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("REFUSED ") && stdout.contains("not an */appbook repository"),
+        "non-appbook origin must print REFUSED with reason:\n{stdout}"
+    );
+    assert!(!stdout.contains("STALE ") && !stdout.contains("REMOVED "));
+    assert!(sb.main.join("target").exists());
+    assert!(branch_exists(&sb.main, "br-merged-origin-guard"));
 
     // 2. Origin ending in `my-appbook` (not `/appbook`) -> also REFUSED.
     let almost_origin = sb.root.join("someone/my-appbook.git");
@@ -2499,24 +2481,22 @@ fn dev_clean_refuses_non_appbook_or_missing_origin_outside_test_root() {
     assert_eq!(out_almost.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out_almost.stdout).contains("REFUSED "));
 
-    // 3. Missing origin remote -> REFUSED (exit 2) for both plan and --yes.
+    // 3. Missing origin remote -> REFUSED (exit 2) without test root.
     run_git(&sb.main, &["remote", "remove", "origin"]);
-    for args in [&["clean"][..], &["clean", "--yes"][..]] {
-        let out = sb.run_in(&sb.main, args, &[], &["APPBOOK_CLEAN_TEST_ROOT"]);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert_eq!(
-            out.status.code(),
-            Some(2),
-            "missing origin must exit 2 for {args:?}:\n{stdout}"
-        );
-        assert!(
-            stdout.contains("REFUSED ")
-                && stdout.contains("origin remote is missing or unreadable"),
-            "missing origin must print REFUSED with reason:\n{stdout}"
-        );
-        assert!(sb.main.join("target").exists());
-        assert!(branch_exists(&sb.main, "br-merged-origin-guard"));
-    }
+    let args = &["clean"][..];
+    let out = sb.run_in(&sb.main, args, &[], &["APPBOOK_CLEAN_TEST_ROOT"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "missing origin must exit 2 for {args:?}:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("REFUSED ") && stdout.contains("origin remote is missing or unreadable"),
+        "missing origin must print REFUSED with reason:\n{stdout}"
+    );
+    assert!(sb.main.join("target").exists());
+    assert!(branch_exists(&sb.main, "br-merged-origin-guard"));
 
     // 4. Valid APPBOOK_CLEAN_TEST_ROOT lifts the origin slug requirement.
     run_git(
@@ -2531,7 +2511,7 @@ fn dev_clean_refuses_non_appbook_or_missing_origin_outside_test_root() {
     );
     assert!(!stdout_sandbox.contains("REFUSED "));
 
-    // 5. An */appbook origin passes without APPBOOK_CLEAN_TEST_ROOT (dry run only).
+    // 5. An */appbook origin passes without APPBOOK_CLEAN_TEST_ROOT.
     let appbook_origin = sb.root.join("org/appbook.git");
     fs::create_dir_all(&appbook_origin).unwrap();
     run_git(&appbook_origin, &["init", "--bare", "-b", "main"]);
@@ -2597,13 +2577,7 @@ fn dev_clean_remote_ref_apply_deletes_only_planned_refs_and_keeps_tags() {
             .unwrap_or(false)
     };
 
-    // Dry run must leave tags and all remote-tracking refs intact even with fetch.prune*=true.
-    let dry = sb.run(&["clean"]);
-    let dry_out = String::from_utf8_lossy(&dry.stdout);
-    assert!(dry.status.success(), "dry failed:\n{dry_out}");
-    assert!(dry_out.contains("STALE remote-ref origin/gone-planned"));
-    assert!(dry_out.contains("STALE remote-ref origin/returned"));
-    assert!(!dry_out.contains("STALE remote-ref origin/gone-unplanned"));
+    // The aggressive prune configuration starts with every ref intact.
     assert!(ref_exists("refs/tags/v-local-only"));
     assert!(ref_exists("refs/remotes/origin/gone-planned"));
     assert!(ref_exists("refs/remotes/origin/gone-unplanned"));
@@ -2631,13 +2605,16 @@ fn dev_clean_remote_ref_apply_deletes_only_planned_refs_and_keeps_tags() {
         ),
     );
 
-    let out = sb.run(&["clean", "--yes"]);
+    let out = sb.run(&["clean"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         out.status.success(),
         "apply failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
+    assert!(stdout.contains("STALE remote-ref origin/gone-planned"));
+    assert!(stdout.contains("STALE remote-ref origin/returned"));
+    assert!(!stdout.contains("STALE remote-ref origin/gone-unplanned"));
     assert!(stdout.contains("REMOVED remote-ref origin/gone-planned (0 B)"));
     assert!(
         stdout.contains("KEEP remote-ref origin/returned recheck: upstream ref returned"),
@@ -2698,7 +2675,7 @@ fn dev_clean_shared_targets_skip_any_git_checkout_up_to_cache_root() {
     make_cargo_target(&appbook_parent.join("target"), 8_192);
     age_tree(&appbook_parent.join("target"), 9 * 86400);
 
-    let out = sb.run(&["clean", "--yes"]);
+    let out = sb.run(&["clean"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "clean failed:\n{stdout}");
     assert!(
@@ -2758,7 +2735,7 @@ fn dev_clean_retire_folder_gone_with_nonzero_exit_and_retire_deleting_branch() {
         ),
     );
 
-    let out_a = sb_a.run(&["clean", "--yes"]);
+    let out_a = sb_a.run(&["clean"]);
     let stdout_a = String::from_utf8_lossy(&out_a.stdout);
     assert!(out_a.status.success(), "subcase A failed:\n{stdout_a}");
     assert!(
@@ -2796,7 +2773,7 @@ fn dev_clean_retire_folder_gone_with_nonzero_exit_and_retire_deleting_branch() {
         ),
     );
 
-    let out_b = sb_b.run(&["clean", "--yes"]);
+    let out_b = sb_b.run(&["clean"]);
     let stdout_b = String::from_utf8_lossy(&out_b.stdout);
     assert!(out_b.status.success(), "subcase B failed:\n{stdout_b}");
     assert!(stdout_b.contains(&format!("REMOVED worktree {} (", wt_b.display())));
@@ -2827,7 +2804,7 @@ fn dev_clean_merge_proof_uses_full_refs_remotes_origin_main() {
     // Create a local branch literally called `origin/main` pointing at the unmerged commit.
     run_git(&sb.main, &["branch", "origin/main", &feat_sha]);
 
-    let out = sb.run(&["clean", "--yes"]);
+    let out = sb.run(&["clean"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "clean failed:\n{stdout}");
     assert!(
@@ -2863,7 +2840,7 @@ fn dev_clean_merge_proof_uses_full_refs_remotes_origin_main() {
             wt_check.to_str().unwrap(),
         ],
     );
-    let out2 = sb.run(&["clean", "--yes"]);
+    let out2 = sb.run(&["clean"]);
     let stdout2 = String::from_utf8_lossy(&out2.stdout);
     assert!(out2.status.success(), "clean failed:\n{stdout2}");
     assert!(
@@ -2942,7 +2919,7 @@ fn dev_clean_keeps_worktree_with_git_operation_in_progress() {
     )
     .unwrap();
 
-    let out = sb.run(&["clean", "--yes"]);
+    let out = sb.run(&["clean"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "clean failed:\n{stdout}");
     assert!(
@@ -2995,7 +2972,7 @@ fn dev_clean_keeps_worktree_with_git_operation_in_progress() {
             "#!/bin/sh\ncase \" $* \" in\n  *\" --absolute-git-dir \"*) exit 1 ;;\n  *) exec {real_git} \"$@\" ;;\nesac\n"
         ),
     );
-    let out2 = sb.run(&["clean", "--yes"]);
+    let out2 = sb.run(&["clean"]);
     let stdout2 = String::from_utf8_lossy(&out2.stdout);
     assert!(out2.status.success(), "clean failed:\n{stdout2}");
     assert!(
@@ -3028,26 +3005,22 @@ fn dev_clean_remote_ref_plan_marks_unmerged_with_short_sha() {
     run_git(&sb.main, &["fetch", "origin"]);
     run_git(&sb.origin, &["branch", "-D", "merged-gone"]);
 
-    let dry = sb.run(&["clean"]);
-    let dry_out = String::from_utf8_lossy(&dry.stdout);
-    assert!(dry.status.success(), "dry failed:\n{dry_out}");
+    let clean = sb.run(&["clean"]);
+    let clean_out = String::from_utf8_lossy(&clean.stdout);
+    assert!(clean.status.success(), "clean failed:\n{clean_out}");
     assert!(
-        dry_out.contains(&format!(
+        clean_out.contains(&format!(
             "STALE remote-ref origin/unmerged-gone — no longer exists on origin; unmerged, last seen at {unmerged_short} (0 B)"
         )),
-        "unmerged remote ref plan must show short sha warning:\n{dry_out}"
+        "unmerged remote ref plan must show short sha warning:\n{clean_out}"
     );
     assert!(
-        dry_out.contains("STALE remote-ref origin/merged-gone — no longer exists on origin (0 B)"),
-        "merged remote ref plan must not claim unmerged:\n{dry_out}"
+        clean_out
+            .contains("STALE remote-ref origin/merged-gone — no longer exists on origin (0 B)"),
+        "merged remote ref plan must not claim unmerged:\n{clean_out}"
     );
-
-    // Both are still deleted on apply.
-    let apply = sb.run(&["clean", "--yes"]);
-    let apply_out = String::from_utf8_lossy(&apply.stdout);
-    assert!(apply.status.success(), "apply failed:\n{apply_out}");
-    assert!(apply_out.contains("REMOVED remote-ref origin/unmerged-gone (0 B)"));
-    assert!(apply_out.contains("REMOVED remote-ref origin/merged-gone (0 B)"));
+    assert!(clean_out.contains("REMOVED remote-ref origin/unmerged-gone (0 B)"));
+    assert!(clean_out.contains("REMOVED remote-ref origin/merged-gone (0 B)"));
 }
 
 #[test]
@@ -3077,7 +3050,7 @@ fn dev_clean_forces_c_locale_and_unsets_language() {
 
     let out = sb.run_in(
         &sb.main,
-        &["clean", "--yes"],
+        &["clean"],
         &[("LC_ALL", "de_DE.UTF-8"), ("LANGUAGE", "de")],
         &[],
     );
@@ -3096,7 +3069,7 @@ fn dev_clean_cleans_merged_branch_sharing_name_with_tag() {
     run_git(&sb.main, &["branch", "same", "main"]);
     run_git(&sb.main, &["tag", "same", "main"]);
 
-    let out = sb.run(&["clean", "--yes"]);
+    let out = sb.run(&["clean"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "clean failed:\n{stdout}");
     assert!(
@@ -3130,21 +3103,20 @@ fn dev_clean_origin_refusal_prints_slug_only_never_credentials() {
         ],
     );
 
-    for args in [&["clean"][..], &["clean", "--yes"][..]] {
-        let out = sb.run_in(&sb.main, args, &[], &["APPBOOK_CLEAN_TEST_ROOT"]);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(2));
+    let args = &["clean"][..];
+    let out = sb.run_in(&sb.main, args, &[], &["APPBOOK_CLEAN_TEST_ROOT"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        stdout.contains("REFUSED ") && stdout.contains("origin remote (someone/other)"),
+        "refusal must print only the slug:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    for leaked in ["alice", "s3cr3t-token", "github.com", "https://"] {
         assert!(
-            stdout.contains("REFUSED ") && stdout.contains("origin remote (someone/other)"),
-            "refusal must print only the slug:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            !stdout.contains(leaked) && !stderr.contains(leaked),
+            "refusal leaked {leaked:?}:\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
-        for leaked in ["alice", "s3cr3t-token", "github.com", "https://"] {
-            assert!(
-                !stdout.contains(leaked) && !stderr.contains(leaked),
-                "refusal leaked {leaked:?}:\nstdout:\n{stdout}\nstderr:\n{stderr}"
-            );
-        }
     }
 }
 
@@ -3169,7 +3141,7 @@ fn dev_clean_keeps_worktree_containing_another_registered_worktree() {
     run_git(&sb.main, &["worktree", "lock", inner.to_str().unwrap()]);
     fs::write(inner.join("notes.txt"), "precious uncommitted work\n").unwrap();
 
-    let out = sb.run(&["clean", "--yes"]);
+    let out = sb.run(&["clean"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "clean failed:\n{stdout}");
     assert!(
@@ -3233,12 +3205,7 @@ fn dev_clean_keeps_active_processes_with_non_ascii_paths_and_unset_locale() {
             .expect("failed to spawn cargo arg guard"),
     );
 
-    let out = sb.run_in(
-        &sb.main,
-        &["clean", "--yes"],
-        &[],
-        &["LC_ALL", "LANG", "LANGUAGE"],
-    );
+    let out = sb.run_in(&sb.main, &["clean"], &[], &["LC_ALL", "LANG", "LANGUAGE"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -3283,12 +3250,7 @@ fn dev_clean_keeps_active_processes_with_non_ascii_paths_and_unset_locale() {
                 _cargo_guard.0.id()
             ),
         );
-        let out_darwin = sb.run_in(
-            &sb.main,
-            &["clean", "--yes"],
-            &[],
-            &["LC_ALL", "LANG", "LANGUAGE"],
-        );
+        let out_darwin = sb.run_in(&sb.main, &["clean"], &[], &["LC_ALL", "LANG", "LANGUAGE"]);
         let stdout_darwin = String::from_utf8_lossy(&out_darwin.stdout);
         assert!(
             out_darwin.status.success(),
@@ -3325,7 +3287,7 @@ fn dev_clean_keeps_active_processes_with_non_ascii_paths_and_unset_locale() {
         ],
     );
     sb_noloc.write_stub("locale", "#!/bin/sh\nprintf 'ANSI_X3.4-1968\\n'\n");
-    let out_noloc = sb_noloc.run(&["clean", "--yes"]);
+    let out_noloc = sb_noloc.run(&["clean"]);
     let stdout_noloc = String::from_utf8_lossy(&out_noloc.stdout);
     assert!(out_noloc.status.success(), "clean failed:\n{stdout_noloc}");
     assert!(
@@ -3374,7 +3336,7 @@ fn dev_clean_keeps_worktree_containing_separate_git_clone() {
     );
     fs::write(clone.join("notes.txt"), "uncommitted in nested clone\n").unwrap();
 
-    let out = sb.run(&["clean", "--yes"]);
+    let out = sb.run(&["clean"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "clean failed:\n{stdout}");
     assert!(
@@ -3416,7 +3378,7 @@ fn dev_clean_keeps_worktree_containing_separate_git_clone() {
             "#!/bin/sh\ncase \" $* \" in\n  *\" -mindepth 2 \"*) exit 1 ;;\n  *) exec {real_find} \"$@\" ;;\nesac\n"
         ),
     );
-    let out2 = sb.run(&["clean", "--yes"]);
+    let out2 = sb.run(&["clean"]);
     let stdout2 = String::from_utf8_lossy(&out2.stdout);
     assert!(out2.status.success(), "clean failed:\n{stdout2}");
     assert!(
@@ -3459,7 +3421,7 @@ fn dev_clean_keeps_worktree_containing_bare_repository() {
         "outer worktree should look clean"
     );
 
-    let out = sb.run(&["clean", "--yes"]);
+    let out = sb.run(&["clean"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "clean failed:\n{stdout}");
     assert!(
@@ -3512,7 +3474,7 @@ fn dev_clean_keeps_symlinked_worktree_containing_nested_checkout() {
     );
     fs::write(nested.join("notes.txt"), "uncommitted in symlinked wt\n").unwrap();
 
-    let out = sb.run(&["clean", "--yes"]);
+    let out = sb.run(&["clean"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "clean failed:\n{stdout}");
     assert!(
@@ -3572,7 +3534,7 @@ fn dev_clean_ps_ww_keeps_target_when_columns_is_exported() {
             "#!/bin/sh\nif [ -n \"${{COLUMNS:-}}\" ]; then\n  {real_ps} \"$@\" | awk '{{ print substr($0, 1, 80) }}'\n  exit 0\nfi\nexec {real_ps} \"$@\"\n"
         ),
     );
-    let out_cols = sb.run_in(&sb.main, &["clean", "--yes"], &[("COLUMNS", "80")], &[]);
+    let out_cols = sb.run_in(&sb.main, &["clean"], &[("COLUMNS", "80")], &[]);
     let stdout_cols = String::from_utf8_lossy(&out_cols.stdout);
     assert!(out_cols.status.success(), "clean failed:\n{stdout_cols}");
     assert!(
@@ -3595,7 +3557,7 @@ fn dev_clean_ps_ww_keeps_target_when_columns_is_exported() {
             "#!/bin/sh\ncase \" $* \" in\n  *\" -A \"*)\n    case \" $* \" in\n      *\" -ww \"*) exec {real_ps} \"$@\" ;;\n      *) {real_ps} \"$@\" | awk '{{ print substr($0, 1, 80) }}'; exit 0 ;;\n    esac\n    ;;\n  *) exec {real_ps} \"$@\" ;;\nesac\n"
         ),
     );
-    let out_ww = sb.run_in(&sb.main, &["clean", "--yes"], &[], &["COLUMNS"]);
+    let out_ww = sb.run_in(&sb.main, &["clean"], &[], &["COLUMNS"]);
     let stdout_ww = String::from_utf8_lossy(&out_ww.stdout);
     assert!(out_ww.status.success(), "clean failed:\n{stdout_ww}");
     assert!(
@@ -3642,7 +3604,7 @@ fn dev_clean_ignores_git_dir_and_git_work_tree_env_vars() {
     let other_git_dir = other_repo.join(".git");
     let out = sb.run_in(
         &sb.main,
-        &["clean", "--yes"],
+        &["clean"],
         &[
             ("GIT_DIR", other_git_dir.to_str().unwrap()),
             ("GIT_WORK_TREE", other_repo.to_str().unwrap()),
@@ -3720,7 +3682,7 @@ fn dev_ls_lists_only_orphaned_leftovers_and_deletes_nothing() {
     assert!(before.status.success());
     assert_eq!(before.stdout, out.stdout);
 
-    let clean = sb.run(&["clean", "--yes"]);
+    let clean = sb.run(&["clean"]);
     assert!(
         clean.status.success(),
         "clean failed:\n{}",

@@ -21,7 +21,7 @@ where to find info on them, the market, the visual direction) into ONE file, `ap
 
 | Where | What |
 |---|---|
-| `dev`, `scripts/dev.sh` | POSIX dev wrapper (`./dev clean [--yes]`): dry-run/apply cleanup of stale worktrees (via `agent-fleet retire --worktree`), merged branches (`git branch -D` after `refs/remotes/origin/main` ancestor or merged-PR proof + tip recheck), rebuildable `target/` dirs and idle shared cargo targets (with cargo marker and no `.git` or worktree below), unpinned Chrome builds (keeping every registered worktree's pin), old appbook temp files, stale remote-tracking refs (`git branch -d -r` on apply), and dead locks; names (never stops/deletes) leftover processes, cache checkouts, and non-worktree gate-tmp entries |
+| `dev`, `scripts/dev.sh` | POSIX dev wrapper: `./dev clean` immediately cleans stale worktrees (via `agent-fleet retire --worktree`), merged branches (`git branch -D` after `refs/remotes/origin/main` ancestor or merged-PR proof + tip recheck), rebuildable `target/` dirs and idle shared cargo targets (with cargo marker and no `.git` or worktree below), unpinned Chrome builds (keeping every registered worktree's pin), old appbook temp files, stale remote-tracking refs (`git branch -d -r`), and dead locks; names (never stops/deletes) leftover processes, cache checkouts, and non-worktree gate-tmp entries. `./dev ls` is read-only and lists repository-owned leftovers that belong to no existing worktree |
 | `src/` | the CLI and the generators |
 | `skill/` | the Claude Code skill that runs the interview in conversation |
 | `examples/` | demo fixtures (`mealmark/`: fictional answers, small stand-in media, and seven sample boards, one in German) |

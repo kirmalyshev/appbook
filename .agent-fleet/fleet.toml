@@ -63,4 +63,4 @@ prefix = "v-"
 cap = 2
 
 [sweep]
-clean = ["./dev", "clean", "--yes"]
+clean = ["./dev", "clean"]
