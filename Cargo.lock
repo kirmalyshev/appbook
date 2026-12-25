@@ -19,6 +19,7 @@ dependencies = [
  "dirs",
  "filetime",
  "glob",
+ "nix",
  "regex",
  "reqwest",
  "serde",

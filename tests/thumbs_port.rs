@@ -9,10 +9,13 @@ use std::cell::RefCell;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+#[cfg(unix)]
+use std::time::Instant;
 use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
 
@@ -37,6 +40,7 @@ impl EnvVarReset {
     }
 }
 
+#[cfg(unix)]
 fn own_chrome_profiles(root: &Path) -> Vec<String> {
     let mut out: Vec<String> = fs::read_dir(root)
         .unwrap()
@@ -51,6 +55,7 @@ fn own_chrome_profiles(root: &Path) -> Vec<String> {
     out
 }
 
+#[cfg(unix)]
 fn browser_processes_using(root: &Path) -> Vec<String> {
     let out = Command::new("ps")
         .args(["-A", "-ww", "-o", "pid=,args="])
@@ -64,13 +69,27 @@ fn browser_processes_using(root: &Path) -> Vec<String> {
         .collect()
 }
 
-fn assert_no_browser_processes_using(root: &Path) {
-    for _ in 0..50 {
-        let left = browser_processes_using(root);
-        if left.is_empty() {
-            return;
+#[cfg(unix)]
+fn wait_for_condition(deadline: Duration, mut condition: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + deadline;
+    loop {
+        if condition() {
+            return true;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        let now = Instant::now();
+        if now >= end {
+            return false;
+        }
+        std::thread::sleep((end - now).min(Duration::from_millis(25)));
+    }
+}
+
+#[cfg(unix)]
+fn assert_no_browser_processes_using(root: &Path) {
+    if wait_for_condition(Duration::from_secs(5), || {
+        browser_processes_using(root).is_empty()
+    }) {
+        return;
     }
     panic!(
         "browser processes still use {}: {:?}",
@@ -700,12 +719,14 @@ fn chromium_resolution_prefers_appbook_chrome_then_pinned_cache() {
     }
 }
 
+#[cfg(unix)]
 fn profile_test_project(root: &Path) -> Spec {
     fs::create_dir_all(root.join("b")).unwrap();
     fs::write(root.join("b/one.html"), "<p>one</p>").unwrap();
     yaml("screens:\n  - section: S\n    boards: b/*.html\n")
 }
 
+#[cfg(unix)]
 fn own_tmpdir() -> (TempDir, EnvVarReset) {
     let tmpdir = tempfile::Builder::new()
         .prefix("appbook-test-")
@@ -713,6 +734,267 @@ fn own_tmpdir() -> (TempDir, EnvVarReset) {
         .unwrap();
     let reset = EnvVarReset::set("TMPDIR", tmpdir.path().to_str().unwrap());
     (tmpdir, reset)
+}
+
+#[cfg(unix)]
+fn write_fake_browser(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, body).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+fn collect_bounded(s: &Spec, dir: &Path) -> Vec<String> {
+    use std::sync::mpsc::channel;
+
+    let s = s.clone();
+    let dir = dir.to_path_buf();
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let http = Mock(|_| HttpResponse {
+            status: 404,
+            body: vec![],
+        });
+        let lines = RefCell::new(vec![]);
+        let failed = collect(&lines, &s, &dir, &http);
+        let _ = tx.send(failed);
+    });
+    rx.recv_timeout(Duration::from_secs(10))
+        .unwrap_or_else(|_| panic!("browser run did not finish in bounded time"))
+}
+
+#[cfg(unix)]
+fn fake_cdp_result(method: &str, params: &serde_json::Value) -> serde_json::Value {
+    match method {
+        "Target.createBrowserContext" => serde_json::json!({"browserContextId":"context"}),
+        "Target.createTarget" => serde_json::json!({"targetId":"target"}),
+        "Target.attachToTarget" => serde_json::json!({"sessionId":"session"}),
+        "Page.navigate" => serde_json::json!({"frameId":"frame","loaderId":"load"}),
+        "Runtime.evaluate" => {
+            let expression = params
+                .get("expression")
+                .and_then(|x| x.as_str())
+                .unwrap_or_default();
+            let value = if expression.contains("document.readyState") {
+                serde_json::json!("complete\nhttp://fake.test/")
+            } else if expression.contains("scrollHeight") {
+                serde_json::json!(100)
+            } else {
+                serde_json::json!(true)
+            };
+            serde_json::json!({"result":{"value":value}})
+        }
+        "Page.captureScreenshot" => serde_json::json!({"data":"ZmFrZS1qcGVn"}),
+        _ => serde_json::json!({}),
+    }
+}
+
+#[cfg(unix)]
+fn fake_cdp_server() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let Ok((stream, _)) = listener.accept() else {
+            return;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let Ok(mut ws) = tungstenite::accept(stream) else {
+            return;
+        };
+        loop {
+            let Ok(message) = ws.read() else {
+                break;
+            };
+            let payload = match message {
+                tungstenite::Message::Text(text) => text.as_bytes().to_vec(),
+                tungstenite::Message::Binary(bytes) => bytes.to_vec(),
+                tungstenite::Message::Ping(bytes) => {
+                    if ws.send(tungstenite::Message::Pong(bytes)).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                tungstenite::Message::Close(_) => break,
+                _ => continue,
+            };
+            let Ok(request) = serde_json::from_slice::<serde_json::Value>(&payload) else {
+                continue;
+            };
+            let method = request
+                .get("method")
+                .and_then(|x| x.as_str())
+                .unwrap_or_default();
+            let result = fake_cdp_result(
+                method,
+                request.get("params").unwrap_or(&serde_json::Value::Null),
+            );
+            let mut response = serde_json::json!({
+                "id": request.get("id").cloned().unwrap_or(serde_json::json!(0)),
+                "result": result,
+            });
+            if let Some(session) = request.get("sessionId").cloned() {
+                response["sessionId"] = session;
+            }
+            if ws
+                .send(tungstenite::Message::Text(response.to_string().into()))
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    port
+}
+
+#[cfg(unix)]
+fn browser_start_timeouts() -> (EnvVarReset, EnvVarReset, EnvVarReset) {
+    (
+        EnvVarReset::set("APPBOOK_BROWSER_START_TIMEOUT_MS", "250"),
+        EnvVarReset::set("APPBOOK_BROWSER_STOP_TIMEOUT_MS", "100"),
+        EnvVarReset::set("APPBOOK_CDP_TIMEOUT_MS", "500"),
+    )
+}
+
+#[cfg(unix)]
+fn fake_browser_project() -> (TempDir, PathBuf, Spec) {
+    let t = tmp();
+    let dir = t.path().join("project");
+    fs::create_dir_all(&dir).unwrap();
+    let s = profile_test_project(&dir);
+    (t, dir, s)
+}
+
+#[cfg(unix)]
+fn assert_failed_run_leaves_nothing(
+    tmpdir: &Path,
+    dir: &Path,
+    s: &Spec,
+    before: &[String],
+) -> Vec<String> {
+    let failed = collect_bounded(s, dir);
+    assert!(!failed.is_empty(), "the fake browser start must fail");
+    assert_eq!(own_chrome_profiles(tmpdir), before);
+    assert_no_browser_processes_using(tmpdir);
+    failed
+}
+
+#[cfg(unix)]
+#[test]
+fn silent_browser_start_errors_in_bounded_time_and_cleans_up() {
+    let _guard = test_lock();
+    let _timeouts = browser_start_timeouts();
+    let (tmpdir, _tmp) = own_tmpdir();
+    let tmpdir = tmpdir.path();
+    let (t, dir, s) = fake_browser_project();
+    let _keep_project = &t;
+    let fake = t.path().join("silent-chrome");
+    write_fake_browser(&fake, "#!/bin/sh\nwhile :; do sleep 1; done\n");
+    let _chrome = EnvVarReset::set("APPBOOK_CHROME", fake.to_str().unwrap());
+    let before = own_chrome_profiles(tmpdir);
+    let failed = assert_failed_run_leaves_nothing(tmpdir, &dir, &s, &before);
+    assert!(
+        failed.iter().any(|x| x.contains("timed out")),
+        "silent browser must be a timeout: {failed:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn handshakeless_browser_start_errors_in_bounded_time_and_cleans_up() {
+    let _guard = test_lock();
+    let _timeouts = browser_start_timeouts();
+    let (tmpdir, _tmp) = own_tmpdir();
+    let tmpdir = tmpdir.path();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (t, dir, s) = fake_browser_project();
+    let fake = t.path().join("handshakeless-chrome");
+    write_fake_browser(
+        &fake,
+        &format!(
+            "#!/bin/sh\necho 'DevTools listening on ws://127.0.0.1:{port}/devtools/browser/fake' >&2\nwhile :; do sleep 1; done\n"
+        ),
+    );
+    let _chrome = EnvVarReset::set("APPBOOK_CHROME", fake.to_str().unwrap());
+    let before = own_chrome_profiles(tmpdir);
+    let failed = assert_failed_run_leaves_nothing(tmpdir, &dir, &s, &before);
+    drop(listener);
+    assert!(
+        failed.iter().any(|x| x.contains("devtools/browser/fake")),
+        "handshake failure must name the socket: {failed:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn wrapper_browser_without_exec_stops_the_whole_process_group() {
+    let _guard = test_lock();
+    let _timeouts = browser_start_timeouts();
+    let (tmpdir, _tmp) = own_tmpdir();
+    let tmpdir = tmpdir.path();
+    let (t, dir, s) = fake_browser_project();
+    let inner = t.path().join("inner-chrome");
+    write_fake_browser(
+        &inner,
+        "#!/bin/sh\ntrap '' TERM\nwhile :; do sleep 1; done\n",
+    );
+    let wrapper = t.path().join("wrapper-chrome");
+    write_fake_browser(
+        &wrapper,
+        &format!(
+            "#!/bin/sh\n\"{}\" \"$@\" >/dev/null 2>&1 &\nchild=$!\necho 'DevTools listening on ws://127.0.0.1:9/devtools/browser/fake' >&2\nwait \"$child\"\n",
+            inner.display()
+        ),
+    );
+    let _chrome = EnvVarReset::set("APPBOOK_CHROME", wrapper.to_str().unwrap());
+    let before = own_chrome_profiles(tmpdir);
+    let failed = assert_failed_run_leaves_nothing(tmpdir, &dir, &s, &before);
+    assert!(!failed.is_empty());
+}
+
+#[cfg(unix)]
+fn successful_fake_browser_run(tmpdir: &Path, body: &str) -> Vec<String> {
+    let port = fake_cdp_server();
+    let (t, dir, s) = fake_browser_project();
+    let fake = t.path().join("drop-chrome");
+    write_fake_browser(
+        &fake,
+        &body.replace(
+            "__WSURL__",
+            &format!("ws://127.0.0.1:{port}/devtools/browser/fake"),
+        ),
+    );
+    let _chrome = EnvVarReset::set("APPBOOK_CHROME", fake.to_str().unwrap());
+    let before = own_chrome_profiles(tmpdir);
+    let failed = collect_bounded(&s, &dir);
+    assert_eq!(failed, Vec::<String>::new());
+    assert_eq!(own_chrome_profiles(tmpdir), before);
+    assert_no_browser_processes_using(tmpdir);
+    failed
+}
+
+#[cfg(unix)]
+#[test]
+fn drop_with_hung_browser_kills_after_asking_it_to_end() {
+    let _guard = test_lock();
+    let _timeouts = browser_start_timeouts();
+    let (tmpdir, _tmp) = own_tmpdir();
+    successful_fake_browser_run(
+        tmpdir.path(),
+        "#!/bin/sh\necho 'DevTools listening on __WSURL__' >&2\ntrap '' TERM\nwhile :; do sleep 1; done\n",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn drop_with_dead_browser_is_bounded_and_cleans_up() {
+    let _guard = test_lock();
+    let _timeouts = browser_start_timeouts();
+    let (tmpdir, _tmp) = own_tmpdir();
+    successful_fake_browser_run(
+        tmpdir.path(),
+        "#!/bin/sh\necho 'DevTools listening on __WSURL__' >&2\nexit 0\n",
+    );
 }
 
 #[cfg(unix)]
