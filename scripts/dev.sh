@@ -216,6 +216,12 @@ dot_cache_dir() {
 }
 
 chrome_cache_dir() { printf '%s/appbook/chrome\n' "$(os_cache_dir)"; }
+clean_tmp_base() {
+  if [ -n "$TEST_ROOT" ]; then printf '%s\n' "$TEST_ROOT"
+  else
+    ctb=${TMPDIR:-/tmp}; [ "$ctb" = "/" ] || ctb=${ctb%/}; printf '%s\n' "$ctb"
+  fi
+}
 gate_tmp_base() { printf '%s/gate-tmp\n' "$(dot_cache_dir)"; }
 worktrees_root() {
   if [ -n "$TEST_ROOT" ]; then printf '%s/worktrees\n' "$TEST_ROOT"
@@ -635,11 +641,15 @@ EOF
     fi
     while IFS= read -r jw_ne; do
       [ -n "$jw_ne" ] || continue
+      case "$jw_ne" in
+        "$jw_phys"/*) ;;
+        *) set_keep "contents unreadable"; return 1 ;;
+      esac
       case "$(basename "$jw_ne")" in
         .git) set_keep "contains another git checkout"; return 1 ;;
         HEAD)
           jw_nd=$(dirname "$jw_ne")
-          if [ -f "$jw_ne" ] && [ -d "$jw_nd/objects" ] && [ -d "$jw_nd/refs" ]; then
+          if { [ -f "$jw_ne" ] || [ -L "$jw_ne" ]; } && [ -d "$jw_nd/objects" ] && [ -d "$jw_nd/refs" ]; then
             set_keep "contains another git checkout"; return 1
           fi
           ;;
@@ -1177,7 +1187,7 @@ cmd_clean() {
   slug=$(url_slug "$origin_url")
   check_origin_slug_guard
 
-  tw_base=${TMPDIR:-/tmp}; [ "$tw_base" = "/" ] || tw_base=${tw_base%/}
+  tw_base=$(clean_tmp_base)
   TMP_WORK=$(mktemp -d "${tw_base}/appbook-dev-clean.XXXXXX")
   TMP_WORK_PHYS=$(phys_path "$TMP_WORK")
   trap 'rm -rf "$TMP_WORK"' EXIT
@@ -1249,7 +1259,7 @@ cmd_ls() {
   origin_url=$(git -C "$REPO_ROOT" remote get-url origin </dev/null 2>/dev/null || true)
   slug=$(url_slug "$origin_url")
   check_origin_slug_guard
-  tw_base=${TMPDIR:-/tmp}; [ "$tw_base" = "/" ] || tw_base=${tw_base%/}
+  tw_base=$(clean_tmp_base)
   TMP_WORK=$(mktemp -d "${tw_base}/appbook-dev-clean.XXXXXX")
   TMP_WORK_PHYS=$(phys_path "$TMP_WORK")
   trap 'rm -rf "$TMP_WORK"' EXIT
