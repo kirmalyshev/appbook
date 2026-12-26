@@ -101,7 +101,10 @@ impl CleanSandbox {
 
     fn with_prefix(prefix: &str) -> Self {
         LAST_SCRIPT_OUTPUT.with(|cell| *cell.borrow_mut() = None);
-        let tmp = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
+        let tmp = tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir_in("/tmp")
+            .unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         Self::assert_outside_real_repo(&root);
 
@@ -3573,6 +3576,93 @@ fn dev_clean_keeps_worktree_containing_bare_repository() {
     assert!(outer.exists());
     assert!(bare.join("HEAD").exists());
     assert!(branch_exists(&sb.main, "wt-out-bare"));
+}
+
+#[test]
+fn dev_clean_keeps_worktree_containing_bare_repository_with_dangling_head_symlink() {
+    let sb = CleanSandbox::new();
+
+    fs::write(sb.main.join(".gitignore"), "target/\nbook/\n").unwrap();
+    run_git(&sb.main, &["add", ".gitignore"]);
+    run_git(&sb.main, &["commit", "-m", "ignore book"]);
+    run_git(&sb.main, &["push", "origin", "main"]);
+
+    let outer = sb.root.join("out-bare-head-link");
+    run_git(
+        &sb.main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-out-bare-head-link",
+            outer.to_str().unwrap(),
+        ],
+    );
+    let bare = outer.join("book/backup.git");
+    fs::create_dir_all(&bare).unwrap();
+    run_git(&bare, &["init", "--bare", "-b", "main"]);
+    fs::remove_file(bare.join("HEAD")).unwrap();
+    symlink("missing-ref", bare.join("HEAD")).unwrap();
+    assert!(
+        run_git(&outer, &["status", "--porcelain"]).is_empty(),
+        "outer worktree should look clean"
+    );
+
+    let out = sb.run(&["clean"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(
+        stdout.contains(&format!(
+            "KEEP {} contains another git checkout",
+            outer.display()
+        )),
+        "a bare repository whose HEAD is a dangling symlink must be seen:\n{stdout}"
+    );
+    assert!(!stdout.contains("STALE worktree "));
+    assert!(outer.exists());
+    assert!(bare.join("HEAD").symlink_metadata().is_ok());
+    assert!(branch_exists(&sb.main, "wt-out-bare-head-link"));
+}
+
+#[test]
+fn dev_clean_keeps_worktree_when_nested_scan_line_is_split() {
+    let sb = CleanSandbox::new();
+
+    fs::write(sb.main.join(".gitignore"), "target/\nbook/\n").unwrap();
+    run_git(&sb.main, &["add", ".gitignore"]);
+    run_git(&sb.main, &["commit", "-m", "ignore book"]);
+    run_git(&sb.main, &["push", "origin", "main"]);
+
+    let outer = sb.root.join("out-bare-newline");
+    run_git(
+        &sb.main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-out-bare-newline",
+            outer.to_str().unwrap(),
+        ],
+    );
+    let bare = outer.join("book/line\nbreak.git");
+    fs::create_dir_all(&bare).unwrap();
+    run_git(&bare, &["init", "--bare", "-b", "main"]);
+    assert!(
+        run_git(&outer, &["status", "--porcelain"]).is_empty(),
+        "outer worktree should look clean"
+    );
+
+    let out = sb.run(&["clean"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "clean failed:\n{stdout}");
+    assert!(
+        stdout.contains(&format!("KEEP {} contents unreadable", outer.display())),
+        "a scan line outside the worktree path must fail closed:\n{stdout}"
+    );
+    assert!(!stdout.contains("STALE worktree "));
+    assert!(outer.exists());
+    assert!(bare.join("HEAD").exists());
+    assert!(branch_exists(&sb.main, "wt-out-bare-newline"));
 }
 
 #[test]
