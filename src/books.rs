@@ -91,13 +91,16 @@ pub struct Review {
 
 pub const BOARD_CAPTURE_GRACE_MS: u128 = 120_000;
 
-pub fn file_mtime_ms(p: &Path) -> u128 {
-    p.metadata()
-        .and_then(|m| m.modified())
+fn metadata_mtime_ms(m: &fs::Metadata) -> u128 {
+    m.modified()
         .ok()
         .and_then(|x| x.duration_since(UNIX_EPOCH).ok())
         .map(|x| x.as_millis())
         .unwrap_or(0)
+}
+
+pub fn file_mtime_ms(p: &Path) -> u128 {
+    p.metadata().map(|m| metadata_mtime_ms(&m)).unwrap_or(0)
 }
 
 /// The files whose newest write decides whether a board capture is current: the board and the
@@ -502,6 +505,15 @@ impl BuildCache {
                         Ok(meta) if meta.file_type().is_symlink() => {
                             self.stats.borrow_mut().canonicalized_symlinks += 1;
                             candidate.canonicalize().unwrap_or(candidate)
+                        }
+                        Ok(meta) => {
+                            let ms = metadata_mtime_ms(&meta);
+                            {
+                                let mut times = self.file_mtime_cache.borrow_mut();
+                                times.insert(ExactPath::from_path(path), ms);
+                                times.insert(ExactPath::from_path(&candidate), ms);
+                            }
+                            candidate
                         }
                         _ => candidate,
                     }
@@ -3659,7 +3671,7 @@ fn board_says_html(html: &str, app: &str) -> (Option<String>, Option<String>) {
         html_text(value.as_str())
     };
     let (mut title, mut note) = (None, None);
-    for m in BOARD_HEAD_RE.captures_iter(&html) {
+    for m in BOARD_HEAD_RE.captures_iter(html) {
         if let Some(t) = m.get(1) {
             title = title.or_else(|| html_text(t.as_str()));
         } else if let Some(tag) = m.get(2) {
