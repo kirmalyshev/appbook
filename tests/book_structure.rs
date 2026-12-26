@@ -113,29 +113,36 @@ impl Browser {
         }
     }
 
-    fn rpc(&mut self, method: &str, params: J, session: Option<&str>) -> J {
+    fn rpc_result(&mut self, method: &str, params: J, session: Option<&str>) -> Result<J, String> {
         self.id += 1;
         let id = self.id;
         let mut msg = json!({ "id": id, "method": method, "params": params });
         if let Some(s) = session {
             msg["sessionId"] = json!(s);
         }
-        self.ws.send(Message::Text(msg.to_string().into())).unwrap();
+        self.ws
+            .send(Message::Text(msg.to_string().into()))
+            .map_err(|e| format!("cdp send failed: {e}"))?;
         loop {
             match self.ws.read() {
                 Ok(Message::Text(t)) => {
                     let v: J = serde_json::from_str(&t).unwrap_or(json!({}));
                     if v["id"].as_u64() == Some(id) {
                         if v.get("error").is_some() {
-                            panic!("cdp error on {method}: {}", v["error"]);
+                            return Err(format!("cdp error on {method}: {}", v["error"]));
                         }
-                        return v["result"].clone();
+                        return Ok(v["result"].clone());
                     }
                 }
                 Ok(_) => continue,
-                Err(e) => panic!("cdp read failed: {e}"),
+                Err(e) => return Err(format!("cdp read failed: {e}")),
             }
         }
+    }
+
+    fn rpc(&mut self, method: &str, params: J, session: Option<&str>) -> J {
+        self.rpc_result(method, params, session)
+            .unwrap_or_else(|e| panic!("{e}"))
     }
 
     fn page(&mut self, url: &str) -> String {
@@ -155,7 +162,7 @@ impl Browser {
             r#"location.href !== "about:blank" && document.readyState === "complete""#
         };
         loop {
-            if self.eval(&sid, ready_expr) == json!(true) {
+            if self.eval_during_navigation(&sid, ready_expr) == json!(true) {
                 break;
             }
             assert!(
@@ -169,20 +176,38 @@ impl Browser {
         sid
     }
 
-    fn eval(&mut self, sid: &str, expr: &str) -> J {
-        let r = self.rpc(
+    fn eval_result(&mut self, sid: &str, expr: &str) -> Result<J, String> {
+        let r = self.rpc_result(
             "Runtime.evaluate",
             json!({ "expression": expr, "returnByValue": true }),
             Some(sid),
-        );
+        )?;
         if !r["exceptionDetails"].is_null() {
-            panic!(
+            return Err(format!(
                 "js exception: {} in {}",
                 r["exceptionDetails"],
                 &expr[..expr.len().min(200)]
-            );
+            ));
         }
-        r["result"]["value"].clone()
+        Ok(r["result"]["value"].clone())
+    }
+
+    fn eval(&mut self, sid: &str, expr: &str) -> J {
+        self.eval_result(sid, expr)
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    fn eval_during_navigation(&mut self, sid: &str, expr: &str) -> J {
+        match self.eval_result(sid, expr) {
+            Ok(v) => v,
+            Err(e)
+                if e.contains("Inspected target navigated or closed")
+                    || e.contains("Cannot find context") =>
+            {
+                json!(false)
+            }
+            Err(e) => panic!("{e}"),
+        }
     }
 
     fn open_book(&mut self, dir: &Path, file: &str) -> String {
@@ -228,7 +253,7 @@ impl Browser {
             self.rpc("Page.reload", json!({}), Some(sid));
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
-                if self.eval(
+                if self.eval_during_navigation(
                     sid,
                     r#"location.href !== "about:blank" && document.readyState === "complete" && !!document.getElementById("cmpd")"#,
                 ) == json!(true)
@@ -244,7 +269,9 @@ impl Browser {
         }
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            if self.eval(sid, &format!("window.innerWidth === {width}")) == json!(true) {
+            if self.eval_during_navigation(sid, &format!("window.innerWidth === {width}"))
+                == json!(true)
+            {
                 break;
             }
             assert!(
