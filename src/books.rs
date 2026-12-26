@@ -3964,6 +3964,7 @@ struct CaptureIdx {
     raw: String,
     legacy_prefix: bool,
     loc: Option<String>,
+    guessed_locale: Option<String>,
 }
 
 struct CaptureProbe {
@@ -4059,13 +4060,9 @@ fn capture_probe_for_boards(file: &Path, names: &Names) -> (PathBuf, String) {
 }
 
 fn capture_probe_for_boards_detail(file: &Path, names: &Names) -> CaptureProbe {
-    let mut found = capture_probe_detail(file, &names.spellings, |full, rest| {
+    capture_probe_detail(file, &names.spellings, |full, rest| {
         !names.board_names.contains(full) && names.board_rest_names.contains(rest)
-    });
-    if names.board_names.contains(&strip_width(file)) {
-        found.loose_locale = None;
-    }
-    found
+    })
 }
 
 fn capture_language_for_boards(
@@ -4090,15 +4087,13 @@ fn capture_index(
         .iter()
         .map(|f| {
             let found = capture_probe_for_boards_detail(f, names);
-            let loc = path_language(ctx, dir, &found.probe, locales)
-                .locale
-                .or_else(|| found.loose_locale.clone());
             CaptureIdx {
                 f: f.clone(),
                 n: found.name,
                 raw: strip_width(f),
                 legacy_prefix: found.legacy_prefix,
-                loc,
+                loc: path_language(ctx, dir, &found.probe, locales).locale,
+                guessed_locale: found.loose_locale,
             }
         })
         .collect()
@@ -4513,12 +4508,22 @@ fn render_section_rows(
                 .first()
                 .map(|(_, matches)| matches.as_slice())
                 .unwrap_or(&[]);
-            let capture_locale = |x: &CaptureIdx| x.loc.clone().unwrap_or_else(|| dflt.clone());
+            let capture_locale = |x: &CaptureMatch| {
+                if x.rank.0 == 3 {
+                    x.capture
+                        .guessed_locale
+                        .clone()
+                        .or_else(|| x.capture.loc.clone())
+                        .unwrap_or_else(|| dflt.clone())
+                } else {
+                    x.capture.loc.clone().unwrap_or_else(|| dflt.clone())
+                }
+            };
             let mut overlays = HashMap::<String, PathBuf>::new();
             for (b, matches) in &matched {
                 let mut ranked: Vec<_> = matches
                     .iter()
-                    .filter(|x| capture_locale(&x.capture) == b.locale && x.rank.0 < 3)
+                    .filter(|x| x.rank.0 < 3 && capture_locale(*x) == b.locale)
                     .map(|x| (x.rank, &x.capture))
                     .collect();
                 ranked.sort_by_key(|(rank, _)| *rank);
@@ -4575,7 +4580,7 @@ fn render_section_rows(
                         .iter()
                         .filter(|x| !overlay_files.contains(&x.capture.f))
                     {
-                        let loc = capture_locale(&x.capture);
+                        let loc = capture_locale(x);
                         fs.push_str(&shot_fig(
                             ctx,
                             out,
@@ -4991,6 +4996,15 @@ fn web_map_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, web: &Mappin
         &names,
     ));
     let now_files = ctx.scan_files(dir, web.get(yaml_key("now")), true);
+    let mut now_by_name: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for f in &now_files {
+        let name = f
+            .file_name()
+            .and_then(|x| x.to_str())
+            .unwrap_or_default()
+            .to_lowercase();
+        now_by_name.entry(name).or_default().push(f.clone());
+    }
     let configured: Vec<Mapping> = web
         .get(yaml_key("sections"))
         .and_then(Value::as_sequence)
@@ -5079,35 +5093,22 @@ fn web_map_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, web: &Mappin
                     } else {
                         let name = now.rsplit('/').next().unwrap_or(now).to_lowercase();
                         let jpg = name.replace(".png", ".jpg");
-                        let named = |f: &&PathBuf| {
-                            f.file_name()
-                                .and_then(|x| x.to_str())
-                                .unwrap_or_default()
-                                .to_lowercase()
-                        };
-                        let exact: Vec<_> = now_files.iter().filter(|f| named(f) == name).collect();
-                        let candidates: Vec<_> = if exact.is_empty() {
-                            now_files.iter().filter(|f| named(f) == jpg).collect()
-                        } else {
-                            exact
-                        };
+                        let empty: &[PathBuf] = &[];
+                        let exact = now_by_name.get(&name).map(Vec::as_slice).unwrap_or(empty);
+                        let jpg_form = now_by_name.get(&jpg).map(Vec::as_slice).unwrap_or(empty);
                         if target_exists {
                             let matching_language = |f: &&PathBuf| {
                                 capture_language_for_boards(ctx, dir, f, &locales, &names)
                                     .unwrap_or_else(|| dflt.clone())
                                     == target_locale
                             };
-                            now_files
+                            exact
                                 .iter()
-                                .find(|f| matching_language(f) && named(f) == name)
-                                .or_else(|| {
-                                    now_files
-                                        .iter()
-                                        .find(|f| matching_language(f) && named(f) == jpg)
-                                })
+                                .find(|f| matching_language(f))
+                                .or_else(|| jpg_form.iter().find(|f| matching_language(f)))
                                 .cloned()
                         } else {
-                            candidates.first().map(|f| (*f).clone())
+                            exact.first().or_else(|| jpg_form.first()).cloned()
                         }
                     };
                     let nf_locale = nf
@@ -6908,6 +6909,27 @@ parts:
         );
         assert!(d.contains("class=\"cap\" href=\"../now/no-cards-390.jpg\""));
         assert!(!d.contains("data-key=\"boards/no-results#capture-"));
+    }
+
+    #[test]
+    fn numbered_boards_keep_tail_captures_in_the_default_language() {
+        let case = |locales: &str, board: &str, capture: &str, language: &str| {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            html_board(&root.join(format!("boards/{board}")));
+            write(&root.join(format!("now/{capture}")), "capture");
+            let spec: Spec = serde_norway::from_str(&format!(
+                "market:\n  locales: [{locales}]\nparts:\n  mobile:\n    now: now\n    sections:\n      - section: Main\n        boards: boards/*.html\n"
+            ))
+            .unwrap();
+            let d = design_book_with_cache(&spec, root, &BuildCache::new());
+            let overlay = format!("class=\"cap\" href=\"../now/{capture}\"");
+            assert!(d.contains(overlay.as_str()), "{overlay}");
+            let foreign = format!("data-l=\"{language}\" data-k=\"live\"");
+            assert!(!d.contains(foreign.as_str()), "{foreign}");
+        };
+        case("en, no", "01-no-results.html", "no-results-390.jpg", "no");
+        case("en, de", "01-de-escalate.html", "de-escalate-390.jpg", "de");
     }
 
     #[test]
