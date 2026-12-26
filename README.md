@@ -30,6 +30,8 @@ The agent installs appbook, asks you three questions, and builds both books.
 - **design-book** (`book/design.html`): one page with the app parts behind one switch — Landing, Mobile app, Web application, Desktop app, App Store & Play, Compare, and Reference — with locale, design-type and part filters kept in the URL hash, collapsible sections, and a resizable Compare side panel for comparing several store sets (and optional App Store headers and search cards) side by side beside competitors.
 - **compare redirect** (`book/compare.html`): a short page that redirects to `book/design.html#part=compare` (or `book/design.html` when there are no competitors) and keeps `#cmp=` (and `#view=` when store cards exist) from old links.
 
+Links inside `design.html` may name a section id or a tile's logical key. Following one opens its part and collapsed sections, clears only Locale or Design type when one hides the target, marks the target briefly (without motion under reduced motion), and writes the target as `to=` in the hash, so Back returns and a copied link opens the same place. Bare `#section` links from older books still work.
+
 ## Install details
 
 The no-agent install is one shell command:

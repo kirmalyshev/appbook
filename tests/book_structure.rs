@@ -648,6 +648,178 @@ fn design_parts_kinds_locales_tagged_figures_and_collapse() {
 }
 
 #[test]
+fn jump_links_clear_only_hiding_filter_keep_hash_and_back() {
+    let _guard = test_lock();
+    let dir = mk();
+    fs::copy(
+        dir.path().join("store-frames/de-DE/01-home.jpg"),
+        dir.path().join("store-frames/de-DE/03-de-only.jpg"),
+    )
+    .unwrap();
+    let s = load(&dir.path().join("appbook.yaml"));
+    build(&s, dir.path());
+    let mut br = Browser::launch();
+
+    let page = br.open_book(dir.path(), "design.html");
+    br.rpc(
+        "Emulation.setEmulatedMedia",
+        json!({ "features": [{ "name": "prefers-reduced-motion", "value": "reduce" }] }),
+        Some(&page),
+    );
+    br.pick(&page, "type", "store");
+    let before = br.eval(
+        &page,
+        r##"(() => ({
+      targetVisible: document.getElementById("m-paywall").checkVisibility(),
+      linkHidden: document.querySelector('a[href="#m-paywall"]').hidden,
+      hash: location.hash,
+    }))()"##,
+    );
+    assert_eq!(before["targetVisible"], json!(false));
+    assert_eq!(before["linkHidden"], json!(false));
+    assert!(before["hash"].as_str().unwrap_or("").contains("type=store"));
+    br.eval(
+        &page,
+        r##"document.querySelector('a[href="#m-paywall"]').click()"##,
+    );
+    let jumped = br.eval(
+        &page,
+        r#"(() => ({
+      part: document.querySelector('input[name="part"]:checked').value,
+      loc: document.querySelector('input[name="loc"]:checked').value,
+      type: document.querySelector('input[name="type"]:checked').value,
+      open: document.getElementById("m-paywall").closest("details").open,
+      visible: document.getElementById("m-paywall").checkVisibility(),
+      top: document.getElementById("m-paywall").getBoundingClientRect().top,
+      marked: document.getElementById("m-paywall").classList.contains("jumped"),
+      animation: getComputedStyle(document.getElementById("m-paywall")).animationName,
+      reduced: matchMedia("(prefers-reduced-motion: reduce)").matches,
+      hash: location.hash,
+      to: new URLSearchParams(location.hash.slice(1)).get("to"),
+    }))()"#,
+    );
+    assert_eq!(jumped["part"], json!("mobile"));
+    assert_eq!(jumped["loc"], json!("en"));
+    assert_eq!(jumped["type"], json!("all"));
+    assert_eq!(jumped["open"], json!(true));
+    assert_eq!(jumped["visible"], json!(true));
+    assert_eq!(jumped["marked"], json!(true));
+    assert_eq!(jumped["reduced"], json!(true));
+    assert_eq!(jumped["animation"], json!("none"));
+    assert_eq!(jumped["to"], json!("m-paywall"));
+    assert!(
+        jumped["top"].as_f64().unwrap_or(-1.0) >= 0.0
+            && jumped["top"].as_f64().unwrap_or(1000.0) < 220.0,
+        "jump target is not scrolled near the top: {jumped}"
+    );
+    assert!(
+        jumped["hash"]
+            .as_str()
+            .unwrap_or("")
+            .contains("part=mobile")
+            && jumped["hash"].as_str().unwrap_or("").contains("type=all"),
+        "jump hash missing state: {jumped}"
+    );
+
+    br.eval(&page, "history.back(); true");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let back = br.eval(
+            &page,
+            r#"(() => ({
+          type: document.querySelector('input[name="type"]:checked')?.value,
+          hash: location.hash,
+        }))()"#,
+        );
+        if back["type"] == json!("store")
+            && back["hash"].as_str().unwrap_or("").contains("type=store")
+        {
+            assert!(
+                !back["hash"].as_str().unwrap_or("").contains("to="),
+                "back hash still has a jump target: {back}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Back did not restore the pre-jump filter within 5s: {back}"
+        );
+        sleep(Duration::from_millis(30));
+    }
+
+    let tile_key = "boards/web-home#1280#target";
+    let tile_url = format!(
+        "file://{}#part=mobile&type=live&to=boards%2Fweb-home%231280%23target",
+        dir.path().join("book/design.html").display()
+    );
+    let tile = br.page(&tile_url);
+    let tile_facts = br.eval(
+        &tile,
+        &format!(
+            r#"(() => {{
+          const t = [...document.querySelectorAll("[data-key]")].find((a) => a.dataset.key == {tile_key:?});
+          return {{
+            part: document.querySelector('input[name="part"]:checked').value,
+            loc: document.querySelector('input[name="loc"]:checked').value,
+            type: document.querySelector('input[name="type"]:checked').value,
+            visible: t?.checkVisibility(),
+            marked: t?.classList.contains("jumped"),
+            to: new URLSearchParams(location.hash.slice(1)).get("to"),
+          }};
+        }})()"#,
+        ),
+    );
+    assert_eq!(tile_facts["part"], json!("web"));
+    assert_eq!(tile_facts["loc"], json!("en"));
+    assert_eq!(tile_facts["type"], json!("all"));
+    assert_eq!(tile_facts["visible"], json!(true));
+    assert_eq!(tile_facts["marked"], json!(true));
+    assert_eq!(tile_facts["to"], json!(tile_key));
+
+    let store_url = format!(
+        "file://{}#part=mobile&loc=en&type=all&to=store-03-de-only.jpg",
+        dir.path().join("book/design.html").display()
+    );
+    let store = br.page(&store_url);
+    let store_facts = br.eval(
+        &store,
+        r#"(() => {
+      const t = [...document.querySelectorAll("[data-key]")].find((a) => a.dataset.key === "store-03-de-only.jpg");
+      return {
+        part: document.querySelector('input[name="part"]:checked').value,
+        loc: document.querySelector('input[name="loc"]:checked').value,
+        type: document.querySelector('input[name="type"]:checked').value,
+        visible: t?.checkVisibility(),
+        locale: t?.dataset.l,
+        to: new URLSearchParams(location.hash.slice(1)).get("to"),
+      };
+    })()"#,
+    );
+    assert_eq!(store_facts["part"], json!("store"));
+    assert_eq!(store_facts["loc"], json!("all"));
+    assert_eq!(store_facts["type"], json!("all"));
+    assert_eq!(store_facts["visible"], json!(true));
+    assert_eq!(store_facts["locale"], json!("de"));
+    assert_eq!(store_facts["to"], json!("store-03-de-only.jpg"));
+
+    let legacy = br.page(&format!(
+        "file://{}#m-home",
+        dir.path().join("book/design.html").display()
+    ));
+    let legacy_facts = br.eval(
+        &legacy,
+        r#"(() => ({
+      part: document.querySelector('input[name="part"]:checked').value,
+      visible: document.getElementById("m-home").checkVisibility(),
+      to: new URLSearchParams(location.hash.slice(1)).get("to"),
+    }))()"#,
+    );
+    assert_eq!(legacy_facts["part"], json!("mobile"));
+    assert_eq!(legacy_facts["visible"], json!(true));
+    assert_eq!(legacy_facts["to"], json!("m-home"));
+}
+
+#[test]
 fn design_non_english_locale_uses_variant_and_marks_fallback() {
     let _guard = test_lock();
     let dir = mk();
@@ -815,7 +987,7 @@ fn design_store_frames_in_locale_grids_and_reference_groups_by_area() {
         &page,
         r#"(() => Array.from(document.querySelectorAll(".pa .nav a")).filter((a) => !a.hidden).map((a) => a.textContent))()"#,
     );
-    assert_eq!(visible_nav, json!(["Deutsch"]));
+    assert_eq!(visible_nav, json!(["English", "Deutsch"]));
     let visible_store = br.eval(
         &page,
         r#"(() => ({

@@ -100,7 +100,7 @@ and blank leaves it unanswered. Until one is written, `appbook missing` keeps na
 no search, no failure, and `design.html#part=compare` says so once per section rather than per country. `--refresh` fetches again.
 
 `appbook build <yaml>` writes `book/design.html` (with the Compare part and side panel at `design.html#part=compare`) and a short `book/compare.html` redirect next to appbook.yaml (the folder's own .gitignore
-already lists book/ and store/). Then `appbook thumbs <yaml>` captures every board the design book shows that is
+already lists book/ and store/). Internal links may name a section id or tile key; they open the right part/sections, clear only the filter hiding the target, mark it briefly, and keep the target in `#to=` so Back and copied links work. Then `appbook thumbs <yaml>` captures every board the design book shows that is
 missing or stale, plus every landing URL and competitor `url`, in one Chromium (it installs Chromium itself on first run); run it again
 after a board changes, it renders only what moved. A competitor page that blocks or fails is logged with the competitor
 and URL and skipped without failing the run. Open `design.html` (and `design.html#part=compare`), take screenshots, and show the person; say what is still missing

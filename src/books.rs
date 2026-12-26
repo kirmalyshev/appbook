@@ -5849,8 +5849,6 @@ const DESIGN_SCRIPT: &str = r##"
       b.onclick = () => pane.querySelectorAll("details.c").forEach(d => d.open = v); xa.appendChild(b); }
     pane.prepend(xa);
   }
-  const reveal = id => { const t = id && document.getElementById(id); for (let d = t?.closest("details"); d; d = d.parentElement.closest("details")) d.open = true; level(); t?.scrollIntoView(); };
-  document.addEventListener("click", e => { const a = e.target.closest('a[href^="#"]'); if (a) { e.preventDefault(); reveal(a.hash.slice(1)); } });
   const PART = { pl: "landing", pm: "mobile", pw: "web", pd: "desktop", pa: "store", pc: "compare", pr: "reference" };
   const pick = (n, v) => { const i = document.querySelector('input[name="' + CSS.escape(n) + '"][value="' + CSS.escape(v) + '"]'); if (i) i.checked = true; };
   const val = n => document.querySelector('input[name="' + n + '"]:checked')?.value ?? "all";
@@ -5859,6 +5857,12 @@ const DESIGN_SCRIPT: &str = r##"
   const rowIndex = new Map();
   for (const p of document.querySelectorAll(".pane")) [...p.querySelectorAll(".row")].forEach((r, i) => rowIndex.set(r, i));
   const kinds = a => (a.dataset.kinds || a.dataset.k || "").split(/\s+/).filter(Boolean);
+  const decodeTarget = x => { try { return decodeURIComponent(x); } catch { return x; } };
+  const tileIndex = new Map();
+  for (const a of document.querySelectorAll("[data-key]")) {
+    if (!tileIndex.has(a.dataset.key)) tileIndex.set(a.dataset.key, []);
+    tileIndex.get(a.dataset.key).push(a);
+  }
   const mark = a => {
     a.classList.add("en-fallback");
     if (!a.querySelector(":scope > .fl")) { const chip = document.querySelector('input[name="loc"][value="' + CSS.escape(defLoc) + '"]')?.closest("label")?.textContent.trim(); const fl = document.createElement("span"); fl.className = "fl"; fl.textContent = chip || defLoc.toUpperCase(); a.prepend(fl); }
@@ -5903,7 +5907,11 @@ const DESIGN_SCRIPT: &str = r##"
     }
     for (const b of boxes.filter(b => pane.contains(b))) b.hidden = !((b.matches("[data-k]") && !b.hidden) || b.querySelector("[data-k]:not([hidden])"));
     for (const s of pane.querySelectorAll(".arr")) { const p = s.previousElementSibling, n = s.nextElementSibling; s.hidden = !p || p.hidden || !n || n.hidden; }
-    for (const a of pane.querySelectorAll('.nav a[href^="#"]')) a.hidden = !!document.getElementById(a.hash.slice(1))?.closest("[hidden]");
+    for (const a of pane.querySelectorAll('.nav a[href^="#"]')) {
+      const t = document.getElementById(decodeTarget(a.hash.slice(1)));
+      const scope = t?.closest("details.c") ?? t;
+      a.hidden = !scope || !(scope.matches("[data-key]") || scope.querySelector("[data-key]"));
+    }
     level();
   };
   // rows that stand side by side get one height for title and note, so their pictures start on one line; what is under
@@ -5930,21 +5938,85 @@ const DESIGN_SCRIPT: &str = r##"
   document.addEventListener("toggle", soon, true);
   document.addEventListener("load", soon, true);
   document.fonts?.ready.then(soon);
-  const fromHash = () => {
-    const h = location.hash.slice(1);
-    if (!h) { pick("loc", defLoc); pick("type", "all"); pick("part", document.querySelector('input[name="part"]')?.value ?? "mobile"); }
-    else if (h.includes("=")) new URLSearchParams(h).forEach((v, n) => pick(n, v));
-    else { const p = document.getElementById(h)?.closest(".pane"); if (p) pick("part", PART[[...p.classList].find(c => PART[c])]); }
-    apply();
-    if (h && !h.includes("=")) { if (document.getElementById(h)?.closest("[hidden]")) { pick("loc", "all"); pick("type", "all"); apply(); } reveal(h); }
-  };
-  document.querySelector(".fb").addEventListener("change", () => {
-    apply();
-    const p = new URLSearchParams(location.hash.includes("=") ? location.hash.slice(1) : "");
+  const hashParams = () => new URLSearchParams(location.hash.includes("=") ? location.hash.slice(1) : "");
+  const writeHash = (target, push) => {
+    const p = hashParams();
     p.set("loc", val("loc"));
     p.set("type", val("type"));
     p.set("part", val("part"));
-    history.replaceState(null, "", "#" + p.toString().replace(/%2C/g, ","));
+    if (target) p.set("to", target); else p.delete("to");
+    const next = "#" + p.toString().replace(/%2C/g, ",");
+    if (location.hash === next) return;
+    history[push ? "pushState" : "replaceState"](null, "", next);
+  };
+  const targets = raw => {
+    const byId = raw && document.getElementById(raw);
+    if (byId) return [byId];
+    return (raw && tileIndex.get(raw)) || [];
+  };
+  const openDetails = t => { for (let d = t?.closest("details"); d; d = d.parentElement.closest("details")) d.open = true; };
+  const shown = xs => xs.find(t => t.checkVisibility());
+  const openPart = t => {
+    const pane = t?.closest(".pane");
+    const cls = pane && [...pane.classList].find(c => PART[c]);
+    if (cls) pick("part", PART[cls]);
+  };
+  let flashAt, flashTimer;
+  const flash = t => {
+    flashAt?.classList.remove("jumped");
+    clearTimeout(flashTimer);
+    flashAt = t;
+    t.classList.add("jumped");
+    flashTimer = setTimeout(() => { t.classList.remove("jumped"); if (flashAt === t) flashAt = null; }, 1800);
+  };
+  const clearHiddenBy = xs => {
+    if (shown(xs)) return;
+    const startLoc = val("loc"), startType = val("type");
+    const attempt = (loc, type) => {
+      pick("loc", loc);
+      pick("type", type);
+      apply();
+      return shown(xs);
+    };
+    if (startLoc !== "all" && attempt("all", startType)) return;
+    if (startType !== "all" && attempt(startLoc, "all")) return;
+    if (startLoc !== "all" && startType !== "all" && attempt("all", "all")) return;
+    attempt(startLoc, startType);
+  };
+  const jump = raw => {
+    const xs = targets(raw);
+    if (!xs.length) return false;
+    openPart(xs[0]);
+    apply();
+    for (const t of xs) openDetails(t);
+    clearHiddenBy(xs);
+    for (const t of xs) openDetails(t);
+    level();
+    const target = shown(xs) || xs[0];
+    target.scrollIntoView({ block: "start" });
+    flash(target);
+    return true;
+  };
+  document.addEventListener("click", e => {
+    const a = e.target.closest('a[href^="#"]');
+    if (!a) return;
+    const raw = decodeTarget(a.hash.slice(1));
+    if (!raw || raw.includes("=")) return;
+    e.preventDefault();
+    if (jump(raw)) writeHash(raw, true);
+  });
+  const fromHash = () => {
+    const h = location.hash.slice(1);
+    let target = null;
+    if (!h) { pick("loc", defLoc); pick("type", "all"); pick("part", document.querySelector('input[name="part"]')?.value ?? "mobile"); }
+    else if (h.includes("=")) { const p = new URLSearchParams(h); p.forEach((v, n) => pick(n, v)); target = p.get("to"); }
+    else target = decodeTarget(h);
+    apply();
+    if (target && jump(target)) writeHash(target, false);
+  };
+  document.querySelector(".fb").addEventListener("change", () => {
+    apply();
+    writeHash(null, false);
   });
   let t; addEventListener("error", e => { clearTimeout(t); t = setTimeout(apply, 50); }, true);
   addEventListener("hashchange", fromHash);
@@ -5964,7 +6036,7 @@ input[type=radio]{position:absolute;opacity:0}.fb{position:sticky;top:0;z-index:
 .tl{margin-top:4px;font-size:11px;line-height:1.4;color:var(--muted);max-width:min(448px,42vw)}.b .tl{max-width:calc(390px*var(--s))}h3.rs{font-size:17px;margin:26px 0 0}h4.sub,.row h4{font-size:13px;margin:16px 0 0;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}.pr .s.n .sh{width:150px;max-height:325px}.pr .s.w .sh{width:340px;max-height:260px}.pr .s.w figcaption{max-width:340px}.lv .tn{position:relative;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.lv,.lv .tn{max-width:100%}.lv .tn img[width]{width:100%;height:auto}.lv .tn a{position:absolute;inset:0}.lv figcaption a{color:var(--accent)}figcaption{margin-top:6px;font-size:12px;color:var(--muted);max-width:calc(390px*var(--s))}
 .s .sh{border-radius:12px;border:1px solid var(--hair);overflow:hidden;background:#fff}.s.n .sh{width:200px;max-height:440px;overflow-y:auto}.s.w .sh{width:min(560px,100%);max-height:380px;overflow-y:auto}.s img{display:block;width:100%}.s figcaption{max-width:min(560px,100%)}.s.n figcaption{max-width:200px}.s span{color:var(--muted)}
 bdi{unicode-bidi:isolate}.note{color:var(--muted)}.asf{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px;margin-top:8px}.asf img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc{display:grid;grid-template-columns:61fr 39fr;gap:12px;align-items:start;margin-top:12px}.asc img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc figcaption{max-width:none}@media (max-width:900px){.asc{grid-template-columns:1fr}.asf{grid-template-columns:repeat(3,minmax(0,1fr))}}.prow{width:100%}.prow .fs{flex-wrap:nowrap;align-items:center;overflow-x:auto;padding:2px 2px 8px}.prow .fs>*{flex:none}.pair.w .sh{width:min(440px,40vw);max-width:100%;max-height:280px}.pair.n .sh{width:180px;max-height:390px}.sh.none{display:flex;align-items:center;justify-content:center;height:180px;color:var(--muted);font-size:13px;background:var(--surface)}.arr{font-size:22px;color:var(--muted)}.wb .tn{position:relative;width:min(448px,42vw);max-width:100%;aspect-ratio:1280/800;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.wb .tn img{transform:scale(.35);transform-origin:0 0}.wb .tn a{position:absolute;inset:0}.wb .tn img.ph{position:absolute;left:50%;margin-left:-195px;transform:scale(.33);transform-origin:50% 0}@media (max-width:900px){.prow .fs{flex-wrap:wrap}}
-details.c>summary{list-style:none;cursor:pointer;display:flex;align-items:baseline;gap:8px}details.c>summary::-webkit-details-marker{display:none}details.c>summary::before{content:"";width:7px;height:7px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:translateY(-2px) rotate(-45deg);transition:transform .15s;flex:none;align-self:center}details.c[open]>summary::before{transform:translateY(-3px) rotate(45deg)}details.c>summary>*{margin-bottom:0}details.c>summary>h3,details.c>summary>h4.sub{margin:0}details.c.l2{margin-top:22px}details.c.l3{margin-top:14px}details.c.l1>summary{border-top:1px solid var(--hair);margin-top:40px;padding-top:8px}details.c.l1>summary>h2.g{border-top:0;margin:0;padding:0}.xa{display:flex;gap:8px;margin:14px 0 0}.xa button{font:600 12px/1 system-ui,sans-serif;color:var(--muted);background:var(--surface);border:1px solid var(--hair);border-radius:8px;padding:7px 10px;cursor:pointer}@media (prefers-reduced-motion:reduce){details.c>summary::before{transition:none}}
+details.c>summary{list-style:none;cursor:pointer;display:flex;align-items:baseline;gap:8px}details.c>summary::-webkit-details-marker{display:none}details.c>summary::before{content:"";width:7px;height:7px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:translateY(-2px) rotate(-45deg);transition:transform .15s;flex:none;align-self:center}details.c[open]>summary::before{transform:translateY(-3px) rotate(45deg)}details.c>summary>*{margin-bottom:0}details.c>summary>h3,details.c>summary>h4.sub{margin:0}details.c.l2{margin-top:22px}details.c.l3{margin-top:14px}details.c.l1>summary{border-top:1px solid var(--hair);margin-top:40px;padding-top:8px}details.c.l1>summary>h2.g{border-top:0;margin:0;padding:0}.xa{display:flex;gap:8px;margin:14px 0 0}.xa button{font:600 12px/1 system-ui,sans-serif;color:var(--muted);background:var(--surface);border:1px solid var(--hair);border-radius:8px;padding:7px 10px;cursor:pointer}.jumped{outline:2px solid var(--accent);outline-offset:3px;animation:jumpmark 1.8s ease-out}@keyframes jumpmark{0%,70%{outline-color:var(--accent)}100%{outline-color:transparent}}@media (prefers-reduced-motion:reduce){details.c>summary::before{transition:none}.jumped{animation:none}}
 "##;
 
 fn design_css(s: &Spec) -> String {
