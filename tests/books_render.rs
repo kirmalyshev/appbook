@@ -1633,7 +1633,7 @@ fn store_sets_map_languages_to_countries_and_name_fallback_in_title() {
     let s_gb = find(&dup_shared, "store-en-gb");
     assert_eq!(s_en["cc"], serde_json::json!("us"));
     assert_eq!(s_gb["cc"], serde_json::json!("gb"));
-    assert_eq!(s_en["label"], serde_json::json!("Store · English (EN)"));
+    assert_eq!(s_en["label"], serde_json::json!("Store · English"));
     assert_eq!(s_gb["label"], serde_json::json!("Store · English (UK)"));
     assert_ne!(s_en["label"], s_gb["label"]);
 

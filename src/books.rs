@@ -858,20 +858,21 @@ fn locale_base(tag: &str) -> &str {
     tag.split('-').next().unwrap_or(tag)
 }
 
-/// The declared locale a token names. Exact spelling wins; otherwise a bare language and
-/// its regional form name one another (`de` is `de-DE`, and `de-DE` is `de`).
+/// The declared locale a token names. Exact spelling wins; a bare language and its regional
+/// form name one another (`de` is `de-DE`, and `de-DE` is `de`), while two regions do not.
 fn match_locale_token(token: &str, locales: &[String]) -> Option<String> {
     let token = norm_locale(token);
-    locales
-        .iter()
-        .find(|l| norm_locale(l) == token)
-        .cloned()
-        .or_else(|| {
-            locales
-                .iter()
-                .find(|l| locale_base(&norm_locale(l)) == locale_base(&token))
-                .cloned()
-        })
+    if let Some(exact) = locales.iter().find(|l| norm_locale(l) == token) {
+        return Some(exact.clone());
+    }
+    let base = locale_base(&token);
+    if !token.contains('-') {
+        return locales
+            .iter()
+            .find(|l| locale_base(&norm_locale(l)) == base)
+            .cloned();
+    }
+    locales.iter().find(|l| norm_locale(l) == base).cloned()
 }
 
 fn locale_piece(piece: &str, first: bool) -> bool {
@@ -884,8 +885,8 @@ fn locale_piece(piece: &str, first: bool) -> bool {
     }
 }
 
-/// The locale-looking beginning of a capture stem, before the board name it belongs to.
-fn leading_locale_token(stem: &str) -> Option<(String, usize)> {
+/// The declared beginning of a capture stem, before the board name it belongs to.
+fn leading_locale_token(stem: &str, locales: &[String]) -> Option<(String, usize)> {
     let parts: Vec<&str> = stem.split(['-', '_']).filter(|p| !p.is_empty()).collect();
     if parts.len() < 2 {
         return None;
@@ -897,15 +898,17 @@ fn leading_locale_token(stem: &str) -> Option<(String, usize)> {
         let piece = &parts[..len];
         if locale_piece(piece[0], true) && piece[1..].iter().all(|p| locale_piece(p, false)) {
             let token = piece.join("-");
-            let used = token.len() + 1;
-            return Some((token, used));
+            if match_locale_token(&token, locales).is_some() {
+                let used = token.len() + 1;
+                return Some((token, used));
+            }
         }
     }
     None
 }
 
-/// The locale-looking ending of a file stem, when it is a suffix of a longer name.
-fn trailing_locale_token(stem: &str) -> Option<String> {
+/// The declared ending of a file stem, when it is a suffix of a longer name.
+fn trailing_locale_token(stem: &str, locales: &[String]) -> Option<String> {
     let parts: Vec<&str> = stem.split(['-', '_']).filter(|p| !p.is_empty()).collect();
     if parts.len() < 2 {
         return None;
@@ -916,7 +919,10 @@ fn trailing_locale_token(stem: &str) -> Option<String> {
         }
         let piece = &parts[parts.len() - len..];
         if locale_piece(piece[0], true) && piece[1..].iter().all(|p| locale_piece(p, false)) {
-            return Some(piece.join("-"));
+            let token = piece.join("-");
+            if match_locale_token(&token, locales).is_some() {
+                return Some(token);
+            }
         }
     }
     None
@@ -924,7 +930,7 @@ fn trailing_locale_token(stem: &str) -> Option<String> {
 
 fn locale_suffix(file: &Path, locales: &[String]) -> Option<(String, usize)> {
     let stem = strip_width(file);
-    let token = trailing_locale_token(&stem)?;
+    let token = trailing_locale_token(&stem, locales)?;
     let locale = match_locale_token(&token, locales)?;
     Some((locale, token.len() + 1))
 }
@@ -970,14 +976,29 @@ fn path_locale(ctx: &BuildCache, dir: &Path, file: &Path, locales: &[String]) ->
         .or_else(|| locales.first().cloned())
 }
 
-fn logical_key(ctx: &BuildCache, dir: &Path, file: &Path, locales: &[String]) -> String {
+fn logical_key_width(
+    ctx: &BuildCache,
+    dir: &Path,
+    file: &Path,
+    locales: &[String],
+    keep_width: bool,
+) -> String {
     let mut key = ctx.rel(dir, file).replace('\\', "/");
     if let Some(pos) = key.rfind('.') {
         key.truncate(pos);
     }
+    let width_len = SIZE_SUFFIX_RE.find(&key).map_or(0, |m| m.len());
+    if !keep_width {
+        key.truncate(key.len() - width_len);
+    }
     let language = path_language(ctx, dir, file, locales);
     if language.suffix_len > 0 {
-        key.truncate(key.len().saturating_sub(language.suffix_len));
+        if keep_width && width_len > 0 {
+            let end = key.len() - width_len;
+            key.replace_range(end.saturating_sub(language.suffix_len)..end, "");
+        } else {
+            key.truncate(key.len().saturating_sub(language.suffix_len));
+        }
     } else if let Some(folder) = language.folder {
         let mut parts: Vec<&str> = key.split('/').collect();
         if folder + 1 < parts.len() {
@@ -988,25 +1009,14 @@ fn logical_key(ctx: &BuildCache, dir: &Path, file: &Path, locales: &[String]) ->
     key
 }
 
+fn logical_key(ctx: &BuildCache, dir: &Path, file: &Path, locales: &[String]) -> String {
+    logical_key_width(ctx, dir, file, locales, true)
+}
+
 /// The screen identity of a capture: its width is noise, while the shared language rule
 /// removes the same suffix or language folder as it does for a board.
 fn capture_logical_key(ctx: &BuildCache, dir: &Path, file: &Path, locales: &[String]) -> String {
-    let mut key = ctx.rel(dir, file).replace('\\', "/");
-    if let Some(pos) = key.rfind('.') {
-        key.truncate(pos);
-    }
-    key = SIZE_SUFFIX_RE.replace(&key, "").to_string();
-    let language = path_language(ctx, dir, file, locales);
-    if language.suffix_len > 0 {
-        key.truncate(key.len().saturating_sub(language.suffix_len));
-    } else if let Some(folder) = language.folder {
-        let mut parts: Vec<&str> = key.split('/').collect();
-        if folder + 1 < parts.len() {
-            parts.remove(folder);
-            key = parts.join("/");
-        }
-    }
-    key
+    logical_key_width(ctx, dir, file, locales, false)
 }
 
 fn phone_board_file(ctx: &BuildCache, dir: &Path, file: &Path) -> bool {
@@ -3554,6 +3564,8 @@ struct Names {
     dir: PathBuf,
     locales: Vec<String>,
     boards: HashMap<String, Vec<BoardEntry>>,
+    board_names: HashSet<String>,
+    board_rest_names: HashSet<String>,
 }
 
 impl Names {
@@ -3562,6 +3574,8 @@ impl Names {
             dir: dir.to_path_buf(),
             locales: string_list(get(s, "market.locales")),
             boards: HashMap::new(),
+            board_names: HashSet::new(),
+            board_rest_names: HashSet::new(),
         };
         for b in boards_with_ctx(ctx, s, dir) {
             let at = names.folders(ctx, &b.file);
@@ -3572,7 +3586,19 @@ impl Names {
                 .next()
                 .unwrap_or(&logical)
                 .to_lowercase();
-            let known = names.boards.entry(norm_stem(&b.file)).or_default();
+            let raw_stem = norm_stem(&b.file);
+            names.board_names.insert(raw_stem.clone());
+            names.board_rest_names.insert(raw_stem.clone());
+            let widthless = strip_width(&b.file);
+            names.board_names.insert(widthless.clone());
+            names.board_rest_names.insert(widthless);
+            if let Some(file_name) = b.file.file_name().and_then(|x| x.to_str()) {
+                let file_name = file_name.to_lowercase();
+                names.board_names.insert(file_name.clone());
+                names.board_rest_names.insert(file_name);
+            }
+            names.board_rest_names.insert(logical_stem.clone());
+            let known = names.boards.entry(raw_stem).or_default();
             known.push((at, b.file, b.w, language, logical_stem));
         }
         Rc::new(names)
@@ -3629,8 +3655,8 @@ impl Captures {
     fn new(ctx: &BuildCache, files: Vec<PathBuf>, names: &Rc<Names>) -> Self {
         let mut by_name = CaptureMap::new();
         for f in files {
+            let (probe, logical) = capture_probe_for_boards(&f, &names.locales, &**names);
             let name = if let Some(w) = file_width(&f) {
-                let logical = capture_probe(&f, &names.locales).1;
                 format!("{logical}-{w}.jpg")
             } else {
                 f.file_name()
@@ -3638,7 +3664,8 @@ impl Captures {
                     .to_string_lossy()
                     .to_string()
             };
-            let language = capture_language(ctx, &names.dir, &f, &names.locales)
+            let language = path_language(ctx, &names.dir, &probe, &names.locales)
+                .locale
                 .or_else(|| names.locales.first().cloned());
             let entry = by_name
                 .entry(language.clone())
@@ -3839,19 +3866,20 @@ struct CaptureIdx {
     loc: Option<String>,
 }
 
-/// A capture in the shape the shared path-language rule reads: its legacy `<locale>-<board>`
-/// spelling becomes the canonical `<board>-<locale>` suffix for detection only.
-fn capture_probe(file: &Path, locales: &[String]) -> (PathBuf, String) {
+fn capture_probe_rule(
+    file: &Path,
+    locales: &[String],
+    legacy_prefix: impl Fn(&str, &str) -> bool,
+) -> (PathBuf, String) {
     let stripped = strip_width(file);
     if let Some((_, suffix_len)) = locale_suffix(file, locales) {
         let mut name = stripped.clone();
         name.truncate(name.len().saturating_sub(suffix_len));
         return (file.to_path_buf(), name);
     }
-    let prefixed = leading_locale_token(&stripped).and_then(|(raw, used)| {
-        match_locale_token(&raw, locales).map(|_| (raw, stripped[used..].to_string()))
-    });
-    if let Some((raw, rest)) = prefixed {
+    let prefixed = leading_locale_token(&stripped, locales)
+        .map(|(raw, used)| (raw, stripped[used..].to_string()));
+    if let Some((raw, rest)) = prefixed.filter(|(_, rest)| legacy_prefix(&stripped, rest)) {
         let mut probe = file.to_path_buf();
         let ext = file
             .extension()
@@ -3865,13 +3893,28 @@ fn capture_probe(file: &Path, locales: &[String]) -> (PathBuf, String) {
     }
 }
 
-fn capture_language(
+/// A capture in the shape the shared path-language rule reads: its legacy `<locale>-<board>`
+/// spelling becomes the canonical `<board>-<locale>` suffix for detection only.
+fn capture_probe(file: &Path, locales: &[String]) -> (PathBuf, String) {
+    capture_probe_rule(file, locales, |_, _| true)
+}
+
+/// A board capture's exact board name wins; the legacy prefix reads as a locale only when it
+/// leaves the name of a real board and does not take one itself.
+fn capture_probe_for_boards(file: &Path, locales: &[String], names: &Names) -> (PathBuf, String) {
+    capture_probe_rule(file, locales, |full, rest| {
+        !names.board_names.contains(full) && names.board_rest_names.contains(rest)
+    })
+}
+
+fn capture_language_for_boards(
     ctx: &BuildCache,
     dir: &Path,
     file: &Path,
     locales: &[String],
+    names: &Names,
 ) -> Option<String> {
-    let (probe, _) = capture_probe(file, locales);
+    let (probe, _) = capture_probe_for_boards(file, locales, names);
     path_language(ctx, dir, &probe, locales).locale
 }
 
@@ -3880,12 +3923,13 @@ fn capture_index(
     dir: &Path,
     files: &[PathBuf],
     locales: &[String],
+    names: &Names,
 ) -> Vec<CaptureIdx> {
     files
         .iter()
         .map(|f| {
-            let (_, n) = capture_probe(f, locales);
-            let loc = capture_language(ctx, dir, f, locales);
+            let (probe, n) = capture_probe_for_boards(f, locales, names);
+            let loc = path_language(ctx, dir, &probe, locales).locale;
             CaptureIdx {
                 f: f.clone(),
                 n,
@@ -4161,15 +4205,15 @@ fn section_boards(
         };
         let now = if let Some(sc_now) = sc.get(yaml_key("now")) {
             let now_files = ctx.scan_files(dir, Some(sc_now), true);
-            Rc::new(capture_index(ctx, dir, &now_files, &locales))
+            Rc::new(capture_index(ctx, dir, &now_files, &locales, &**names))
         } else if !ctx.remember {
             let now_files = ctx.scan_files(dir, book.get(yaml_key("now")), true);
-            Rc::new(capture_index(ctx, dir, &now_files, &locales))
+            Rc::new(capture_index(ctx, dir, &now_files, &locales, &**names))
         } else {
             default_now
                 .get_or_insert_with(|| {
                     let now_files = ctx.scan_files(dir, book.get(yaml_key("now")), true);
-                    Rc::new(capture_index(ctx, dir, &now_files, &locales))
+                    Rc::new(capture_index(ctx, dir, &now_files, &locales, &**names))
                 })
                 .clone()
         };
@@ -4808,7 +4852,7 @@ fn web_map_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, web: &Mappin
                             candidates
                                 .into_iter()
                                 .find(|f| {
-                                    capture_language(ctx, dir, f, &locales)
+                                    capture_language_for_boards(ctx, dir, f, &locales, &*names)
                                         .unwrap_or_else(|| dflt.clone())
                                         == target_locale
                                 })
@@ -4819,7 +4863,7 @@ fn web_map_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, web: &Mappin
                     };
                     let nf_locale = nf
                         .as_ref()
-                        .and_then(|f| capture_language(ctx, dir, f, &locales))
+                        .and_then(|f| capture_language_for_boards(ctx, dir, f, &locales, &*names))
                         .unwrap_or_else(|| dflt.clone());
                     let own_now = if target_exists && nf_locale == target_locale {
                         nf.as_deref()
@@ -4939,7 +4983,7 @@ fn locale_label(loc: &str, declared: &[String]) -> String {
         .iter()
         .filter(|x| locale_base(&norm_locale(x)) == base)
         .count();
-    if same_language > 1 {
+    if same_language > 1 && norm != base {
         let disambiguator = locale_region_display(&norm).unwrap_or_else(|| norm.to_uppercase());
         return format!("{name} ({disambiguator})");
     }
@@ -5259,8 +5303,7 @@ fn store_part(
                     .iter()
                     .map(|tile| store_frame_tile(ctx, out, tile, loc, &plain_name, kind))
                     .join("");
-                let cls = if kind == "large" { "asl" } else { "asf" };
-                secs.push_str(&format!("<div class=\"{cls}\">{tiles_html}</div>"));
+                secs.push_str(&format!("<div class=\"asf\">{tiles_html}</div>"));
             }
         }
         secs.push_str("</div>");
@@ -5534,7 +5577,7 @@ input[type=radio]{position:absolute;opacity:0}.fb{position:sticky;top:0;z-index:
 .b .tn{position:relative;width:calc(390px*var(--s));height:calc(844px*var(--s));overflow:hidden;border-radius:14px;border:1px solid var(--hair);background:#fff}.tn img{display:block;max-width:none;position:relative}.tn:has(> img) .nc{visibility:hidden}.tn .nc{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:10px;font-size:12px;color:var(--muted);background:var(--surface)}.b .tn img{transform:scale(var(--s));transform-origin:0 0}.b .tn a{position:absolute;inset:0}.tn a.cap{position:absolute;inset:0;z-index:1;background:#fff}.tn a.cap img{width:100%;height:100%;object-fit:cover;object-position:top;transform:none;margin:0;left:0}.tn a.cap.fit img{object-fit:contain;background:var(--surface)}figure.c:not(:has(a.cap)) figcaption b::after{content:" · board"}.b .tn:hover{outline:2px solid var(--accent)}
 .tl{margin-top:4px;font-size:11px;line-height:1.4;color:var(--muted);max-width:min(448px,42vw)}.b .tl{max-width:calc(390px*var(--s))}h3.rs{font-size:17px;margin:26px 0 0}h4.sub,.row h4{font-size:13px;margin:16px 0 0;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}.pr .s.n .sh{width:150px;max-height:325px}.pr .s.w .sh{width:340px;max-height:260px}.pr .s.w figcaption{max-width:340px}.lv .tn{position:relative;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.lv,.lv .tn{max-width:100%}.lv .tn img[width]{width:100%;height:auto}.lv .tn a{position:absolute;inset:0}.lv figcaption a{color:var(--accent)}figcaption{margin-top:6px;font-size:12px;color:var(--muted);max-width:calc(390px*var(--s))}
 .s .sh{border-radius:12px;border:1px solid var(--hair);overflow:hidden;background:#fff}.s.n .sh{width:200px;max-height:440px;overflow-y:auto}.s.w .sh{width:min(560px,100%);max-height:380px;overflow-y:auto}.s img{display:block;width:100%}.s figcaption{max-width:min(560px,100%)}.s.n figcaption{max-width:200px}.s span{color:var(--muted)}
-bdi{unicode-bidi:isolate}.note{color:var(--muted)}.asf{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px}.asf img,.asl img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asl{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}.asc{display:grid;grid-template-columns:61fr 39fr;gap:12px;align-items:start;margin-top:12px}.asc img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc figcaption{max-width:none}@media (max-width:900px){.asc{grid-template-columns:1fr}.asf,.asl{grid-template-columns:repeat(3,minmax(0,1fr))}}.prow{width:100%}.prow .fs{flex-wrap:nowrap;align-items:center;overflow-x:auto;padding:2px 2px 8px}.prow .fs>*{flex:none}.pair.w .sh{width:min(440px,40vw);max-width:100%;max-height:280px}.pair.n .sh{width:180px;max-height:390px}.sh.none{display:flex;align-items:center;justify-content:center;height:180px;color:var(--muted);font-size:13px;background:var(--surface)}.arr{font-size:22px;color:var(--muted)}.wb .tn{position:relative;width:min(448px,42vw);max-width:100%;aspect-ratio:1280/800;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.wb .tn img{transform:scale(.35);transform-origin:0 0}.wb .tn a{position:absolute;inset:0}.wb .tn img.ph{position:absolute;left:50%;margin-left:-195px;transform:scale(.33);transform-origin:50% 0}@media (max-width:900px){.prow .fs{flex-wrap:wrap}}
+bdi{unicode-bidi:isolate}.note{color:var(--muted)}.asf{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px;margin-top:8px}.asf img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc{display:grid;grid-template-columns:61fr 39fr;gap:12px;align-items:start;margin-top:12px}.asc img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc figcaption{max-width:none}@media (max-width:900px){.asc{grid-template-columns:1fr}.asf{grid-template-columns:repeat(3,minmax(0,1fr))}}.prow{width:100%}.prow .fs{flex-wrap:nowrap;align-items:center;overflow-x:auto;padding:2px 2px 8px}.prow .fs>*{flex:none}.pair.w .sh{width:min(440px,40vw);max-width:100%;max-height:280px}.pair.n .sh{width:180px;max-height:390px}.sh.none{display:flex;align-items:center;justify-content:center;height:180px;color:var(--muted);font-size:13px;background:var(--surface)}.arr{font-size:22px;color:var(--muted)}.wb .tn{position:relative;width:min(448px,42vw);max-width:100%;aspect-ratio:1280/800;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.wb .tn img{transform:scale(.35);transform-origin:0 0}.wb .tn a{position:absolute;inset:0}.wb .tn img.ph{position:absolute;left:50%;margin-left:-195px;transform:scale(.33);transform-origin:50% 0}@media (max-width:900px){.prow .fs{flex-wrap:wrap}}
 details.c>summary{list-style:none;cursor:pointer;display:flex;align-items:baseline;gap:8px}details.c>summary::-webkit-details-marker{display:none}details.c>summary::before{content:"";width:7px;height:7px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:translateY(-2px) rotate(-45deg);transition:transform .15s;flex:none;align-self:center}details.c[open]>summary::before{transform:translateY(-3px) rotate(45deg)}details.c>summary>*{margin-bottom:0}details.c>summary>h3,details.c>summary>h4.sub{margin:0}details.c.l2{margin-top:22px}details.c.l3{margin-top:14px}details.c.l1>summary{border-top:1px solid var(--hair);margin-top:40px;padding-top:8px}details.c.l1>summary>h2.g{border-top:0;margin:0;padding:0}.xa{display:flex;gap:8px;margin:14px 0 0}.xa button{font:600 12px/1 system-ui,sans-serif;color:var(--muted);background:var(--surface);border:1px solid var(--hair);border-radius:8px;padding:7px 10px;cursor:pointer}@media (prefers-reduced-motion:reduce){details.c>summary::before{transition:none}}
 "##;
 
@@ -6067,13 +6110,29 @@ parts:
         let root = tmp.path();
         html_board(&root.join("boards/paywall.html"));
         html_board(&root.join("boards/paywall-de.html"));
+        write(&root.join("shots/paywall-390.jpg"), "en");
+        write(&root.join("shots/paywall-de-390.jpg"), "de");
         let spec: Spec = serde_norway::from_str(
-            "market:\n  locales: [en, de]\nparts:\n  mobile:\n    sections:\n      - section: Main\n        boards: boards/*.html\n",
+            "market:\n  locales: [en, de]\nparts:\n  mobile:\n    shots: shots\n    sections:\n      - section: Main\n        boards: boards/*.html\n",
         )
         .unwrap();
-        let d = design_book_with_cache(&spec, root, &BuildCache::new());
+        let ctx = BuildCache::new();
+        let d = design_book_with_cache(&spec, root, &ctx);
         assert_eq!(d.matches("<div class=\"row\">").count(), 1);
         assert_eq!(d.matches("data-key=\"boards/paywall\"").count(), 2);
+        let names = Names::new(&ctx, &spec, root);
+        let files = scan_files(root, Some(&Value::String("shots".into())), true);
+        let caps = Captures::new(&ctx, files, &names);
+        let english = root.join("shots/paywall-390.jpg");
+        let german = root.join("shots/paywall-de-390.jpg");
+        assert_eq!(
+            caps.of(&ctx, &root.join("boards/paywall.html"), 390),
+            Some(english.as_path())
+        );
+        assert_eq!(
+            caps.of(&ctx, &root.join("boards/paywall-de.html"), 390),
+            Some(german.as_path())
+        );
     }
 
     #[test]
@@ -6135,6 +6194,128 @@ parts:
                 "{capture_name} did not fit the German board"
             );
         }
+    }
+
+    #[test]
+    fn locale_endings_after_short_words_group_rows_and_fit_captures() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for name in [
+            "paywall-pro.html",
+            "paywall-pro-de.html",
+            "log-in.html",
+            "log-in-de.html",
+            "at-home.html",
+            "at-home-de.html",
+        ] {
+            html_board(&root.join("boards").join(name));
+        }
+        write(&root.join("shots/paywall-pro-de-390.jpg"), "de");
+        write(&root.join("shots/de-at-home-390.jpg"), "de");
+        let spec: Spec = serde_norway::from_str(
+            "market:\n  locales: [en, de-DE]\nparts:\n  mobile:\n    shots: shots\n    sections:\n      - section: Main\n        boards: boards/*.html\n",
+        )
+        .unwrap();
+        let ctx = BuildCache::new();
+        let d = design_book_with_cache(&spec, root, &ctx);
+        for key in ["boards/paywall-pro", "boards/log-in", "boards/at-home"] {
+            let needle = format!("data-key=\"{key}\"");
+            assert_eq!(d.matches(needle.as_str()).count(), 2, "{key}");
+            let suffixed = format!("data-key=\"{key}-de\"");
+            assert!(!d.contains(suffixed.as_str()), "{key}-de");
+        }
+        let names = Names::new(&ctx, &spec, root);
+        let files = scan_files(root, Some(&Value::String("shots".into())), true);
+        let caps = Captures::new(&ctx, files, &names);
+        for (board, capture) in [
+            ("boards/paywall-pro-de.html", "shots/paywall-pro-de-390.jpg"),
+            ("boards/at-home-de.html", "shots/de-at-home-390.jpg"),
+        ] {
+            let capture = root.join(capture);
+            assert_eq!(
+                caps.of(&ctx, &root.join(board), 390),
+                Some(capture.as_path()),
+                "{capture:?} did not fit {board}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_exact_board_name_wins_over_a_locale_looking_capture_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        html_board(&root.join("boards/no-results.html"));
+        html_board(&root.join("boards/no/results.html"));
+        write(&root.join("shots/no-results-390.jpg"), "capture");
+        let spec: Spec = serde_norway::from_str(
+            "market:\n  locales: [en, no]\nparts:\n  mobile:\n    shots: shots\n    sections:\n      - section: Main\n        boards: [boards/no-results.html, boards/no/results.html]\n",
+        )
+        .unwrap();
+        let ctx = BuildCache::new();
+        let names = Names::new(&ctx, &spec, root);
+        let files = scan_files(root, Some(&Value::String("shots".into())), true);
+        let caps = Captures::new(&ctx, files, &names);
+        let capture = root.join("shots/no-results-390.jpg");
+        assert_eq!(
+            caps.of(&ctx, &root.join("boards/no-results.html"), 390),
+            Some(capture.as_path())
+        );
+        assert_eq!(
+            caps.of(&ctx, &root.join("boards/no/results.html"), 390),
+            None
+        );
+    }
+
+    #[test]
+    fn another_region_is_not_the_declared_regional_locale() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let ctx = BuildCache::new();
+        let locales = vec!["en".to_string(), "pt-PT".to_string()];
+        let brazilian = root.join("boards/pt-BR/plan.html");
+        html_board(&brazilian);
+        assert_eq!(path_language(&ctx, root, &brazilian, &locales).locale, None);
+        assert_eq!(
+            logical_key(&ctx, root, &brazilian, &locales),
+            "boards/pt-BR/plan"
+        );
+        assert_eq!(
+            match_locale_token("pt", &locales),
+            Some("pt-PT".to_string())
+        );
+        assert_eq!(match_locale_token("pt-BR", &locales), None);
+        let zh_hans_only = vec!["zh-Hans".to_string()];
+        assert_eq!(match_locale_token("zh-TW", &zh_hans_only), None);
+        assert_eq!(
+            match_locale_token("zh", &zh_hans_only),
+            Some("zh-Hans".to_string())
+        );
+        let en_gb_only = vec!["en-GB".to_string()];
+        assert_eq!(match_locale_token("en-US", &en_gb_only), None);
+    }
+
+    #[test]
+    fn width_and_locale_suffixes_share_one_logical_key_rule() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let ctx = BuildCache::new();
+        let locales = vec!["en".to_string(), "de".to_string()];
+        let german = root.join("boards/home-de-390.html");
+        let plain = root.join("boards/home-390.html");
+        html_board(&german);
+        html_board(&plain);
+        assert_eq!(
+            logical_key(&ctx, root, &german, &locales),
+            logical_key(&ctx, root, &plain, &locales)
+        );
+        assert_eq!(
+            logical_key(&ctx, root, &german, &locales),
+            "boards/home-390"
+        );
+        assert_eq!(
+            capture_logical_key(&ctx, root, &root.join("shots/home-de-390.jpg"), &locales),
+            "shots/home"
+        );
     }
 
     #[test]
@@ -6226,6 +6407,7 @@ parts:
         let d = design_book_with_cache(&spec, root, &BuildCache::new());
         assert!(d.contains("<h4 class=\"sub\">Phone frames</h4>"));
         assert!(d.contains("<h4 class=\"sub\">Large phone frames</h4>"));
+        assert!(d.contains("<h4 class=\"sub\">Large phone frames</h4><div class=\"asf\">"));
         assert!(d.contains("<h4 class=\"sub\">Google Play</h4>"));
         assert!(d.contains("No large phone frames in this language."));
         assert!(!d.contains("No phone frames in this language."));
@@ -6258,6 +6440,9 @@ parts:
         ];
         assert_eq!(locale_label("en-US", &declared), "English (US)");
         assert_eq!(locale_label("en-GB", &declared), "English (UK)");
+        let bare_and_region = vec!["en".to_string(), "en-GB".to_string()];
+        assert_eq!(locale_label("en", &bare_and_region), "English");
+        assert_eq!(locale_label("en-GB", &bare_and_region), "English (UK)");
         assert_eq!(locale_label("ar-SA", &declared), "العربية");
         assert_eq!(locale_label("xx-YY", &declared), "XX-YY");
         assert_eq!(locale_label("zh-Hans", &declared), "简体中文");
