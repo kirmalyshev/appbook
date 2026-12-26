@@ -34,7 +34,7 @@ before asking (below), put only decisions to the person. Done when the frontier 
 `appbook missing <yaml>` (unanswered keys, one a line, exit 0 when none): the frontier is those keys, minus any whose
 prerequisite is still open. Detection is already applied there: parts the product kind excludes (for example Mobile
 and Store for a web-only product) are not in the frontier. A resumed session asks only what is left. The CLI
-`appbook interview <yaml>` asks the same questions one at a time; it is the fallback (`-` answers "none", blank skips).
+`appbook interview <yaml>` asks the same questions one at a time; it is the fallback (`-` answers "none", blank skips). Its optional store-card question accepts `none` for no pictures at hand (recorded as empty lists) or entries like `header=cards/me.png; Rival search=cards/rival.png` (`Rival search=none` or `Rival search=-` writes that one file as `null`) and writes minimal `app.store.cards` / `competitors[].store_cards` entries.
 
 The tree, each node with what to look up first and the recommended answer:
 
@@ -81,7 +81,7 @@ The tree, each node with what to look up first and the recommended answer:
    - `web`: `map=web-map.json` for Now → Target rows (`{now,target,screen,state,width,note}`), plus the sections' screen names; ordered onboarding `steps` may be repeated here.
    - `desktop`: sections as `Section=glob; Section=glob`, the same shape as `mobile` (`steps`, `flows`), rendered wide for Mac and Windows screens; the glob/list may also name local jpg/png/webp images or http(s) image URLs, downloaded once into the book output.
    - `store`: a frame glob or list with `{locale}` (`store-frames/{locale}/*.jpg`), optional `large` phone frames and `play` assets in the same shape, `dirs` when folder names differ from locale codes, `unlisted` locales when frames exist before the store listing does. Patterns without `{locale}` are shared by every language.
-   - `reference`: `yes` when `competitors[].captures` has `landing`, `store`, `onboarding` or `product` folders or `competitors[].url` has public pages to capture; the reserved `captures.beside` mapping (board path or stem → capture) places a competitor capture beside the board it informed.
+   - `reference`: `yes` when `competitors[].captures` has `landing`, `store`, `onboarding` or `product` folders or `competitors[].url` has public pages to capture; the reserved `captures.beside` mapping (board path or stem → capture) places a competitor capture beside the board it informed; a capture inside that competitor's Reference folders also links both ways (Informed by / Used in), while one outside them simply stays beside the board.
    `-` skips a part. Legacy `screens:` still becomes the Mobile part when `parts.mobile` is absent.
 
 Never invent a price, a claim or an id. Known to be unknown is an empty value (`prices: []`, `app_store_id: ""`): it
@@ -100,8 +100,8 @@ and blank leaves it unanswered. Until one is written, `appbook missing` keeps na
 no search, no failure, and `design.html#part=compare` says so once per section rather than per country. `--refresh` fetches again.
 
 `appbook build <yaml>` writes `book/design.html` (with the Compare part and side panel at `design.html#part=compare`) and a short `book/compare.html` redirect next to appbook.yaml (the folder's own .gitignore
-already lists book/ and store/). Then `appbook thumbs <yaml>` captures every board the design book shows that is
-missing or stale, plus every landing URL and competitor `url`, in one Chromium (it installs Chromium itself on first run); run it again
+already lists book/ and store/). Internal links may name a section id or tile key; they open the right part/sections, clear only the filter hiding the target, mark it briefly, and keep the target in `#to=` so Back and copied links work. Then `appbook thumbs <yaml>` captures every board the design book shows that is
+missing or older than its board or linked CSS, plus every landing URL and competitor `url`, in one Chromium (it installs Chromium itself on first run). The book marks those generated board pictures **Older than its board** with both file times; a person's own `shots` get a two-minute checkout grace, and a Now picture of the live product is not a board picture. Run it again
 after a board changes, it renders only what moved. A competitor page that blocks or fails is logged with the competitor
 and URL and skipped without failing the run. Open `design.html` (and `design.html#part=compare`), take screenshots, and show the person; say what is still missing
 from `appbook missing` rather than calling the book done.

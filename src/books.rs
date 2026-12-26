@@ -15,6 +15,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::LazyLock;
+use std::time::UNIX_EPOCH;
 use url::Url;
 
 static SIZE_SUFFIX_RE: LazyLock<Regex> =
@@ -44,6 +45,8 @@ static FLAT_EXT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\*\.(jpe?g|png|webp)$").unwrap());
 static HEX_COLOR_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^#[0-9a-fA-F]{3,8}$").unwrap());
+static CSS_LINK_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"<link[^>]+href=["']?([^"'\s>?#]+\.css)"#).unwrap());
 static DATA_L_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"data-l="([^"]+)""#).unwrap());
 
 trait JoinSep: Iterator<Item = String> + Sized {
@@ -84,6 +87,46 @@ pub struct Review {
     pub body: String,
     pub date: String,
     pub version: String,
+}
+
+pub const BOARD_CAPTURE_GRACE_MS: u128 = 120_000;
+
+fn metadata_mtime_ms(m: &fs::Metadata) -> u128 {
+    m.modified()
+        .ok()
+        .and_then(|x| x.duration_since(UNIX_EPOCH).ok())
+        .map(|x| x.as_millis())
+        .unwrap_or(0)
+}
+
+pub fn file_mtime_ms(p: &Path) -> u128 {
+    p.metadata().map(|m| metadata_mtime_ms(&m)).unwrap_or(0)
+}
+
+/// The files whose newest write decides whether a board capture is current: the board and the
+/// stylesheets it links directly.
+fn board_source_files_from_html(board: &Path, html: &str) -> Vec<PathBuf> {
+    let mut deps = vec![board.to_path_buf()];
+    for cap in CSS_LINK_RE.captures_iter(html) {
+        deps.push(
+            board
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(cap.get(1).unwrap().as_str()),
+        );
+    }
+    deps
+}
+
+pub fn board_source_files(board: &Path) -> Vec<PathBuf> {
+    board_source_files_from_html(board, &fs::read_to_string(board).unwrap_or_default())
+}
+
+/// Whether an existing capture is older than the newest board input. Generated captures use a
+/// zero grace; a person's own captures use two minutes because one fresh checkout writes the
+/// board and the capture together.
+pub fn capture_is_older(board_ms: u128, capture_ms: u128, grace_ms: u128) -> bool {
+    capture_ms != 0 && board_ms > capture_ms && board_ms - capture_ms >= grace_ms
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -204,6 +247,15 @@ fn visible_path_parts(path: &str) -> Vec<(usize, &str)> {
 }
 
 #[derive(Clone)]
+struct BesideHit {
+    file: PathBuf,
+    competitor: String,
+    reference: bool,
+}
+
+type BesideMap = HashMap<String, Vec<BesideHit>>;
+
+#[derive(Clone)]
 struct DirEntryInfo {
     path: PathBuf,
     is_dir: bool,
@@ -244,7 +296,7 @@ impl Borrow<OsStr> for ExactPath {
 type PathList = Rc<Vec<PathBuf>>;
 type StoreKey = (PathBuf, String, String);
 type BoardSays = (Option<String>, Option<String>);
-type BesideMap = HashMap<String, Vec<(PathBuf, String)>>;
+type UsedInMap = HashMap<String, Vec<(String, String)>>;
 type BoardEntry = (Vec<String>, PathBuf, u32, Option<String>, String);
 type CaptureMap = HashMap<Option<String>, HashMap<String, Vec<CaptureEntry>>>;
 type CaptureRankKey = (
@@ -255,6 +307,12 @@ type CaptureRankKey = (
     usize,
 );
 type LocaleSpellings = Vec<(String, String)>;
+
+#[derive(Clone, Copy)]
+struct CaptureAge {
+    board_ms: u128,
+    capture_ms: u128,
+}
 
 fn last_part_has_wildcard(raw: &str) -> bool {
     let trimmed = raw.trim_end_matches(['/', '\\']);
@@ -279,6 +337,9 @@ struct BuildCache {
     board_says_cache: RefCell<HashMap<(ExactPath, String), BoardSays>>,
     locale_spellings_cache: RefCell<HashMap<Vec<String>, Rc<LocaleSpellings>>>,
     is_file_cache: RefCell<HashMap<ExactPath, bool>>,
+    file_mtime_cache: RefCell<HashMap<ExactPath, u128>>,
+    board_sources_cache: RefCell<HashMap<ExactPath, PathList>>,
+    stale_marks: RefCell<HashSet<PathBuf>>,
     names_cache: RefCell<Option<Rc<Names>>>,
     beside_cache: RefCell<Option<Rc<BesideMap>>>,
     stats: RefCell<BuildStats>,
@@ -301,6 +362,9 @@ impl BuildCache {
             board_says_cache: RefCell::new(HashMap::new()),
             locale_spellings_cache: RefCell::new(HashMap::new()),
             is_file_cache: RefCell::new(HashMap::new()),
+            file_mtime_cache: RefCell::new(HashMap::new()),
+            board_sources_cache: RefCell::new(HashMap::new()),
+            stale_marks: RefCell::new(HashSet::new()),
             names_cache: RefCell::new(None),
             beside_cache: RefCell::new(None),
             stats: RefCell::new(BuildStats::default()),
@@ -325,6 +389,61 @@ impl BuildCache {
     #[cfg(test)]
     fn uncached() -> Self {
         Self::with_remember(false)
+    }
+
+    fn file_mtime_ms(&self, path: &Path) -> u128 {
+        if self.remember {
+            if let Some(hit) = self.file_mtime_cache.borrow().get(path.as_os_str()) {
+                return *hit;
+            }
+        }
+        let value = file_mtime_ms(path);
+        if self.remember {
+            self.file_mtime_cache
+                .borrow_mut()
+                .insert(ExactPath::from_path(path), value);
+        }
+        value
+    }
+
+    fn board_source_files(&self, board: &Path) -> PathList {
+        if self.remember {
+            if let Some(hit) = self.board_sources_cache.borrow().get(board.as_os_str()) {
+                return hit.clone();
+            }
+        }
+        let files = Rc::new(board_source_files(board));
+        if self.remember {
+            self.board_sources_cache
+                .borrow_mut()
+                .insert(ExactPath::from_path(board), files.clone());
+        }
+        files
+    }
+
+    fn capture_age(&self, board: &Path, capture: &Path, grace_ms: u128) -> Option<CaptureAge> {
+        let capture_ms = self.file_mtime_ms(capture);
+        if capture_ms == 0 {
+            return None;
+        }
+        let board_ms = self
+            .board_source_files(board)
+            .iter()
+            .map(|f| self.file_mtime_ms(f))
+            .max()
+            .unwrap_or(0);
+        capture_is_older(board_ms, capture_ms, grace_ms).then_some(CaptureAge {
+            board_ms,
+            capture_ms,
+        })
+    }
+
+    fn note_stale_mark(&self, capture: &Path) {
+        self.stale_marks.borrow_mut().insert(capture.to_path_buf());
+    }
+
+    fn stale_count(&self) -> usize {
+        self.stale_marks.borrow().len()
     }
 
     fn canonicalish_dir(&self, path: &Path) -> (PathBuf, bool) {
@@ -376,6 +495,15 @@ impl BuildCache {
                         Ok(meta) if meta.file_type().is_symlink() => {
                             self.stats.borrow_mut().canonicalized_symlinks += 1;
                             candidate.canonicalize().unwrap_or(candidate)
+                        }
+                        Ok(meta) => {
+                            let ms = metadata_mtime_ms(&meta);
+                            {
+                                let mut times = self.file_mtime_cache.borrow_mut();
+                                times.insert(ExactPath::from_path(path), ms);
+                                times.insert(ExactPath::from_path(&candidate), ms);
+                            }
+                            candidate
                         }
                         _ => candidate,
                     }
@@ -647,7 +775,18 @@ impl BuildCache {
             return hit.clone();
         }
         self.stats.borrow_mut().board_reads += 1;
-        let res = board_says(file, app);
+        let html = fs::read_to_string(file).unwrap_or_default();
+        if !self
+            .board_sources_cache
+            .borrow()
+            .contains_key(file.as_os_str())
+        {
+            self.board_sources_cache.borrow_mut().insert(
+                ExactPath::from_path(file),
+                Rc::new(board_source_files_from_html(file, &html)),
+            );
+        }
+        let res = board_says_html(&html, app);
         self.board_says_cache.borrow_mut().insert(key, res.clone());
         res
     }
@@ -680,7 +819,7 @@ impl BuildCache {
         built
     }
 
-    fn beside(&self, s: &Spec, dir: &Path) -> Rc<HashMap<String, Vec<(PathBuf, String)>>> {
+    fn beside(&self, s: &Spec, dir: &Path) -> Rc<BesideMap> {
         if !self.remember {
             return Rc::new(beside_index(self, s, dir));
         }
@@ -3512,14 +3651,17 @@ fn without_app_name(title: &str, app: &str) -> Option<String> {
 /// head is asked, which ends at the first tag that cannot stand in it: `<body>` may be missing, and an icon in the page
 /// has a `<title>` too.
 fn board_says(file: &Path, app: &str) -> (Option<String>, Option<String>) {
-    let html = fs::read_to_string(file).unwrap_or_default();
+    board_says_html(&fs::read_to_string(file).unwrap_or_default(), app)
+}
+
+fn board_says_html(html: &str, app: &str) -> (Option<String>, Option<String>) {
     let attr = |tag: &str, re: &Regex| {
         let found = re.captures(tag)?;
         let value = found.iter().skip(1).flatten().next()?;
         html_text(value.as_str())
     };
     let (mut title, mut note) = (None, None);
-    for m in BOARD_HEAD_RE.captures_iter(&html) {
+    for m in BOARD_HEAD_RE.captures_iter(html) {
         if let Some(t) = m.get(1) {
             title = title.or_else(|| html_text(t.as_str()));
         } else if let Some(tag) = m.get(2) {
@@ -3859,6 +4001,44 @@ impl Captures {
     }
 }
 
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    (y + if m <= 2 { 1 } else { 0 }, m, d)
+}
+
+fn epoch_ms_text(ms: u128) -> String {
+    let secs = (ms / 1000).min(i64::MAX as u128) as i64;
+    let days = secs.div_euclid(86_400);
+    let day_secs = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
+        day_secs / 3_600,
+        (day_secs / 60) % 60,
+        day_secs % 60
+    )
+}
+
+fn older_than_board_mark(age: CaptureAge) -> String {
+    let title = format!(
+        "Board files: {} · capture: {}",
+        epoch_ms_text(age.board_ms),
+        epoch_ms_text(age.capture_ms)
+    );
+    format!(
+        " <span class=\"old\" title=\"{}\">Older than its board</span>",
+        e(title)
+    )
+}
+
 fn render_for(
     ctx: &BuildCache,
     file: &Path,
@@ -3932,8 +4112,18 @@ fn frame_fig(
     } else {
         caption.map(e).unwrap_or_else(|| name.clone())
     };
+    let older = if overlay.is_none() {
+        let grace_ms = if generated { 0 } else { BOARD_CAPTURE_GRACE_MS };
+        ctx.capture_age(file, &rf, grace_ms).map(|age| {
+            ctx.note_stale_mark(&rf);
+            older_than_board_mark(age)
+        })
+    } else {
+        None
+    }
+    .unwrap_or_default();
     let inner = format!(
-        "<div class=\"tn\"><span class=\"nc\" aria-hidden=\"true\">{name}<br>not rendered yet: appbook thumbs</span><img src=\"{}\" width=\"{rw}\" height=\"{rh}\" loading=\"lazy\" alt=\"{name}\"{img_cls} onerror=\"this.remove()\"><a href=\"{}\" target=\"_blank\" aria-label=\"Open {name}\"></a>{over}</div><figcaption>{cap}</figcaption>",
+        "<div class=\"tn\"><span class=\"nc\" aria-hidden=\"true\">{name}<br>not rendered yet: appbook thumbs</span><img src=\"{}\" width=\"{rw}\" height=\"{rh}\" loading=\"lazy\" alt=\"{name}\"{img_cls} onerror=\"this.remove()\"><a href=\"{}\" target=\"_blank\" aria-label=\"Open {name}\"></a>{over}</div><figcaption>{cap}{older}</figcaption>",
         e(src),
         e(ctx.rel_media(out, file))
     );
@@ -4254,8 +4444,23 @@ fn cached_capture_matches(
     matches
 }
 
-fn beside_index(ctx: &BuildCache, s: &Spec, dir: &Path) -> HashMap<String, Vec<(PathBuf, String)>> {
-    let mut out = HashMap::<String, Vec<(PathBuf, String)>>::new();
+const REFERENCE_CAPTURE_KINDS: [&str; 4] = ["landing", "store", "onboarding", "product"];
+
+fn capture_folder(caps: Option<&Mapping>, key: &str) -> Option<String> {
+    let mut folder = None;
+    if let Some(caps) = caps {
+        for (k, v) in caps {
+            if value_string(k).trim().eq_ignore_ascii_case(key) && v.is_string() {
+                folder = Some(value_string(v));
+            }
+        }
+    }
+    folder
+}
+
+fn beside_index(ctx: &BuildCache, s: &Spec, dir: &Path) -> BesideMap {
+    let reference_on = part_obj(s, "reference").is_some();
+    let mut out = BesideMap::new();
     let norm = |x: &str| {
         HTML_EXT_RE
             .replace(&x.replace('\\', "/"), "")
@@ -4267,7 +4472,28 @@ fn beside_index(ctx: &BuildCache, s: &Spec, dir: &Path) -> HashMap<String, Vec<(
         .unwrap_or_default()
     {
         let name = opt_string(prop(Some(&c), "name")).unwrap_or_default();
-        let Some(caps) = obj(prop(Some(&c), "captures")) else {
+        let caps = obj(prop(Some(&c), "captures"));
+        let has_beside = caps.is_some_and(|caps| {
+            caps.iter()
+                .any(|(k, _)| value_string(k).trim().eq_ignore_ascii_case("beside"))
+        });
+        if !has_beside {
+            continue;
+        }
+        let roots: Vec<String> = REFERENCE_CAPTURE_KINDS
+            .iter()
+            .filter_map(|kind| capture_folder(caps, kind))
+            .collect();
+        let root_rels: Vec<String> = if reference_on {
+            roots
+                .iter()
+                .map(|root| ctx.rel(dir, &dir.join(root)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut reference_files: Option<HashSet<String>> = None;
+        let Some(caps) = caps else {
             continue;
         };
         for (k, raw) in caps {
@@ -4285,7 +4511,30 @@ fn beside_index(ctx: &BuildCache, s: &Spec, dir: &Path) -> HashMap<String, Vec<(
                 let key = norm(&value_string(board));
                 let at = out.entry(key).or_default();
                 for file in files {
-                    at.push((file, name.clone()));
+                    let rel = ctx.rel(dir, &file);
+                    let under_reference = root_rels.iter().any(|root| {
+                        root.is_empty()
+                            || rel
+                                .strip_prefix(root)
+                                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                    });
+                    let reference = reference_on && under_reference && {
+                        let reference_files = reference_files.get_or_insert_with(|| {
+                            let mut files = HashSet::new();
+                            for folder in &roots {
+                                for file in ctx.tree(&dir.join(folder), true).iter() {
+                                    files.insert(ctx.rel(dir, file));
+                                }
+                            }
+                            files
+                        });
+                        reference_files.contains(&rel)
+                    };
+                    at.push(BesideHit {
+                        file,
+                        competitor: name.clone(),
+                        reference,
+                    });
                 }
             }
         }
@@ -4293,7 +4542,7 @@ fn beside_index(ctx: &BuildCache, s: &Spec, dir: &Path) -> HashMap<String, Vec<(
     out
 }
 
-fn beside_for(idx: &HashMap<String, Vec<(PathBuf, String)>>, key: &str) -> Vec<(PathBuf, String)> {
+fn beside_for(idx: &BesideMap, key: &str) -> Vec<BesideHit> {
     let clean = key.replace('\\', "/").to_lowercase();
     let base = clean.rsplit('/').next().unwrap_or(&clean).to_string();
     let mut seen = HashSet::new();
@@ -4301,13 +4550,28 @@ fn beside_for(idx: &HashMap<String, Vec<(PathBuf, String)>>, key: &str) -> Vec<(
     for k in [clean, base] {
         if let Some(xs) = idx.get(&k) {
             for x in xs {
-                if seen.insert(x.0.clone()) {
+                if seen.insert(x.file.clone()) {
                     out.push(x.clone());
                 }
             }
         }
     }
     out
+}
+
+fn beside_caption(hit: &BesideHit) -> String {
+    format!(
+        "{} · {}",
+        hit.competitor,
+        titleize(hit.file.file_stem().and_then(|x| x.to_str()).unwrap_or(""))
+    )
+}
+
+fn screen_variant_group(key: &str) -> String {
+    match key.rsplit_once('/') {
+        Some((folder, name)) => format!("{folder}/{}", SIZE_SUFFIX_RE.replace(name, "")),
+        None => SIZE_SUFFIX_RE.replace(key, "").to_string(),
+    }
 }
 
 fn nav_for(prefix: &str, sections: &[String]) -> String {
@@ -4534,10 +4798,12 @@ fn render_section_rows(
     steps: &[StepPack],
     renders: &Captures,
     now: &[CaptureIdx],
-    beside: &HashMap<String, Vec<(PathBuf, String)>>,
+    beside: &BesideMap,
     prefix: &str,
     only_steps: bool,
+    used_in: Option<&RefCell<UsedInMap>>,
 ) -> String {
+    let reference_links = used_in.is_some();
     let dflt = first_locale(s);
     let locales = string_list(get(s, "market.locales"));
     let at: HashMap<String, &StepPack> = steps
@@ -4571,6 +4837,20 @@ fn render_section_rows(
                 })
                 .unwrap_or_else(|| row.title.clone());
             let mut fs = String::new();
+            let beside_hits = beside_for(beside, key);
+            if let Some(used_in) = used_in {
+                let group = screen_variant_group(key);
+                for hit in beside_hits.iter().filter(|x| x.reference) {
+                    let mut all_uses = used_in.borrow_mut();
+                    let uses = all_uses.entry(ctx.rel(dir, &hit.file)).or_default();
+                    if !uses
+                        .iter()
+                        .any(|(screen, _)| screen_variant_group(screen) == group)
+                    {
+                        uses.push((key.clone(), row_title.clone()));
+                    }
+                }
+            }
             let mut sorted = row.boards.clone();
             sorted.sort_by(|a, b| a.locale.cmp(&b.locale));
             let mut matched = Vec::new();
@@ -4663,21 +4943,17 @@ fn render_section_rows(
                             None,
                         ));
                     }
-                    for (file, caption) in beside_for(beside, key) {
+                    for hit in &beside_hits {
                         fs.push_str(&shot_fig(
                             ctx,
                             out,
-                            &file,
+                            &hit.file,
                             None,
                             "ref",
                             None,
-                            &format!("{key}#beside-{}", file.display()),
+                            &format!("{key}#beside-{}", hit.file.display()),
                             false,
-                            Some(&format!(
-                                "{} · {}",
-                                caption,
-                                titleize(file.file_stem().and_then(|x| x.to_str()).unwrap_or(""))
-                            )),
+                            Some(&beside_caption(hit)),
                             None,
                         ));
                     }
@@ -4688,8 +4964,39 @@ fn render_section_rows(
                 .or_else(|| row.note.clone())
                 .map(|n| format!("<p>{}</p>", e(n)))
                 .unwrap_or_default();
+            let informed = if reference_links {
+                let mut seen = HashSet::new();
+                let links = beside_hits
+                    .iter()
+                    .filter(|x| x.reference)
+                    .filter_map(|hit| {
+                        let target = format!(
+                            "r-{}-{}",
+                            file_slug(&hit.competitor),
+                            ctx.rel(dir, &hit.file)
+                        );
+                        seen.insert(target.clone()).then(|| {
+                            format!(
+                                "<a href=\"#{}\">{}</a>",
+                                e(encode_segment(&target)),
+                                e(beside_caption(hit))
+                            )
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                if links.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "<p class=\"xref informed\">Informed by {}</p>",
+                        links.join(", ")
+                    )
+                }
+            } else {
+                String::new()
+            };
             format!(
-                "<div class=\"row\"><h3>{}</h3>{note}<div class=\"fs\">{fs}</div></div>",
+                "<div class=\"row\"><h3>{}</h3>{note}{informed}<div class=\"fs\">{fs}</div></div>",
                 e(row_title)
             )
         })
@@ -4711,6 +5018,7 @@ fn board_rows(
     out: &Path,
     book: &Mapping,
     prefix: &str,
+    used_in: Option<&RefCell<UsedInMap>>,
 ) -> String {
     let names = ctx.names(s, dir);
     // gathered once: a flow shows many boards of one folder of captures
@@ -4737,7 +5045,7 @@ fn board_rows(
         .map(|pack| {
             let section = opt_string(pack.sc.get(yaml_key("section"))).unwrap_or_else(|| "Section".into());
             let id = format!("{prefix}-{}", file_slug(&section));
-            let rs = render_section_rows(ctx, s, dir, out, &pack.sc, &pack.rows, &pack.steps, &pack.renders, &pack.now, &beside, prefix, false);
+            let rs = render_section_rows(ctx, s, dir, out, &pack.sc, &pack.rows, &pack.steps, &pack.renders, &pack.now, &beside, prefix, false, used_in);
             let mut images = String::new();
             for x in media.iter().filter(|x| x.section == section) {
                 let stem = x.name.rsplit_once('.').map(|x| x.0).unwrap_or(&x.name);
@@ -5032,7 +5340,14 @@ fn landing_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, landing: &Ma
     )
 }
 
-fn web_map_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, web: &Mapping) -> String {
+fn web_map_part(
+    ctx: &BuildCache,
+    s: &Spec,
+    dir: &Path,
+    out: &Path,
+    web: &Mapping,
+    used_in: Option<&RefCell<UsedInMap>>,
+) -> String {
     let maprel = opt_string(web.get(yaml_key("map"))).unwrap_or_default();
     let map_path = dir.join(&maprel);
     if !map_path.exists() {
@@ -5137,7 +5452,7 @@ fn web_map_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, web: &Mappin
                 let mut onebook = web.clone();
                 onebook.insert(yaml_key("sections"), Value::Sequence(vec![Value::Mapping(sc.clone())]));
                 if let Some(pack) = section_boards(ctx, s, dir, &onebook, &names, Some(&renders)).into_iter().next() {
-                    step_rs = render_section_rows(ctx, s, dir, out, &pack.sc, &pack.rows, &pack.steps, &pack.renders, &pack.now, &beside, "w", true);
+                    step_rs = render_section_rows(ctx, s, dir, out, &pack.sc, &pack.rows, &pack.steps, &pack.renders, &pack.now, &beside, "w", true, used_in);
                 }
             }
             let rs = mine
@@ -5721,8 +6036,14 @@ fn store_part(
     (nav + &secs, panel_sets)
 }
 
-fn reference_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path) -> String {
-    let keys = ["landing", "store", "onboarding", "product"];
+fn reference_part(
+    ctx: &BuildCache,
+    s: &Spec,
+    dir: &Path,
+    out: &Path,
+    used_in: &UsedInMap,
+) -> String {
+    let keys = REFERENCE_CAPTURE_KINDS;
     struct Comp {
         c: Value,
         groups: HashMap<&'static str, Rc<Vec<PathBuf>>>,
@@ -5738,14 +6059,7 @@ fn reference_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path) -> String 
         let mut groups = HashMap::new();
         let caps = obj(prop(Some(&c), "captures"));
         for key in keys {
-            let mut folder = None;
-            if let Some(caps) = caps {
-                for (k, v) in caps {
-                    if value_string(k).trim().eq_ignore_ascii_case(key) && v.is_string() {
-                        folder = Some(value_string(v));
-                    }
-                }
-            }
+            let folder = capture_folder(caps, key);
             groups.insert(
                 key,
                 folder
@@ -5787,7 +6101,28 @@ fn reference_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path) -> String 
             let name = opt_string(prop(Some(c), "name")).unwrap_or_default();
             let cid = format!("r-{}", file_slug(&name));
             let strip_html = |files: &[PathBuf], wide: bool| {
-                format!("<div class=\"fs\">{}</div>", files.iter().map(|f| shot_fig(ctx, out, f, None, "ref", None, &format!("{cid}-{}", ctx.rel(dir, f)), wide, Some(&name), None)).join(""))
+                format!(
+                    "<div class=\"fs\">{}</div>",
+                    files.iter().map(|f| {
+                        let key = format!("{cid}-{}", ctx.rel(dir, f));
+                        let mut html = shot_fig(ctx, out, f, None, "ref", None, &key, wide, Some(&name), None);
+                        if let Some(uses) = used_in.get(&ctx.rel(dir, f)) {
+                            let links = uses
+                                .iter()
+                                .map(|(screen, title)| {
+                                    format!("<a href=\"#{}\">{}</a>", e(encode_segment(screen)), e(title))
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            html = html.replacen(
+                                "</figure>",
+                                &format!("<div class=\"xref usedin\">Used in {links}</div></figure>"),
+                                1,
+                            );
+                        }
+                        html
+                    }).join("")
+                )
             };
             let base = out.join("shots").join("reference").join(if slug(&name).is_empty() { "competitor".into() } else { slug(&name) });
             let urlstrip = format!("<div class=\"fs\">{}</div>", comp.generated
@@ -5849,8 +6184,6 @@ const DESIGN_SCRIPT: &str = r##"
       b.onclick = () => pane.querySelectorAll("details.c").forEach(d => d.open = v); xa.appendChild(b); }
     pane.prepend(xa);
   }
-  const reveal = id => { const t = id && document.getElementById(id); for (let d = t?.closest("details"); d; d = d.parentElement.closest("details")) d.open = true; level(); t?.scrollIntoView(); };
-  document.addEventListener("click", e => { const a = e.target.closest('a[href^="#"]'); if (a) { e.preventDefault(); reveal(a.hash.slice(1)); } });
   const PART = { pl: "landing", pm: "mobile", pw: "web", pd: "desktop", pa: "store", pc: "compare", pr: "reference" };
   const pick = (n, v) => { const i = document.querySelector('input[name="' + CSS.escape(n) + '"][value="' + CSS.escape(v) + '"]'); if (i) i.checked = true; };
   const val = n => document.querySelector('input[name="' + n + '"]:checked')?.value ?? "all";
@@ -5859,6 +6192,12 @@ const DESIGN_SCRIPT: &str = r##"
   const rowIndex = new Map();
   for (const p of document.querySelectorAll(".pane")) [...p.querySelectorAll(".row")].forEach((r, i) => rowIndex.set(r, i));
   const kinds = a => (a.dataset.kinds || a.dataset.k || "").split(/\s+/).filter(Boolean);
+  const decodeTarget = x => { try { return decodeURIComponent(x); } catch { return x; } };
+  const tileIndex = new Map();
+  for (const a of document.querySelectorAll("[data-key]")) {
+    if (!tileIndex.has(a.dataset.key)) tileIndex.set(a.dataset.key, []);
+    tileIndex.get(a.dataset.key).push(a);
+  }
   const mark = a => {
     a.classList.add("en-fallback");
     if (!a.querySelector(":scope > .fl")) { const chip = document.querySelector('input[name="loc"][value="' + CSS.escape(defLoc) + '"]')?.closest("label")?.textContent.trim(); const fl = document.createElement("span"); fl.className = "fl"; fl.textContent = chip || defLoc.toUpperCase(); a.prepend(fl); }
@@ -5903,7 +6242,7 @@ const DESIGN_SCRIPT: &str = r##"
     }
     for (const b of boxes.filter(b => pane.contains(b))) b.hidden = !((b.matches("[data-k]") && !b.hidden) || b.querySelector("[data-k]:not([hidden])"));
     for (const s of pane.querySelectorAll(".arr")) { const p = s.previousElementSibling, n = s.nextElementSibling; s.hidden = !p || p.hidden || !n || n.hidden; }
-    for (const a of pane.querySelectorAll('.nav a[href^="#"]')) a.hidden = !!document.getElementById(a.hash.slice(1))?.closest("[hidden]");
+    for (const a of pane.querySelectorAll('.nav a[href^="#"]')) a.hidden = !!document.getElementById(decodeTarget(a.hash.slice(1)))?.closest("[hidden]");
     level();
   };
   // rows that stand side by side get one height for title and note, so their pictures start on one line; what is under
@@ -5928,25 +6267,106 @@ const DESIGN_SCRIPT: &str = r##"
   const soon = () => { frame ||= requestAnimationFrame(() => { frame = 0; level(); }); };
   addEventListener("resize", soon);
   document.addEventListener("toggle", soon, true);
-  document.addEventListener("load", soon, true);
-  document.fonts?.ready.then(soon);
-  const fromHash = () => {
-    const h = location.hash.slice(1);
-    if (!h) { pick("loc", defLoc); pick("type", "all"); pick("part", document.querySelector('input[name="part"]')?.value ?? "mobile"); }
-    else if (h.includes("=")) new URLSearchParams(h).forEach((v, n) => pick(n, v));
-    else { const p = document.getElementById(h)?.closest(".pane"); if (p) pick("part", PART[[...p.classList].find(c => PART[c])]); }
-    apply();
-    if (h && !h.includes("=")) { if (document.getElementById(h)?.closest("[hidden]")) { pick("loc", "all"); pick("type", "all"); apply(); } reveal(h); }
+  let keepTarget = null;
+  const keepOn = t => { keepTarget = t; };
+  const keepTo = () => {
+    if (keepTarget?.checkVisibility()) keepTarget.scrollIntoView({ block: "start" });
   };
-  document.querySelector(".fb").addEventListener("change", () => {
-    apply();
-    const p = new URLSearchParams(location.hash.includes("=") ? location.hash.slice(1) : "");
+  for (const n of ["wheel", "touchstart", "keydown", "mousedown"]) addEventListener(n, () => { keepTarget = null; }, { passive: true, capture: true });
+  document.addEventListener("load", () => { soon(); keepTo(); }, true);
+  document.fonts?.ready.then(() => { soon(); keepTo(); });
+  const hashParams = () => new URLSearchParams(location.hash.includes("=") ? location.hash.slice(1) : "");
+  const writeHash = (target, push, y) => {
+    const p = hashParams();
     p.set("loc", val("loc"));
     p.set("type", val("type"));
     p.set("part", val("part"));
-    history.replaceState(null, "", "#" + p.toString().replace(/%2C/g, ","));
+    if (target) p.set("to", target); else { p.delete("to"); keepTarget = null; }
+    const next = "#" + p.toString().replace(/%2C/g, ",");
+    if (location.hash === next) return;
+    if (push) {
+      history.replaceState({ ...(history.state || {}), y: y ?? scrollY }, "");
+      history.pushState({ jump: true }, "", next);
+    } else {
+      history.replaceState(history.state, "", next);
+    }
+  };
+  const targets = raw => {
+    const byId = raw && document.getElementById(raw);
+    if (byId) return [byId];
+    return (raw && tileIndex.get(raw)) || [];
+  };
+  const openDetails = t => { for (let d = t?.closest("details"); d; d = d.parentElement.closest("details")) d.open = true; };
+  const shown = xs => xs.find(t => t.checkVisibility());
+  const openPart = t => {
+    const pane = t?.closest(".pane");
+    const cls = pane && [...pane.classList].find(c => PART[c]);
+    if (cls) pick("part", PART[cls]);
+  };
+  let flashAt, flashTimer;
+  const flash = t => {
+    flashAt?.classList.remove("jumped");
+    clearTimeout(flashTimer);
+    flashAt = t;
+    t.classList.add("jumped");
+    flashTimer = setTimeout(() => { t.classList.remove("jumped"); if (flashAt === t) flashAt = null; }, 1800);
+  };
+  const clearHiddenBy = xs => {
+    if (shown(xs)) return;
+    const startLoc = val("loc"), startType = val("type");
+    const attempt = (loc, type) => {
+      pick("loc", loc);
+      pick("type", type);
+      apply();
+      return shown(xs);
+    };
+    if (startLoc !== "all" && attempt("all", startType)) return;
+    if (startType !== "all" && attempt(startLoc, "all")) return;
+    if (startLoc !== "all" && startType !== "all" && attempt("all", "all")) return;
+    attempt(startLoc, startType);
+  };
+  const jump = (raw, keep) => {
+    keepTarget = null;
+    const xs = targets(raw);
+    if (!xs.length) return false;
+    openPart(xs[0]);
+    apply();
+    for (const t of xs) openDetails(t);
+    clearHiddenBy(xs);
+    for (const t of xs) openDetails(t);
+    level();
+    const target = shown(xs) || xs[0];
+    target.scrollIntoView({ block: "start" });
+    flash(target);
+    if (keep) keepOn(target);
+    return true;
+  };
+  document.addEventListener("click", e => {
+    const a = e.target.closest('a[href^="#"]');
+    if (!a) return;
+    const coded = a.hash.slice(1);
+    if (!coded || coded.includes("=")) return;
+    const raw = decodeTarget(coded);
+    e.preventDefault();
+    const y = scrollY; if (jump(raw, true)) writeHash(raw, true, y);
   });
-  let t; addEventListener("error", e => { clearTimeout(t); t = setTimeout(apply, 50); }, true);
+  const fromHash = () => {
+    keepTarget = null;
+    const h = location.hash.slice(1);
+    let target = null;
+    if (!h) { pick("loc", defLoc); pick("type", "all"); pick("part", document.querySelector('input[name="part"][checked]')?.value ?? "mobile"); }
+    else if (h.includes("=")) { const p = new URLSearchParams(h); p.forEach((v, n) => pick(n, v)); target = p.get("to"); }
+    else target = decodeTarget(h);
+    apply();
+    const y = typeof history.state?.y === "number" ? history.state.y : null;
+    if (target && y == null && jump(target, true)) writeHash(target, false);
+    else if (y != null) scrollTo(0, y);
+  };
+  document.querySelector(".fb").addEventListener("change", () => {
+    apply();
+    writeHash(null, false);
+  });
+  let t; addEventListener("error", e => { clearTimeout(t); t = setTimeout(() => { apply(); keepTo(); }, 50); }, true);
   addEventListener("hashchange", fromHash);
   fromHash();
 })();
@@ -5957,14 +6377,14 @@ const DESIGN_CSS_BASE: &str = r##"
 .wrap{max-width:1240px;margin:0 auto;padding:28px 16px 80px}h1{font-size:30px;letter-spacing:-.02em;margin:0}.lede{color:var(--muted);max-width:70ch;margin:10px 0 0}.links{display:flex;gap:10px;flex-wrap:wrap;margin-top:16px}.links a{background:var(--surface);border:1px solid var(--hair);border-radius:10px;padding:8px 14px;color:var(--ink);text-decoration:none;font-weight:600;font-size:14px}.brand{display:flex;gap:18px;align-items:center;margin-top:22px;flex-wrap:wrap}.brand figure{margin:0;text-align:center;font-size:12px;color:var(--muted)}.brand img{width:88px;height:88px;border-radius:20px;display:block;box-shadow:0 2px 10px rgba(0,0,0,.15);object-fit:contain}.brand img.mono{background:#E8EDE9}
 input[type=radio]{position:absolute;opacity:0}.fb{position:sticky;top:0;z-index:5;background:var(--bg);display:grid;gap:8px;margin:30px 0 0;padding:12px 0;border-bottom:1px solid var(--hair)}@media (max-width:700px){.fb{position:static}}
 .fb .f{display:flex;flex-wrap:wrap;gap:6px;align-items:center}.fb .f>span{width:100px;font-size:12px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}.fb label{padding:6px 14px;border-radius:10px;font-weight:600;font-size:13px;color:var(--muted);cursor:pointer;border:1px solid var(--hair)}.fb label:has(:checked){background:var(--ink);color:var(--bg);border-color:var(--ink)}.fb label:has(:focus-visible){outline:2px solid var(--accent)}
-.pane{display:none}body:has([name=part][value=landing]:checked) .pl,body:has([name=part][value=mobile]:checked) .pm,body:has([name=part][value=web]:checked) .pw,body:has([name=part][value=desktop]:checked) .pd,body:has([name=part][value=store]:checked) .pa,body:has([name=part][value=reference]:checked) .pr{display:block}.wrap [hidden]{display:none!important}h2.g,h3.rs,h4.sub,.row{scroll-margin-top:160px}
+.pane{display:none}body:has([name=part][value=landing]:checked) .pl,body:has([name=part][value=mobile]:checked) .pm,body:has([name=part][value=web]:checked) .pw,body:has([name=part][value=desktop]:checked) .pd,body:has([name=part][value=store]:checked) .pa,body:has([name=part][value=reference]:checked) .pr{display:block}.wrap [hidden]{display:none!important}h2.g,h3.rs,h4.sub,.row,[data-key]{scroll-margin-top:160px}
 .nav{display:flex;flex-wrap:wrap;gap:6px 16px;margin:14px 0 4px;font-size:13px;font-weight:600}.nav a{color:var(--accent);text-decoration:none}h2.g{font-size:22px;margin:40px 0 4px;padding-top:8px;border-top:1px solid var(--hair)}.grp{display:flex;flex-wrap:wrap;gap:28px 24px;align-items:flex-start;margin-top:16px}.grp .row{margin:0;max-width:100%}.row{margin-top:22px}.row h3{font-size:14px;margin:0;line-height:1.3}.row p{margin:4px 0 0;color:var(--muted);font-size:12px;line-height:1.4;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}.grp .row>:is(h3,p){width:0;min-width:100%}
-.fs{display:flex;gap:16px;flex-wrap:wrap;margin-top:12px;align-items:flex-start}figure{margin:0;position:relative}[data-k]{position:relative}.fl{display:none;unicode-bidi:isolate;position:absolute;z-index:4;top:5px;left:5px;padding:2px 6px;border-radius:6px;background:var(--ink);color:var(--bg);font:700 10px/1.2 system-ui,sans-serif;letter-spacing:.04em}.en-fallback>.fl{display:block}
+.fs{display:flex;gap:16px;flex-wrap:wrap;margin-top:12px;align-items:flex-start}figure{margin:0;position:relative}[data-k]{position:relative}.fl{display:none;unicode-bidi:isolate;position:absolute;z-index:4;top:5px;left:5px;padding:2px 6px;border-radius:6px;background:var(--ink);color:var(--bg);font:700 10px/1.2 system-ui,sans-serif;letter-spacing:.04em}.en-fallback>.fl{display:block}.old{display:inline-block;margin-left:6px;padding:1px 5px;border:1px solid var(--hair);border-radius:5px;background:var(--surface);color:var(--muted);font-size:9px;font-weight:700;line-height:1.3;vertical-align:1px}
 .b .tn{position:relative;width:calc(390px*var(--s));height:calc(844px*var(--s));overflow:hidden;border-radius:14px;border:1px solid var(--hair);background:#fff}.tn img{display:block;max-width:none;position:relative}.tn:has(> img) .nc{visibility:hidden}.tn .nc{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:10px;font-size:12px;color:var(--muted);background:var(--surface)}.b .tn img{transform:scale(var(--s));transform-origin:0 0}.b .tn a{position:absolute;inset:0}.tn a.cap{position:absolute;inset:0;z-index:1;background:#fff}.tn a.cap img{width:100%;height:100%;object-fit:cover;object-position:top;transform:none;margin:0;left:0}.tn a.cap.fit img{object-fit:contain;background:var(--surface)}figure.c:not(:has(a.cap)) figcaption b::after{content:" · board"}.b .tn:hover{outline:2px solid var(--accent)}
-.tl{margin-top:4px;font-size:11px;line-height:1.4;color:var(--muted);max-width:min(448px,42vw)}.b .tl{max-width:calc(390px*var(--s))}h3.rs{font-size:17px;margin:26px 0 0}h4.sub,.row h4{font-size:13px;margin:16px 0 0;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}.pr .s.n .sh{width:150px;max-height:325px}.pr .s.w .sh{width:340px;max-height:260px}.pr .s.w figcaption{max-width:340px}.lv .tn{position:relative;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.lv,.lv .tn{max-width:100%}.lv .tn img[width]{width:100%;height:auto}.lv .tn a{position:absolute;inset:0}.lv figcaption a{color:var(--accent)}figcaption{margin-top:6px;font-size:12px;color:var(--muted);max-width:calc(390px*var(--s))}
-.s .sh{border-radius:12px;border:1px solid var(--hair);overflow:hidden;background:#fff}.s.n .sh{width:200px;max-height:440px;overflow-y:auto}.s.w .sh{width:min(560px,100%);max-height:380px;overflow-y:auto}.s img{display:block;width:100%}.s figcaption{max-width:min(560px,100%)}.s.n figcaption{max-width:200px}.s span{color:var(--muted)}
+.tl{margin-top:4px;font-size:11px;line-height:1.4;color:var(--muted);max-width:min(448px,42vw)}.b .tl{max-width:calc(390px*var(--s))}h3.rs{font-size:17px;margin:26px 0 0}h4.sub,.row h4{font-size:13px;margin:16px 0 0;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}.pr .s.n .sh{width:150px;max-height:325px}.pr .s.w .sh{width:340px;max-height:260px}.pr .s.w figcaption{max-width:340px}.lv .tn{position:relative;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.lv,.lv .tn{max-width:100%}.lv .tn img[width]{width:100%;height:auto}.lv .tn a{position:absolute;inset:0}.lv figcaption a{color:var(--accent)}figcaption{margin-top:6px;font-size:12px;color:var(--muted);max-width:calc(390px*var(--s))}.xref{margin:4px 0 0;color:var(--muted);font-size:12px;line-height:1.4;overflow-wrap:anywhere}.row>p.xref{display:block;-webkit-line-clamp:unset;overflow:visible}.xref a{color:var(--accent);text-decoration:none}
+.s .sh{border-radius:12px;border:1px solid var(--hair);overflow:hidden;background:#fff}.s.n .sh{width:200px;max-height:440px;overflow-y:auto}.s.w .sh{width:min(560px,100%);max-height:380px;overflow-y:auto}.s img{display:block;width:100%}.s figcaption{max-width:min(560px,100%)}.s.n figcaption{max-width:200px}.s .xref{max-width:min(560px,100%)}.s.n .xref{max-width:200px}.s span{color:var(--muted)}
 bdi{unicode-bidi:isolate}.note{color:var(--muted)}.asf{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px;margin-top:8px}.asf img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc{display:grid;grid-template-columns:61fr 39fr;gap:12px;align-items:start;margin-top:12px}.asc img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc figcaption{max-width:none}@media (max-width:900px){.asc{grid-template-columns:1fr}.asf{grid-template-columns:repeat(3,minmax(0,1fr))}}.prow{width:100%}.prow .fs{flex-wrap:nowrap;align-items:center;overflow-x:auto;padding:2px 2px 8px}.prow .fs>*{flex:none}.pair.w .sh{width:min(440px,40vw);max-width:100%;max-height:280px}.pair.n .sh{width:180px;max-height:390px}.sh.none{display:flex;align-items:center;justify-content:center;height:180px;color:var(--muted);font-size:13px;background:var(--surface)}.arr{font-size:22px;color:var(--muted)}.wb .tn{position:relative;width:min(448px,42vw);max-width:100%;aspect-ratio:1280/800;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.wb .tn img{transform:scale(.35);transform-origin:0 0}.wb .tn a{position:absolute;inset:0}.wb .tn img.ph{position:absolute;left:50%;margin-left:-195px;transform:scale(.33);transform-origin:50% 0}@media (max-width:900px){.prow .fs{flex-wrap:wrap}}
-details.c>summary{list-style:none;cursor:pointer;display:flex;align-items:baseline;gap:8px}details.c>summary::-webkit-details-marker{display:none}details.c>summary::before{content:"";width:7px;height:7px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:translateY(-2px) rotate(-45deg);transition:transform .15s;flex:none;align-self:center}details.c[open]>summary::before{transform:translateY(-3px) rotate(45deg)}details.c>summary>*{margin-bottom:0}details.c>summary>h3,details.c>summary>h4.sub{margin:0}details.c.l2{margin-top:22px}details.c.l3{margin-top:14px}details.c.l1>summary{border-top:1px solid var(--hair);margin-top:40px;padding-top:8px}details.c.l1>summary>h2.g{border-top:0;margin:0;padding:0}.xa{display:flex;gap:8px;margin:14px 0 0}.xa button{font:600 12px/1 system-ui,sans-serif;color:var(--muted);background:var(--surface);border:1px solid var(--hair);border-radius:8px;padding:7px 10px;cursor:pointer}@media (prefers-reduced-motion:reduce){details.c>summary::before{transition:none}}
+details.c>summary{list-style:none;cursor:pointer;display:flex;align-items:baseline;gap:8px}details.c>summary::-webkit-details-marker{display:none}details.c>summary::before{content:"";width:7px;height:7px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:translateY(-2px) rotate(-45deg);transition:transform .15s;flex:none;align-self:center}details.c[open]>summary::before{transform:translateY(-3px) rotate(45deg)}details.c>summary>*{margin-bottom:0}details.c>summary>h3,details.c>summary>h4.sub{margin:0}details.c.l2{margin-top:22px}details.c.l3{margin-top:14px}details.c.l1>summary{border-top:1px solid var(--hair);margin-top:40px;padding-top:8px}details.c.l1>summary>h2.g{border-top:0;margin:0;padding:0}.xa{display:flex;gap:8px;margin:14px 0 0}.xa button{font:600 12px/1 system-ui,sans-serif;color:var(--muted);background:var(--surface);border:1px solid var(--hair);border-radius:8px;padding:7px 10px;cursor:pointer}.jumped{outline:2px solid var(--accent);outline-offset:3px;animation:jumpmark 1.8s ease-out}@keyframes jumpmark{0%,70%{outline-color:var(--accent)}100%{outline-color:transparent}}@media (prefers-reduced-motion:reduce){details.c>summary::before{transition:none}.jumped{animation:none}}
 "##;
 
 fn design_css(s: &Spec) -> String {
@@ -6127,6 +6547,8 @@ fn design_book_with_cache(s: &Spec, dir: &Path, ctx: &BuildCache) -> String {
     let has_store = has_store_content || detected_only("store", store.is_some());
     let has_reference = reference.is_some() || detected_only("reference", reference.is_some());
     let mut panes = BTreeMap::<&str, String>::new();
+    let used_in = RefCell::new(UsedInMap::new());
+    let cross_links = reference.is_some().then_some(&used_in);
     if has_landing {
         panes.insert(
             "landing",
@@ -6141,7 +6563,15 @@ fn design_book_with_cache(s: &Spec, dir: &Path, ctx: &BuildCache) -> String {
         panes.insert(
             "mobile",
             if has_mobile_content {
-                board_rows(ctx, s, dir, &out, mobile_book.as_ref().unwrap(), "m")
+                board_rows(
+                    ctx,
+                    s,
+                    dir,
+                    &out,
+                    mobile_book.as_ref().unwrap(),
+                    "m",
+                    cross_links,
+                )
             } else {
                 empty_part("mobile", "Mobile app")
             },
@@ -6152,9 +6582,9 @@ fn design_book_with_cache(s: &Spec, dir: &Path, ctx: &BuildCache) -> String {
             "web",
             if has_web_content {
                 if web.unwrap().get(yaml_key("map")).is_some() {
-                    web_map_part(ctx, s, dir, &out, web.unwrap())
+                    web_map_part(ctx, s, dir, &out, web.unwrap(), cross_links)
                 } else {
-                    board_rows(ctx, s, dir, &out, web.unwrap(), "w")
+                    board_rows(ctx, s, dir, &out, web.unwrap(), "w", cross_links)
                 }
             } else {
                 empty_part("web", "Web application")
@@ -6165,7 +6595,7 @@ fn design_book_with_cache(s: &Spec, dir: &Path, ctx: &BuildCache) -> String {
         panes.insert(
             "desktop",
             if has_desktop_content {
-                board_rows(ctx, s, dir, &out, desktop.unwrap(), "d")
+                board_rows(ctx, s, dir, &out, desktop.unwrap(), "d", cross_links)
             } else {
                 empty_part("desktop", "Desktop app")
             },
@@ -6193,7 +6623,7 @@ fn design_book_with_cache(s: &Spec, dir: &Path, ctx: &BuildCache) -> String {
         panes.insert(
             "reference",
             if reference.is_some() {
-                reference_part(ctx, s, dir, &out)
+                reference_part(ctx, s, dir, &out, &used_in.borrow())
             } else {
                 empty_part("reference", "Reference")
             },
@@ -6362,12 +6792,36 @@ pub fn design_book(s: &Spec, dir: &Path) -> String {
     design_book_with_cache(s, dir, &ctx)
 }
 
-pub fn build(s: &Spec, dir: &Path) -> PathBuf {
+pub struct BuildReport {
+    pub out: PathBuf,
+    pub older_than_board: usize,
+}
+
+pub fn older_than_board_line(count: usize) -> String {
+    if count == 1 {
+        "1 picture older than its board".into()
+    } else {
+        format!("{count} pictures older than their board")
+    }
+}
+
+pub fn build_report(s: &Spec, dir: &Path) -> BuildReport {
     let out = book_dir(dir);
     let _ = fs::create_dir_all(&out);
     let _ = fs::write(out.join("compare.html"), compare_book(s, dir));
-    let _ = fs::write(out.join("design.html"), design_book(s, dir));
-    out
+    let ctx = BuildCache::new();
+    let _ = fs::write(
+        out.join("design.html"),
+        design_book_with_cache(s, dir, &ctx),
+    );
+    BuildReport {
+        out,
+        older_than_board: ctx.stale_count(),
+    }
+}
+
+pub fn build(s: &Spec, dir: &Path) -> PathBuf {
+    build_report(s, dir).out
 }
 
 #[cfg(test)]

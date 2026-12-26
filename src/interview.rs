@@ -1,5 +1,5 @@
 use crate::spec::{
-    get, http_url, missing, parse, parse_part, set, store_id, value_string, Spec,
+    answered, get, http_url, missing, parse, parse_part, set, store_id, value_string, Spec,
     COMPETITOR_QUESTIONS, QUESTIONS,
 };
 use serde_norway::{Mapping, Value};
@@ -48,6 +48,149 @@ fn put<F: FnMut(&Spec)>(
         set(s, key, p);
         save(s);
         return;
+    }
+}
+
+const STORE_CARDS_ASK: &str =
+    "App Store header or search-card pictures? none, or header=x.png; Rival search=y.png";
+
+fn store_card_kind(kind: &str) -> bool {
+    matches!(kind, "header" | "search" | "phone")
+}
+
+fn store_cards_complete(s: &Spec) -> bool {
+    if !answered(get(s, "app.store.cards")) {
+        return false;
+    }
+    get(s, "competitors")
+        .and_then(Value::as_sequence)
+        .map(|cs| cs.iter().all(|c| answered(get(c, "store_cards"))))
+        .unwrap_or(true)
+}
+
+fn card_owner(s: &Spec, owner: &str) -> Option<Option<usize>> {
+    if matches!(owner.to_ascii_lowercase().as_str(), "app" | "own" | "me") {
+        return Some(None);
+    }
+    get(s, "competitors")
+        .and_then(Value::as_sequence)
+        .and_then(|cs| {
+            cs.iter().position(|c| {
+                get(c, "name")
+                    .map(value_string)
+                    .is_some_and(|name| name.eq_ignore_ascii_case(owner))
+            })
+        })
+        .map(Some)
+}
+
+fn split_card_key(key: &str) -> Option<(String, String)> {
+    let key = key.trim();
+    if store_card_kind(&key.to_ascii_lowercase()) {
+        return Some(("app".into(), key.to_ascii_lowercase()));
+    }
+    for (at, c) in key.char_indices().rev() {
+        if c != ' ' && c != '.' {
+            continue;
+        }
+        let kind = key[at + c.len_utf8()..].trim().to_ascii_lowercase();
+        if store_card_kind(&kind) {
+            let owner = key[..at].trim();
+            if !owner.is_empty() {
+                return Some((owner.to_string(), kind));
+            }
+        }
+    }
+    None
+}
+
+struct StoreCardAnswer {
+    owner: Option<usize>,
+    kind: String,
+    file: Option<String>,
+}
+
+fn parse_store_cards_answer(s: &Spec, raw: &str) -> Option<Vec<StoreCardAnswer>> {
+    let mut out = Vec::new();
+    for item in raw
+        .split([';', '\n'])
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+    {
+        let at = item.find('=')?;
+        if at == 0 {
+            return None;
+        }
+        let (owner, kind) = split_card_key(&item[..at])?;
+        let file = item[at + 1..].trim();
+        if file.is_empty() {
+            return None;
+        }
+        let file = if file == "-" || file.eq_ignore_ascii_case("none") {
+            None
+        } else {
+            Some(file.to_string())
+        };
+        out.push(StoreCardAnswer {
+            owner: card_owner(s, &owner)?,
+            kind,
+            file,
+        });
+    }
+    Some(out)
+}
+
+fn write_missing_store_card_answers(s: &mut Spec) {
+    if !answered(get(s, "app.store.cards")) {
+        set(s, "app.store.cards", Value::Sequence(vec![]));
+    }
+    if let Some(count) = get(s, "competitors")
+        .and_then(Value::as_sequence)
+        .map(|cs| cs.len())
+    {
+        for i in 0..count {
+            let key = format!("competitors.{i}.store_cards");
+            if !answered(get(s, &key)) {
+                set(s, &key, Value::Sequence(vec![]));
+            }
+        }
+    }
+}
+
+fn ask_store_cards<F: FnMut(&Spec)>(s: &mut Spec, ask: &mut Ask<'_>, save: &mut F) {
+    if store_cards_complete(s) {
+        return;
+    }
+    let mut prompt = STORE_CARDS_ASK.to_string();
+    while let Some(raw) = ask(&prompt) {
+        let answer = raw.trim();
+        if answer.is_empty() {
+            return;
+        }
+        if answer == "-" || answer.eq_ignore_ascii_case("none") {
+            write_missing_store_card_answers(s);
+            save(s);
+            return;
+        }
+        if let Some(entries) = parse_store_cards_answer(s, answer).filter(|xs| !xs.is_empty()) {
+            for entry in entries {
+                let key = match entry.owner {
+                    None => "app.store.cards".to_string(),
+                    Some(i) => format!("competitors.{i}.store_cards"),
+                };
+                push_mapping(
+                    s,
+                    &key,
+                    &[
+                        ("kind", Value::String(entry.kind)),
+                        ("file", entry.file.map(Value::String).unwrap_or(Value::Null)),
+                    ],
+                );
+            }
+            save(s);
+            return;
+        }
+        prompt = format!("Could not read that. {STORE_CARDS_ASK}");
     }
 }
 
@@ -193,4 +336,5 @@ pub fn interview<F: FnMut(&Spec)>(
     if !todo.iter().any(|x| x == "screens") && get(s, "parts.mobile").is_none() && wants_mobile {
         add_screens(s, false, ask, &mut save);
     }
+    ask_store_cards(s, ask, &mut save);
 }

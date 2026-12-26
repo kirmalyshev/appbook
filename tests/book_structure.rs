@@ -4,17 +4,18 @@
 // with English fallback inside one logical tile. The CDP harness below is self-contained:
 // it launches appbook::thumbs::ensure_chromium with remote debugging and evaluates JS over a
 // websocket (tungstenite), reading DOM facts back as JSON (serde_json).
-use appbook::books::build;
+use appbook::books::{build, build_report, capture_is_older, Board, BOARD_CAPTURE_GRACE_MS};
 use appbook::spec::{countries, get, load, not_on_store, set, value_string, Spec};
 use serde_json::{json, Value as J};
 use serde_norway::Value;
 use std::fs;
+use std::io::Write;
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tempfile::TempDir;
 use tungstenite::{connect, stream::MaybeTlsStream, Message, WebSocket};
 
@@ -621,7 +622,7 @@ fn design_parts_kinds_locales_tagged_figures_and_collapse() {
     );
     assert_matches(
         &facts["panes"]["pm"],
-        &json!({ "h2": 3, "kinds": ["board"], "untagged": 0 }),
+        &json!({ "h2": 3, "kinds": ["board", "ref"], "untagged": 0 }),
         "pm",
     );
     assert_matches(
@@ -645,6 +646,936 @@ fn design_parts_kinds_locales_tagged_figures_and_collapse() {
         facts["collapse"]
     );
     assert_eq!(facts["expanders"], json!(12));
+}
+
+fn set_mtime(path: &Path, secs: u64) {
+    let f = fs::OpenOptions::new().write(true).open(path).unwrap();
+    f.set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+        .unwrap();
+}
+
+fn figure_with_key<'a>(html: &'a str, key: &str) -> &'a str {
+    let marker = format!("data-key=\"{key}\"");
+    let at = html
+        .find(&marker)
+        .unwrap_or_else(|| panic!("no figure for {key}"));
+    let start = html[..at].rfind("<figure").unwrap_or(0);
+    let end = html[at..]
+        .find("</figure>")
+        .map(|x| at + x + "</figure>".len())
+        .unwrap_or(html.len());
+    &html[start..end]
+}
+
+#[test]
+fn freshness_marks_stale_board_captures_and_uses_the_shared_threshold() {
+    let _guard = test_lock();
+    let dir = mk();
+    let root = dir.path();
+    let yaml_path = root.join("appbook.yaml");
+    let original = fs::read_to_string(&yaml_path).unwrap();
+    let with_captures = original.replace(
+        "  mobile:
+    sections:",
+        "  mobile:
+    shots: custom/*.jpg
+    now: live/*.jpg
+    sections:",
+    );
+    assert_ne!(with_captures, original);
+    fs::write(&yaml_path, with_captures).unwrap();
+
+    let zero = Command::new(env!("CARGO_BIN_EXE_appbook"))
+        .args(["build", yaml_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(zero.status.success(), "zero-count build failed: {zero:?}");
+    let zero_stdout = String::from_utf8_lossy(&zero.stdout);
+    assert!(
+        !zero_stdout.contains("pictures older than"),
+        "{zero_stdout}"
+    );
+
+    let base = 1_700_000_000;
+    let shots = root.join("book/shots/boards");
+    fs::create_dir_all(&shots).unwrap();
+    fs::create_dir_all(root.join("custom")).unwrap();
+    fs::create_dir_all(root.join("live")).unwrap();
+    for file in [
+        shots.join("home-390.jpg"),
+        shots.join("onboarding-1-welcome-390.jpg"),
+        shots.join("home-fresh-390.jpg"),
+        root.join("custom/onboarding-2-goal-390.jpg"),
+        root.join("custom/home-own-fresh-390.jpg"),
+        root.join("live/onboarding-1-welcome-390.jpg"),
+    ] {
+        fs::write(&file, "jpg").unwrap();
+        set_mtime(&file, base);
+    }
+    let fresh_board = root.join("boards/home-fresh.html");
+    let home_html = fs::read_to_string(root.join("boards/home.html")).unwrap();
+    fs::write(
+        &fresh_board,
+        home_html
+            .replace(r#"<link rel="stylesheet" href="board.css">"#, "")
+            .replace("<title>Today", "<title>Fresh"),
+    )
+    .unwrap();
+
+    set_mtime(root.join("boards/home.html").as_path(), base + 10);
+    set_mtime(root.join("boards/board.css").as_path(), base + 3_600);
+    set_mtime(
+        root.join("boards/onboarding-1-welcome.html").as_path(),
+        base + 3_600,
+    );
+    set_mtime(
+        root.join("boards/onboarding-2-goal.html").as_path(),
+        base + 3_600,
+    );
+    let own_fresh_board = root.join("boards/home-own-fresh.html");
+    fs::write(
+        &own_fresh_board,
+        home_html
+            .replace(r#"<link rel="stylesheet" href="board.css">"#, "")
+            .replace("<title>Today", "<title>Own fresh"),
+    )
+    .unwrap();
+    set_mtime(&fresh_board, base + 1);
+    set_mtime(&own_fresh_board, base + 1);
+
+    let spec = load(&yaml_path);
+    let report = build_report(&spec, root);
+    let html = fs::read_to_string(report.out.join("design.html")).unwrap();
+    assert_eq!(report.older_than_board, 3);
+    assert_eq!(html.matches("Older than its board").count(), 3);
+
+    let home = figure_with_key(&html, "boards/home");
+    assert!(home.contains("Older than its board"), "{home}");
+    assert!(
+        home.contains("Board files: 2023-11-14 23:13:20 UTC · capture: 2023-11-14 22:13:20 UTC"),
+        "{home}"
+    );
+    let custom = figure_with_key(&html, "boards/onboarding-2-goal");
+    assert!(custom.contains("Older than its board"), "{custom}");
+    let fresh = figure_with_key(&html, "boards/home-fresh");
+    assert!(fresh.contains("Older than its board"), "{fresh}");
+    let own_fresh = figure_with_key(&html, "boards/home-own-fresh");
+    assert!(!own_fresh.contains("Older than its board"), "{own_fresh}");
+    let live = figure_with_key(&html, "boards/onboarding-1-welcome");
+    assert!(live.contains("class=\"cap\""), "{live}");
+    assert!(!live.contains("Older than its board"), "{live}");
+
+    let base_ms = base as u128 * 1_000;
+    assert!(capture_is_older(base_ms + 1_000, base_ms, 0));
+    assert!(!capture_is_older(
+        base_ms + 1_000,
+        base_ms,
+        BOARD_CAPTURE_GRACE_MS
+    ));
+    assert!(!capture_is_older(
+        base_ms + 119_000,
+        base_ms,
+        BOARD_CAPTURE_GRACE_MS
+    ));
+    assert!(capture_is_older(
+        base_ms + 120_000,
+        base_ms,
+        BOARD_CAPTURE_GRACE_MS
+    ));
+    let board = Board {
+        section: "Home".into(),
+        file: fresh_board.clone(),
+        href: "../boards/home-fresh.html".into(),
+        shot: "shots/boards/home-fresh-390.jpg".into(),
+        w: 390,
+        h: 844,
+        locale: None,
+    };
+    assert!(appbook::thumbs::stale(&board, &report.out));
+
+    let cli = Command::new(env!("CARGO_BIN_EXE_appbook"))
+        .args(["build", yaml_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(cli.status.success(), "build failed: {cli:?}");
+    let stdout = String::from_utf8_lossy(&cli.stdout);
+    assert_eq!(
+        stdout.matches("3 pictures older than their board").count(),
+        1,
+        "{stdout}"
+    );
+}
+
+#[test]
+fn freshness_count_counts_each_capture_path_once() {
+    let _guard = test_lock();
+    let dir = mk();
+    let root = dir.path();
+    let map_path = root.join("web-map.json");
+    let map = fs::read_to_string(&map_path).unwrap();
+    let mut rows: serde_json::Value = serde_json::from_str(&map).unwrap();
+    let row = rows
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|row| row["now"].is_null())
+        .expect("web-map fallback row not found");
+    row["now"] = json!("missing-now.png");
+    fs::write(&map_path, serde_json::to_string_pretty(&rows).unwrap()).unwrap();
+
+    let base = 1_700_000_000;
+    let capture = root.join("book/shots/boards/web-home-1280.jpg");
+    fs::create_dir_all(capture.parent().unwrap()).unwrap();
+    fs::write(&capture, "jpg").unwrap();
+    set_mtime(&capture, base);
+    set_mtime(root.join("boards/web-home.html").as_path(), base + 3_600);
+
+    let spec = load(&root.join("appbook.yaml"));
+    let report = build_report(&spec, root);
+    let html = fs::read_to_string(report.out.join("design.html")).unwrap();
+    assert_eq!(
+        html.matches("Older than its board").count(),
+        3,
+        "the same old capture is shown as first target, fallback Now, and fallback target"
+    );
+    assert_eq!(
+        report.older_than_board, 1,
+        "the count line counts distinct capture paths, not tiles"
+    );
+}
+
+#[test]
+fn jump_links_clear_only_hiding_filter_keep_hash_and_back() {
+    let _guard = test_lock();
+    let dir = mk();
+    fs::copy(
+        dir.path().join("store-frames/de-DE/01-home.jpg"),
+        dir.path().join("store-frames/de-DE/03-de-only.jpg"),
+    )
+    .unwrap();
+    fs::copy(
+        dir.path().join("boards/home.html"),
+        dir.path().join("boards/home-x=y.html"),
+    )
+    .unwrap();
+    let s = load(&dir.path().join("appbook.yaml"));
+    build(&s, dir.path());
+    let mut br = Browser::launch();
+
+    let page = br.open_book(dir.path(), "design.html");
+    br.rpc(
+        "Emulation.setEmulatedMedia",
+        json!({ "features": [{ "name": "prefers-reduced-motion", "value": "reduce" }] }),
+        Some(&page),
+    );
+    br.pick(&page, "type", "store");
+    let before = br.eval(
+        &page,
+        r##"(() => ({
+      targetVisible: document.getElementById("m-paywall").checkVisibility(),
+      linkHidden: document.querySelector('a[href="#m-paywall"]').hidden,
+      hash: location.hash,
+    }))()"##,
+    );
+    assert_eq!(before["targetVisible"], json!(false));
+    assert_eq!(before["linkHidden"], json!(true), "{before}");
+    assert!(before["hash"].as_str().unwrap_or("").contains("type=store"));
+    br.eval(
+        &page,
+        r##"(() => { const a = document.createElement("a"); a.href = "#m-paywall"; a.textContent = "paywall"; document.querySelector(".fb").after(a); a.click(); })()"##,
+    );
+    let jumped = br.eval(
+        &page,
+        r#"(() => ({
+      part: document.querySelector('input[name="part"]:checked').value,
+      loc: document.querySelector('input[name="loc"]:checked').value,
+      type: document.querySelector('input[name="type"]:checked').value,
+      open: document.getElementById("m-paywall").closest("details").open,
+      visible: document.getElementById("m-paywall").checkVisibility(),
+      top: document.getElementById("m-paywall").getBoundingClientRect().top,
+      marked: document.getElementById("m-paywall").classList.contains("jumped"),
+      animation: getComputedStyle(document.getElementById("m-paywall")).animationName,
+      reduced: matchMedia("(prefers-reduced-motion: reduce)").matches,
+      hash: location.hash,
+      to: new URLSearchParams(location.hash.slice(1)).get("to"),
+    }))()"#,
+    );
+    assert_eq!(jumped["part"], json!("mobile"));
+    assert_eq!(jumped["loc"], json!("en"));
+    assert_eq!(jumped["type"], json!("all"));
+    assert_eq!(jumped["open"], json!(true));
+    assert_eq!(jumped["visible"], json!(true));
+    assert_eq!(jumped["marked"], json!(true));
+    assert_eq!(jumped["reduced"], json!(true));
+    assert_eq!(jumped["animation"], json!("none"));
+    assert_eq!(jumped["to"], json!("m-paywall"));
+    assert!(
+        jumped["top"].as_f64().unwrap_or(-1.0) >= 0.0
+            && jumped["top"].as_f64().unwrap_or(1000.0) < 220.0,
+        "jump target is not scrolled near the top: {jumped}"
+    );
+    assert!(
+        jumped["hash"]
+            .as_str()
+            .unwrap_or("")
+            .contains("part=mobile")
+            && jumped["hash"].as_str().unwrap_or("").contains("type=all"),
+        "jump hash missing state: {jumped}"
+    );
+
+    br.eval(&page, "history.back(); true");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let back = br.eval(
+            &page,
+            r#"(() => ({
+          type: document.querySelector('input[name="type"]:checked')?.value,
+          hash: location.hash,
+        }))()"#,
+        );
+        if back["type"] == json!("store")
+            && back["hash"].as_str().unwrap_or("").contains("type=store")
+        {
+            assert!(
+                !back["hash"].as_str().unwrap_or("").contains("to="),
+                "back hash still has a jump target: {back}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Back did not restore the pre-jump filter within 5s: {back}"
+        );
+        sleep(Duration::from_millis(30));
+    }
+
+    br.pick(&page, "type", "all");
+    let scroll_y = br
+        .eval(
+            &page,
+            r#"(() => {
+          const y = Math.min(700, document.documentElement.scrollHeight - innerHeight);
+          window.dispatchEvent(new WheelEvent("wheel"));
+          scrollTo(0, y);
+          return scrollY;
+        })()"#,
+        )
+        .as_f64()
+        .unwrap();
+    br.eval(
+        &page,
+        r##"(() => { const a = document.createElement("a"); a.href = "#r-fitfable"; a.textContent = "FitFable"; document.querySelector(".fb").after(a); a.click(); })()"##,
+    );
+    let cross = br.eval(
+        &page,
+        r#"(() => ({
+      part: document.querySelector('input[name="part"]:checked').value,
+      visible: document.getElementById("r-fitfable").checkVisibility(),
+    }))()"#,
+    );
+    assert_eq!(cross["part"], json!("reference"));
+    assert_eq!(cross["visible"], json!(true));
+    br.eval(&page, "history.back(); true");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let back = br.eval(
+            &page,
+            r#"(() => ({
+          part: document.querySelector('input[name="part"]:checked')?.value,
+          y: scrollY,
+        }))()"#,
+        );
+        if back["part"] == json!("mobile")
+            && (back["y"].as_f64().unwrap_or(-1000.0) - scroll_y).abs() <= 4.0
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Back did not restore part and scroll within 5s: got {back}, want y {scroll_y}"
+        );
+        sleep(Duration::from_millis(30));
+    }
+    br.eval(&page, "history.forward(); true");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let forward = br.eval(
+            &page,
+            r#"(() => ({
+          part: document.querySelector('input[name="part"]:checked')?.value,
+          visible: document.getElementById("r-fitfable")?.checkVisibility(),
+        }))()"#,
+        );
+        if forward["part"] == json!("reference") && forward["visible"] == json!(true) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Forward did not show the jump target within 5s: {forward}"
+        );
+        sleep(Duration::from_millis(30));
+    }
+
+    let tile_key = "boards/web-home#1280#target";
+    let tile_url = format!(
+        "file://{}#part=mobile&type=live&to=boards%2Fweb-home%231280%23target",
+        dir.path().join("book/design.html").display()
+    );
+    let tile = br.page(&tile_url);
+    let tile_facts = br.eval(
+        &tile,
+        &format!(
+            r#"(() => {{
+          const t = [...document.querySelectorAll("[data-key]")].find((a) => a.dataset.key == {tile_key:?});
+          return {{
+            part: document.querySelector('input[name="part"]:checked').value,
+            loc: document.querySelector('input[name="loc"]:checked').value,
+            type: document.querySelector('input[name="type"]:checked').value,
+            visible: t?.checkVisibility(),
+            marked: t?.classList.contains("jumped"),
+            to: new URLSearchParams(location.hash.slice(1)).get("to"),
+          }};
+        }})()"#,
+        ),
+    );
+    assert_eq!(tile_facts["part"], json!("web"));
+    assert_eq!(tile_facts["loc"], json!("en"));
+    assert_eq!(tile_facts["type"], json!("all"));
+    assert_eq!(tile_facts["visible"], json!(true));
+    assert_eq!(tile_facts["marked"], json!(true));
+    assert_eq!(tile_facts["to"], json!(tile_key));
+
+    let slow = TcpListener::bind("127.0.0.1:0").unwrap();
+    let slow_port = slow.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in slow.incoming().flatten() {
+            std::thread::spawn(move || {
+                sleep(Duration::from_millis(350));
+                let body = r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="360"><rect width="120" height="360" fill="#888"/></svg>"##;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream
+                    .try_clone()
+                    .and_then(|mut x| x.write_all(response.as_bytes()));
+            });
+        }
+    });
+    let before_slow = br.eval(
+        &tile,
+        &format!(
+            r#"(() => {{
+          const t = [...document.querySelectorAll("[data-key]")].find((a) => a.dataset.key == {tile_key:?});
+          return t?.getBoundingClientRect().top;
+        }})()"#,
+        ),
+    )
+    .as_f64()
+    .unwrap();
+    br.eval(
+        &tile,
+        &format!(
+            r#"(() => {{
+          const t = [...document.querySelectorAll("[data-key]")].find((a) => a.dataset.key == {tile_key:?});
+          const row = t.closest(".row");
+          const img = new Image();
+          img.alt = "slow";
+          img.src = "http://127.0.0.1:{slow_port}/slow.svg";
+          row.insertBefore(img, row.querySelector(".fs"));
+        }})()"#,
+        ),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let late = br.eval(
+            &tile,
+            &format!(
+                r#"(() => {{
+              const t = [...document.querySelectorAll("[data-key]")].find((a) => a.dataset.key == {tile_key:?});
+              const img = [...document.images].find((x) => x.alt === "slow");
+              return {{
+                loaded: img?.complete && img?.naturalWidth > 0,
+                top: t?.getBoundingClientRect().top,
+              }};
+            }})()"#,
+            ),
+        );
+        if late["loaded"] == json!(true) {
+            assert!(
+                (late["top"].as_f64().unwrap_or(-1000.0) - before_slow).abs() <= 2.0,
+                "late image moved the copied-link target: before {before_slow}, after {late}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "slow image did not load within 5s: {late}"
+        );
+        sleep(Duration::from_millis(30));
+    }
+
+    let store_url = format!(
+        "file://{}#part=mobile&loc=en&type=all&to=store-03-de-only.jpg",
+        dir.path().join("book/design.html").display()
+    );
+    let store = br.page(&store_url);
+    let store_facts = br.eval(
+        &store,
+        r#"(() => {
+      const t = [...document.querySelectorAll("[data-key]")].find((a) => a.dataset.key === "store-03-de-only.jpg");
+      return {
+        part: document.querySelector('input[name="part"]:checked').value,
+        loc: document.querySelector('input[name="loc"]:checked').value,
+        type: document.querySelector('input[name="type"]:checked').value,
+        visible: t?.checkVisibility(),
+        locale: t?.dataset.l,
+        to: new URLSearchParams(location.hash.slice(1)).get("to"),
+      };
+    })()"#,
+    );
+    assert_eq!(store_facts["part"], json!("store"));
+    assert_eq!(store_facts["loc"], json!("all"));
+    assert_eq!(store_facts["type"], json!("all"));
+    assert_eq!(store_facts["visible"], json!(true));
+    assert_eq!(store_facts["locale"], json!("de"));
+    assert_eq!(store_facts["to"], json!("store-03-de-only.jpg"));
+
+    let legacy = br.page(&format!(
+        "file://{}#m-home",
+        dir.path().join("book/design.html").display()
+    ));
+    let legacy_facts = br.eval(
+        &legacy,
+        r#"(() => ({
+      part: document.querySelector('input[name="part"]:checked').value,
+      visible: document.getElementById("m-home").checkVisibility(),
+      to: new URLSearchParams(location.hash.slice(1)).get("to"),
+    }))()"#,
+    );
+    assert_eq!(legacy_facts["part"], json!("mobile"));
+    assert_eq!(legacy_facts["visible"], json!(true));
+    assert_eq!(legacy_facts["to"], json!("m-home"));
+
+    let fresh = br.open_book(dir.path(), "design.html");
+    assert_eq!(br.eval(&fresh, "location.hash"), json!(""));
+    let start_y = br
+        .eval(&fresh, r#"(() => { window.dispatchEvent(new WheelEvent("wheel")); scrollTo(0, 300); return scrollY; })()"#)
+        .as_f64()
+        .unwrap();
+    let informed = br.eval(
+        &fresh,
+        r#"(() => {
+      const a = document.querySelector(".pm .informed a");
+      if (!a) throw new Error("no informed link");
+      a.click();
+      return {
+        target: decodeURIComponent(a.hash.slice(1)),
+        part: document.querySelector('input[name="part"]:checked').value,
+      };
+    })()"#,
+    );
+    assert_eq!(informed["part"], json!("reference"));
+    let ref_target = informed["target"].as_str().unwrap().to_string();
+    br.eval(&fresh, "history.back(); true");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let back = br.eval(
+            &fresh,
+            r#"(() => ({
+          part: document.querySelector('input[name="part"]:checked')?.value,
+          hash: location.hash,
+          y: scrollY,
+        }))()"#,
+        );
+        if back["part"] == json!("mobile")
+            && back["hash"].as_str().unwrap_or("x").is_empty()
+            && (back["y"].as_f64().unwrap_or(-1000.0) - start_y).abs() <= 4.0
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Back from a fresh book did not restore the original part, hash and scroll: {back}"
+        );
+        sleep(Duration::from_millis(30));
+    }
+
+    br.eval(&fresh, "history.forward(); true");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let forward = br.eval(
+            &fresh,
+            &format!(
+                r#"(() => {{
+              const t = [...document.querySelectorAll("[data-key]")].find((a) => a.dataset.key === {ref_target:?});
+              return {{
+                part: document.querySelector('input[name="part"]:checked')?.value,
+                visible: t?.checkVisibility(),
+              }};
+            }})()"#
+            ),
+        );
+        if forward["part"] == json!("reference") && forward["visible"] == json!(true) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Forward did not reopen the reference target within 5s: {forward}"
+        );
+        sleep(Duration::from_millis(30));
+    }
+    let moved = br.eval(
+        &fresh,
+        r#"(() => {
+      window.dispatchEvent(new WheelEvent("wheel"));
+      const before = scrollY;
+      scrollTo(0, before + 150);
+      return { before, after: scrollY };
+    })()"#,
+    );
+    assert!(
+        moved["after"].as_f64().unwrap_or(0.0) - moved["before"].as_f64().unwrap_or(0.0) >= 100.0,
+        "reference page could not scroll on by 150: {moved}"
+    );
+    let stored_y = moved["after"].as_f64().unwrap();
+    br.eval(
+        &fresh,
+        &format!(
+            r#"(() => {{
+          const f = [...document.querySelectorAll("[data-key]")].find((a) => a.dataset.key === {ref_target:?} && a.checkVisibility());
+          const a = f && [...f.querySelectorAll(".usedin a")].find((x) => x.checkVisibility());
+          if (!a) throw new Error("no used-in link");
+          a.click();
+          return true;
+        }})()"#
+        ),
+    );
+    br.eval(&fresh, "history.back(); true");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let back = br.eval(
+            &fresh,
+            r#"(() => ({
+          part: document.querySelector('input[name="part"]:checked')?.value,
+          y: scrollY,
+          to: new URLSearchParams(location.hash.slice(1)).get("to"),
+        }))()"#,
+        );
+        if back["part"] == json!("reference")
+            && back["to"].as_str().is_some_and(|x| x == ref_target)
+            && (back["y"].as_f64().unwrap_or(-1000.0) - stored_y).abs() <= 4.0
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Back did not prefer the stored scroll place over the target: got {back}, want y {stored_y}"
+        );
+        sleep(Duration::from_millis(30));
+    }
+
+    br.eval(
+        &fresh,
+        r##"(() => { const a = document.createElement("a"); a.href = "#boards%2Fhome-x%3Dy"; a.textContent = "equals"; document.querySelector(".fb").after(a); a.click(); })()"##,
+    );
+    let equals = br.eval(
+        &fresh,
+        r#"(() => {
+      const t = [...document.querySelectorAll("[data-key]")].find((a) => a.dataset.key === "boards/home-x=y");
+      return {
+        part: document.querySelector('input[name="part"]:checked')?.value,
+        visible: t?.checkVisibility(),
+      };
+    })()"#,
+    );
+    assert_eq!(equals["part"], json!("mobile"));
+    assert_eq!(equals["visible"], json!(true));
+}
+
+#[test]
+fn jump_targets_clear_the_sticky_filter_bar() {
+    let _guard = test_lock();
+    let dir = mk();
+    let s = load(&dir.path().join("appbook.yaml"));
+    build(&s, dir.path());
+    let mut br = Browser::launch();
+
+    for width in [1440, 1000, 390] {
+        let page = br.open_book(dir.path(), "design.html");
+        br.set_viewport(&page, width, 800, false);
+        let facts = br.eval(
+            &page,
+            r##"(() => {
+              const a = document.querySelector('.pm .informed a');
+              if (!a) throw new Error('no informed link');
+              const key = decodeURIComponent(a.hash.slice(1));
+              a.click();
+              const t = [...document.querySelectorAll('[data-key]')].find((x) => x.dataset.key === key && x.checkVisibility());
+              if (!t) throw new Error('no visible jump target ' + key);
+              const bar = document.querySelector('.fb').getBoundingClientRect();
+              const tile = t.getBoundingClientRect();
+              return { key, top: tile.top, barBottom: bar.bottom, width: innerWidth };
+            })()"##,
+        );
+        assert_eq!(facts["width"].as_u64().unwrap_or(0), width as u64);
+        assert!(
+            facts["top"].as_f64().unwrap_or(-1000.0) + 0.5
+                >= facts["barBottom"].as_f64().unwrap_or(1000.0),
+            "jump target top must clear the filter bar at {width}px: {facts}"
+        );
+    }
+}
+
+#[test]
+fn back_inside_one_part_does_not_keep_scrolling_to_the_old_target() {
+    let _guard = test_lock();
+    let dir = mk();
+    let s = load(&dir.path().join("appbook.yaml"));
+    build(&s, dir.path());
+    let mut br = Browser::launch();
+    let page = br.open_book(dir.path(), "design.html");
+    br.set_viewport(&page, 1000, 700, false);
+
+    br.eval(
+        &page,
+        r#"(() => { window.dispatchEvent(new WheelEvent("wheel")); scrollTo(0, 20); return true; })()"#,
+    );
+    br.eval(
+        &page,
+        r##"(() => {
+          const a = document.querySelector('.pm .nav a[href="#m-home"]');
+          if (!a) throw new Error('no same-part section link');
+          a.click();
+          return true;
+        })()"##,
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let y = br.eval(&page, "scrollY").as_f64().unwrap_or(0.0);
+        if y > 500.0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "same-part jump did not scroll down: y {y}"
+        );
+        sleep(Duration::from_millis(30));
+    }
+
+    br.eval(&page, "history.back(); true");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let y = br.eval(&page, "scrollY").as_f64().unwrap_or(-1000.0);
+        if (y - 20.0).abs() <= 4.0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Back did not restore y 20 within 5s: y {y}"
+        );
+        sleep(Duration::from_millis(30));
+    }
+
+    br.eval(
+        &page,
+        r#"(() => {
+          const img = new Image();
+          img.alt = 'late picture';
+          document.body.append(img);
+          img.src = '../assets/favicon.png';
+          img.dispatchEvent(new Event('load'));
+          return img.isConnected;
+        })"#,
+    );
+    let y = br.eval(&page, "scrollY").as_f64().unwrap_or(-1000.0);
+    assert!(
+        (y - 20.0).abs() <= 4.0,
+        "a late picture after Back moved the reader to the old target: y {y}"
+    );
+}
+
+#[test]
+fn informed_links_follow_reference_membership_and_collapse_width_variants() {
+    let _guard = test_lock();
+    let dir = mk();
+    for width in [390, 1280] {
+        let variant = fs::read_to_string(dir.path().join("boards/home.html"))
+            .unwrap()
+            .replace("<title>Today", &format!("<title>Today {width}"));
+        fs::write(
+            dir.path().join(format!("boards/home-{width}.html")),
+            variant,
+        )
+        .unwrap();
+    }
+    let yaml_path = dir.path().join("appbook.yaml");
+    let original = fs::read_to_string(&yaml_path).unwrap();
+    let mapped = original.replace(
+        "        boards/home: ref/nutrifaux/product/home-plan.png",
+        "        boards/home: ref/nutrifaux/product/home-plan.png\n        boards/home-390: ref/nutrifaux/product/home-plan.png\n        boards/home-1280: ref/nutrifaux/product/home-plan.png",
+    );
+    assert_ne!(mapped, original, "demo beside mapping not found");
+    fs::write(&yaml_path, &mapped).unwrap();
+    let s = load(&yaml_path);
+    build(&s, dir.path());
+    let html = fs::read_to_string(dir.path().join("book/design.html")).unwrap();
+
+    let informed: Vec<&str> = html
+        .match_indices("<p class=\"xref informed\">")
+        .map(|(at, _)| {
+            let end = html[at..].find("</p>").unwrap() + at;
+            &html[at..end]
+        })
+        .collect();
+    assert_eq!(
+        informed.len(),
+        3,
+        "home and its two width rows: {informed:?}"
+    );
+    for line in &informed {
+        assert_eq!(
+            line.matches("<a ").count(),
+            1,
+            "one linkable capture: {line}"
+        );
+        assert!(line.contains("NutriFaux · Home Plan"), "{line}");
+        assert!(
+            line.contains("r-nutrifaux-ref%2Fnutrifaux%2Fproduct%2Fhome-plan.png"),
+            "{line}"
+        );
+        assert!(!line.contains("FitFable · Product Plan"), "{line}");
+    }
+    assert!(
+        html.contains("FitFable · Product Plan"),
+        "the loose capture still stands beside the board"
+    );
+    assert!(
+        !html.contains("r-fitfable-inspiration"),
+        "no dead link to a capture outside the Reference folders"
+    );
+
+    let used: Vec<&str> = html
+        .match_indices("<div class=\"xref usedin\">")
+        .map(|(at, _)| {
+            let end = html[at..].find("</div>").unwrap() + at;
+            &html[at..end]
+        })
+        .collect();
+    assert_eq!(used.len(), 1, "one Reference picture has one Used in line");
+    assert_eq!(
+        used[0].matches("<a ").count(),
+        1,
+        "width variants collapse to one screen link: {}",
+        used[0]
+    );
+    assert!(
+        used[0].contains("href=\"#boards%2Fhome\""),
+        "the return link names the base screen row: {}",
+        used[0]
+    );
+    assert!(used[0].contains("Today"), "{}", used[0]);
+
+    let off = mapped.replace("  reference: {}", "  reference: false");
+    assert_ne!(off, mapped, "reference setting not found");
+    fs::write(&yaml_path, off).unwrap();
+    let s = load(&yaml_path);
+    build(&s, dir.path());
+    let off_html = fs::read_to_string(dir.path().join("book/design.html")).unwrap();
+    assert!(
+        !off_html.contains("xref informed"),
+        "Reference off: no Informed by links"
+    );
+    assert!(
+        off_html.contains("NutriFaux · Home Plan") && off_html.contains("FitFable · Product Plan"),
+        "Reference off: the beside captures themselves remain"
+    );
+}
+
+#[test]
+fn informed_by_and_used_in_links_jump_both_ways() {
+    let _guard = test_lock();
+    let dir = mk();
+    let s = load(&dir.path().join("appbook.yaml"));
+    build(&s, dir.path());
+    let mut br = Browser::launch();
+    let page = br.open_book(dir.path(), "design.html");
+    br.pick(&page, "part", "mobile");
+    let start = br.eval(
+        &page,
+        r#"(() => {
+      const line = document.querySelector(".pm .informed");
+      return {
+        lines: document.querySelectorAll(".pm .informed").length,
+        links: [...(line?.querySelectorAll("a") ?? [])].map((a) => a.textContent),
+      };
+    })()"#,
+    );
+    assert_eq!(start["lines"], json!(1));
+    assert_eq!(start["links"], json!(["NutriFaux · Home Plan"]));
+
+    br.eval(
+        &page,
+        r#"document.querySelector(".pm .informed a").click(); true"#,
+    );
+    let reference_key = "r-nutrifaux-ref/nutrifaux/product/home-plan.png";
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let at = br.eval(
+            &page,
+            &format!(
+                r#"(() => {{
+              const t = [...document.querySelectorAll("[data-key]")].find((a) => a.dataset.key == {reference_key:?});
+              return {{
+                part: document.querySelector('input[name="part"]:checked')?.value,
+                visible: t?.checkVisibility(),
+                used: t?.querySelector(".usedin a")?.textContent,
+              }};
+            }})()"#
+            ),
+        );
+        if at["part"] == json!("reference") && at["visible"] == json!(true) {
+            assert_eq!(at["used"], json!("Today"));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Informed by did not open the Reference capture within 5s: {at}"
+        );
+        sleep(Duration::from_millis(30));
+    }
+
+    br.eval(
+        &page,
+        &format!(
+            r#"(() => {{
+          const t = [...document.querySelectorAll("[data-key]")].find((a) => a.dataset.key == {reference_key:?});
+          t.querySelector(".usedin a").click();
+        }})()"#
+        ),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let back = br.eval(
+            &page,
+            r#"(() => {
+          const t = [...document.querySelectorAll("[data-key]")].find((a) => a.dataset.key === "boards/home");
+          return {
+            part: document.querySelector('input[name="part"]:checked')?.value,
+            visible: t?.checkVisibility(),
+          };
+        })()"#,
+        );
+        if back["part"] == json!("mobile") && back["visible"] == json!(true) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Used in did not return to the board within 5s: {back}"
+        );
+        sleep(Duration::from_millis(30));
+    }
 }
 
 #[test]
