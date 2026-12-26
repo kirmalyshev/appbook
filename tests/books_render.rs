@@ -1243,6 +1243,44 @@ fn a_capture_of_a_board_known_only_by_a_step_or_the_web_map_stays_that_board_s()
 }
 
 #[test]
+fn a_web_now_capture_never_comes_from_another_language() {
+    let book = |captures: &[&str]| {
+        let t = tmp();
+        let dir = t.path();
+        fs::create_dir_all(dir.join("boards/de")).unwrap();
+        fs::write(dir.join("boards/de/home.html"), "<p>x</p>").unwrap();
+        for f in captures {
+            fs::create_dir_all(dir.join(f).parent().unwrap()).unwrap();
+            fs::write(dir.join(f), "").unwrap();
+        }
+        fs::write(
+            dir.join("map.json"),
+            r#"[{"now":"home-390.png","target":"boards/de/home.html","screen":"home","state":"today","width":390}]"#,
+        )
+        .unwrap();
+        let s = yaml(
+            "market:
+  locales: [en, de]
+parts:
+  web:
+    map: map.json
+    base: .
+    now: web-shots/**/*.jpg
+    sections:
+      - section: Home
+        screens: [home]
+",
+        );
+        design_book(&s, dir)
+    };
+    let both = book(&["web-shots/en/home-390.jpg", "web-shots/de/home-390.jpg"]);
+    assert!(both.contains("class=\"cap\" href=\"../web-shots/de/home-390.jpg\""));
+    assert!(!both.contains("../web-shots/en/home-390.jpg"));
+    let wrong_only = book(&["web-shots/en/home-390.jpg"]);
+    assert!(!wrong_only.contains("../web-shots/en/home-390.jpg"));
+}
+
+#[test]
 fn a_capture_s_language_is_read_inside_the_project() {
     let shown = |project: &str, locales: &str, capture: &str, board: &str| {
         let t = tmp();

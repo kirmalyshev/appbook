@@ -612,7 +612,7 @@ fn design_parts_kinds_locales_tagged_figures_and_collapse() {
     );
     assert_matches(
         &facts["panes"]["pa"],
-        &json!({ "h2": 3, "kinds": ["store"], "untagged": 0 }),
+        &json!({ "h2": 2, "kinds": ["store"], "untagged": 0 }),
         "pa",
     );
     assert_matches(

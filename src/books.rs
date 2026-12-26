@@ -38,8 +38,6 @@ static META_CONTENT_ATTR_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static HTML_EXT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\.html?$").unwrap());
 static LEADING_NUM_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d+[-_]").unwrap());
-static CAPTURE_LOCALE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^([a-z]{2}(?:-[a-z]{2})?)-(.+)$").unwrap());
 static FLAT_GLOB_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:^|[\\/])\*\.(jpe?g|png|webp)$").unwrap());
 static FLAT_EXT_RE: LazyLock<Regex> =
@@ -881,6 +879,26 @@ fn locale_piece(piece: &str, first: bool) -> bool {
             || (piece.len() == 3 && piece.bytes().all(|b| b.is_ascii_digit()))
             || (piece.len() == 4 && piece.bytes().all(|b| b.is_ascii_alphabetic()))
     }
+}
+
+/// The locale-looking beginning of a capture stem, before the board name it belongs to.
+fn leading_locale_token(stem: &str) -> Option<(String, usize)> {
+    let parts: Vec<&str> = stem.split(['-', '_']).filter(|p| !p.is_empty()).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    for len in (1..=3).rev() {
+        if parts.len() <= len {
+            continue;
+        }
+        let piece = &parts[..len];
+        if locale_piece(piece[0], true) && piece[1..].iter().all(|p| locale_piece(p, false)) {
+            let token = piece.join("-");
+            let used = token.len() + 1;
+            return Some((token, used));
+        }
+    }
+    None
 }
 
 /// The locale-looking ending of a file stem, when it is a suffix of a longer name.
@@ -3812,14 +3830,8 @@ fn capture_probe(file: &Path, locales: &[String]) -> (PathBuf, String) {
         name.truncate(name.len().saturating_sub(suffix_len));
         return (file.to_path_buf(), name);
     }
-    let prefixed = CAPTURE_LOCALE_RE.captures(&stripped).and_then(|c| {
-        let raw = c.get(1)?.as_str();
-        match_locale_token(raw, locales).map(|_| {
-            (
-                raw.to_string(),
-                c.get(2).map(|x| x.as_str().to_string()).unwrap_or_default(),
-            )
-        })
+    let prefixed = leading_locale_token(&stripped).and_then(|(raw, used)| {
+        match_locale_token(&raw, locales).map(|_| (raw, stripped[used..].to_string()))
     });
     if let Some((raw, rest)) = prefixed {
         let mut probe = file.to_path_buf();
@@ -4582,8 +4594,9 @@ fn landing_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, landing: &Ma
             .captures(f.file_name().and_then(|x| x.to_str()).unwrap_or_default())
             .and_then(|c| c.get(1).unwrap().as_str().parse::<u32>().ok())
             .unwrap_or(1280);
-        let locale = path_locale(ctx, dir, &f, &locales).unwrap_or_else(|| dflt.clone());
-        let logical = capture_logical_key(ctx, dir, &f, &locales);
+        let (probe, _) = capture_probe(&f, &locales);
+        let locale = path_locale(ctx, dir, &probe, &locales).unwrap_or_else(|| dflt.clone());
+        let logical = capture_logical_key(ctx, dir, &probe, &locales);
         let generated = logical.starts_with("book/shots/landing/");
         let label = if generated {
             logical
@@ -4674,18 +4687,6 @@ fn web_map_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, web: &Mappin
         &names,
     ));
     let now_files = ctx.scan_files(dir, web.get(yaml_key("now")), true);
-    let now_by_name: HashMap<String, PathBuf> = now_files
-        .iter()
-        .map(|f| {
-            (
-                f.file_name()
-                    .and_then(|x| x.to_str())
-                    .unwrap_or_default()
-                    .to_lowercase(),
-                f.clone(),
-            )
-        })
-        .collect();
     let configured: Vec<Mapping> = web
         .get(yaml_key("sections"))
         .and_then(Value::as_sequence)
@@ -4769,7 +4770,35 @@ fn web_map_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, web: &Mappin
                         .map(|t| path_locale(ctx, dir, t, &locales).unwrap_or_else(|| dflt.clone()))
                         .unwrap_or_else(|| dflt.clone());
                     let key_base = target.as_ref().map(|t| logical_key(ctx, dir, t, &locales)).unwrap_or_else(|| if now.is_empty() { "missing".into() } else { now.to_string() });
-                    let nf = if now.is_empty() { None } else { now_by_name.get(&now.rsplit('/').next().unwrap_or(now).to_lowercase()).or_else(|| now_by_name.get(&now.rsplit('/').next().unwrap_or(now).replace(".png", ".jpg").to_lowercase())).cloned() };
+                    let nf = if now.is_empty() {
+                        None
+                    } else {
+                        let name = now.rsplit('/').next().unwrap_or(now).to_lowercase();
+                        let jpg = name.replace(".png", ".jpg");
+                        let candidates: Vec<_> = now_files
+                            .iter()
+                            .filter(|f| {
+                                let f = f
+                                    .file_name()
+                                    .and_then(|x| x.to_str())
+                                    .unwrap_or_default()
+                                    .to_lowercase();
+                                f == name || f == jpg
+                            })
+                            .collect();
+                        if target_exists {
+                            candidates
+                                .into_iter()
+                                .find(|f| {
+                                    capture_language(ctx, dir, f, &locales)
+                                        .unwrap_or_else(|| dflt.clone())
+                                        == target_locale
+                                })
+                                .cloned()
+                        } else {
+                            candidates.first().map(|f| (*f).clone())
+                        }
+                    };
                     let nf_locale = nf
                         .as_ref()
                         .and_then(|f| capture_language(ctx, dir, f, &locales))
@@ -5225,7 +5254,17 @@ fn store_part(
                 .iter()
                 .map(|loc| {
                     let label = locale_label(loc, &locales);
-                    format!("<a href=\"#as-{}\"><bdi>{}</bdi></a>", e(loc), e(&label))
+                    let suffix = if unlisted.contains(&loc.to_lowercase()) {
+                        " · no store listing yet"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "<a href=\"#as-{}\"><bdi>{}{}</bdi></a>",
+                        e(loc),
+                        e(&label),
+                        suffix
+                    )
                 })
                 .join("")
         )
@@ -5625,7 +5664,11 @@ fn design_book_with_cache(s: &Spec, dir: &Path, ctx: &BuildCache) -> String {
         })
         .unwrap_or(false);
     let has_store_content = store
-        .map(|x| x.get(yaml_key("frames")).is_some() || x.get(yaml_key("play")).is_some())
+        .map(|x| {
+            x.get(yaml_key("frames")).is_some()
+                || x.get(yaml_key("large")).is_some()
+                || x.get(yaml_key("play")).is_some()
+        })
         .unwrap_or(false);
     let detected_only = |key: &str, present: bool| !present && picked.contains(key);
     let has_landing = has_landing_content || detected_only("landing", landing.is_some());
@@ -6039,6 +6082,11 @@ parts:
 
     #[test]
     fn capture_names_may_use_suffix_or_legacy_prefix_without_crossing_languages() {
+        let zh = vec!["en".to_string(), "zh-Hans".to_string()];
+        assert_eq!(
+            capture_probe(Path::new("zh-hans-paywall-390.jpg"), &zh).1,
+            "paywall"
+        );
         for capture_name in ["paywall-de-390.jpg", "de-paywall-390.jpg"] {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path();
@@ -6065,6 +6113,26 @@ parts:
                 "{capture_name} did not fit the German board"
             );
         }
+    }
+
+    #[test]
+    fn landing_captures_use_the_same_legacy_locale_prefix_rule() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(&root.join("landing/home-1280.jpg"), "en");
+        write(&root.join("landing/de-home-1280.jpg"), "de");
+        let spec: Spec = serde_norway::from_str(
+            "market:
+  locales: [en, de]
+parts:
+  landing:
+    shots: landing/*.jpg
+",
+        )
+        .unwrap();
+        let d = design_book_with_cache(&spec, root, &BuildCache::new());
+        assert_eq!(d.matches("data-key=\"landing/home#1280\"").count(), 2);
+        assert!(d.contains("data-l=\"de\" data-k=\"live\""));
     }
 
     #[test]
@@ -6144,6 +6212,18 @@ parts:
         assert!(d.contains("data-shared=\"play:"));
         assert!(d.contains("<bdi>English</bdi>"));
         assert!(d.contains("<bdi>Deutsch</bdi>"));
+
+        let large_only: Spec = serde_norway::from_str(
+            "market:
+  locales: [en]
+parts:
+  store:
+    large: large/{locale}/*.jpg
+",
+        )
+        .unwrap();
+        let d = design_book_with_cache(&large_only, root, &BuildCache::new());
+        assert!(d.contains("<h4 class=\"sub\">Large phone frames</h4>"));
     }
 
     #[test]

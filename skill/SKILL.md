@@ -41,7 +41,8 @@ The tree, each node with what to look up first and the recommended answer:
 1. **App and market** (`app.*`, `market.*`, `direction.*`). Recommend from the repo (README, product docs) before asking.
    Countries and category gate the store lookups below, so ask them first. `market.locales` (right after countries) is the
    languages the app ships, first is the default; `-` means one language. A board file `<name>-<locale>.html` is that locale's
-   variant, any other board the default's; both books get a Country / Locale filter only when there are two or more.
+   variant; without a suffix, the nearest folder inside the project naming a declared locale decides (`boards/de/paywall.html`),
+   and an unmarked board is the default's. Both books get a Country / Locale filter only when there are two or more.
 2. **Competitor list** (`discovery`, `competitors`). Fill `app.keywords` (two to five App Store keyword phrases), then run
    `appbook discover <yaml>`: it searches every keyword in each `market.countries` across the iOS and Mac App Stores,
    reads the category top charts per country, and ranks recurring candidates without writing them to yaml. Add names

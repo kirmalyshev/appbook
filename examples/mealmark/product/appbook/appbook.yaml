@@ -169,5 +169,5 @@ parts:
     dirs:
       en: en-US
       de: de-DE
-    play: [store-play/{locale}/*, store-play/shared.jpg]
+    play: ["store-play/{locale}/*", store-play/shared.jpg]
   reference: {}
