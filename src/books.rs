@@ -3804,9 +3804,7 @@ impl Captures {
             .map(|(key, entry)| (key, &entry.folders, &entry.file))
             .collect();
         found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(b.2)));
-        let Some(best) = found.first() else {
-            return None;
-        };
+        let best = found.first()?;
         let tied: Vec<_> = found.iter().take_while(|x| x.0 == best.0).collect();
         if tied.iter().any(|x| x.1 != best.1) {
             None
@@ -5145,7 +5143,7 @@ fn locale_region_display(tag: &str) -> Option<String> {
 
 /// A language named in itself. When one language stands in the list twice, regional entries
 /// carry their region; an unknown language stays its code, never a made-up name.
-fn locale_label(loc: &str, declared: &[String]) -> String {
+fn locale_label_once(loc: &str, declared: &[String]) -> String {
     let norm = norm_locale(loc);
     if norm == "zh-hans" {
         return "简体中文".into();
@@ -5166,6 +5164,20 @@ fn locale_label(loc: &str, declared: &[String]) -> String {
         return format!("{name} ({disambiguator})");
     }
     name.to_string()
+}
+
+fn locale_label(loc: &str, declared: &[String]) -> String {
+    let label = locale_label_once(loc, declared);
+    if declared
+        .iter()
+        .filter(|x| locale_label_once(x, declared) == label)
+        .count()
+        > 1
+    {
+        format!("{label} ({})", norm_locale(loc).to_uppercase())
+    } else {
+        label
+    }
 }
 
 #[derive(Clone)]
@@ -5289,6 +5301,9 @@ fn store_input_tiles(
 ) -> StoreTiles {
     let mut localized = vec![Vec::<StoreTile>::new(); locales.len()];
     let mut shared = Vec::<StoreTile>::new();
+    if !store_kind_configured(input) {
+        return StoreTiles { localized, shared };
+    }
     for raw in listify(input) {
         if raw.contains("{locale}") {
             for (i, loc) in locales.iter().enumerate() {
@@ -5343,6 +5358,14 @@ fn store_frame_tile(
         shared_mark(html, &format!("{kind}:{}", tile.id))
     } else {
         html
+    }
+}
+
+fn store_kind_configured(input: Option<&Value>) -> bool {
+    match input {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::Sequence(xs)) => !xs.is_empty(),
+        Some(_) => true,
     }
 }
 
@@ -5461,7 +5484,7 @@ fn store_part(
             let mine = tiles.files_for(li);
             let any_language = (0..locales.len()).any(|i| tiles.has_files(i));
             if !any_language {
-                if store.get(yaml_key(kind)).is_some() {
+                if store_kind_configured(store.get(yaml_key(kind))) {
                     secs.push_str(&format!("<h4 class=\"sub\">{heading}</h4>"));
                     secs.push_str(&format!(
                         "<p class=\"note\" data-l=\"{}\" data-k=\"store\" data-kinds=\"store\" data-key=\"store-none-{}-{}\">{}</p>",
@@ -6839,6 +6862,16 @@ parts:
         assert_eq!(d.matches("No store frames yet.").count(), 2);
         assert!(!d.contains("Large phone frames"));
         assert!(!d.contains("Google Play"));
+
+        let disabled: Spec = serde_norway::from_str(
+            "market:\n  locales: [en, de]\nparts:\n  store:\n    frames: frames/{locale}/*.jpg\n    large: []\n    play: false\n",
+        )
+        .unwrap();
+        let d = design_book_with_cache(&disabled, root, &BuildCache::new());
+        assert_eq!(d.matches("No store frames yet.").count(), 2);
+        assert!(!d.contains("Large phone frames"));
+        assert!(!d.contains("Google Play"));
+        assert!(!store_kind_configured(Some(&Value::Null)));
     }
 
     #[test]
@@ -6905,6 +6938,11 @@ parts:
         assert_eq!(locale_label("ar-SA", &declared), "العربية");
         assert_eq!(locale_label("xx-YY", &declared), "XX-YY");
         assert_eq!(locale_label("zh-Hans", &declared), "简体中文");
+        let norsk = vec!["nb".to_string(), "nn".to_string()];
+        assert_eq!(
+            (locale_label("nb", &norsk), locale_label("nn", &norsk)),
+            ("Norsk (NB)".to_string(), "Norsk (NN)".to_string())
+        );
     }
 
     #[test]
