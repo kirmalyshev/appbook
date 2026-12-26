@@ -12,7 +12,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::LazyLock;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tungstenite::{client, Message, WebSocket};
 
 static CSS_LINK_RE: LazyLock<regex::Regex> =
@@ -375,7 +375,7 @@ const CHROME_ARGS: &[&str] = &[
 
 struct CdpBrowser {
     child: Child,
-    profile: PathBuf,
+    root: PathBuf,
     ws: WebSocket<TcpStream>,
     next_id: u64,
     browser_context: String,
@@ -401,17 +401,34 @@ fn cdp_error(e: tungstenite::Error) -> String {
 
 static PROFILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-fn new_chrome_profile() -> Result<PathBuf, String> {
+struct ChromePaths {
+    root: PathBuf,
+    profile: PathBuf,
+}
+
+#[cfg(unix)]
+const BROWSER_TMP_BASE_MAX_LEN: usize = 32;
+
+#[cfg(unix)]
+fn browser_temp_base() -> PathBuf {
+    let configured = std::env::temp_dir();
+    if configured.is_absolute() && configured.as_os_str().len() <= BROWSER_TMP_BASE_MAX_LEN {
+        configured
+    } else {
+        PathBuf::from("/tmp")
+    }
+}
+
+#[cfg(not(unix))]
+fn browser_temp_base() -> PathBuf {
+    std::env::temp_dir()
+}
+
+fn new_chrome_paths() -> Result<ChromePaths, String> {
     for _ in 0..100 {
-        let millis = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|x| x.as_millis())
-            .unwrap_or(0);
         let serial = PROFILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let profile = std::env::temp_dir().join(format!(
-            "appbook-chrome-{millis}{}{serial}",
-            std::process::id()
-        ));
+        let root =
+            browser_temp_base().join(format!("appbook-chrome-{}{serial:03}", std::process::id()));
         #[cfg(unix)]
         let dir = {
             use std::os::unix::fs::DirBuilderExt;
@@ -421,18 +438,27 @@ fn new_chrome_profile() -> Result<PathBuf, String> {
         };
         #[cfg(not(unix))]
         let dir = fs::DirBuilder::new();
-        match dir.create(&profile) {
-            Ok(()) => return Ok(profile),
+        match dir.create(&root) {
+            Ok(()) => {
+                let profile = root.join("p");
+                match dir.create(&profile) {
+                    Ok(()) => return Ok(ChromePaths { root, profile }),
+                    Err(e) => {
+                        let _ = fs::remove_dir_all(&root);
+                        return Err(format!("{}: {e}", profile.display()));
+                    }
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("{}: {e}", profile.display())),
+            Err(e) => return Err(format!("{}: {e}", root.display())),
         }
     }
     Err("could not create a unique Chromium profile folder".into())
 }
 
-fn remove_chrome_profile(profile: &Path) {
+fn remove_chrome_tree(root: &Path) {
     for _ in 0..20 {
-        if fs::remove_dir_all(profile).is_ok() || !profile.exists() {
+        if fs::remove_dir_all(root).is_ok() || !root.exists() {
             return;
         }
         std::thread::sleep(Duration::from_millis(25));
@@ -445,7 +471,7 @@ fn wait_for_chrome(child: &mut Child, timeout: Duration) -> bool {
         #[cfg(unix)]
         {
             let _ = child.try_wait();
-            if !chrome_group_exists(child) {
+            if !browser_group_exists(child.id()) {
                 return true;
             }
         }
@@ -461,14 +487,14 @@ fn wait_for_chrome(child: &mut Child, timeout: Duration) -> bool {
 }
 
 #[cfg(unix)]
-fn signal_chrome_group(child: &Child, signal: nix::sys::signal::Signal) {
-    let group = nix::unistd::Pid::from_raw(child.id() as i32);
+fn signal_browser_group(pid: u32, signal: nix::sys::signal::Signal) {
+    let group = nix::unistd::Pid::from_raw(pid as i32);
     let _ = nix::sys::signal::killpg(group, signal);
 }
 
 #[cfg(unix)]
-fn chrome_group_exists(child: &Child) -> bool {
-    let group = nix::unistd::Pid::from_raw(child.id() as i32);
+fn browser_group_exists(pid: u32) -> bool {
+    let group = nix::unistd::Pid::from_raw(pid as i32);
     match nix::sys::signal::killpg(group, None) {
         Ok(()) => true,
         Err(nix::errno::Errno::ESRCH) => false,
@@ -476,17 +502,126 @@ fn chrome_group_exists(child: &Child) -> bool {
     }
 }
 
-fn stop_chrome(child: &mut Child, profile: &Path) {
+#[cfg(unix)]
+mod browser_signals {
+    use super::{browser_group_exists, duration_env_ms, remove_chrome_tree, signal_browser_group};
+    use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
+    use signal_hook::iterator::Signals;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::{LazyLock, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    static ACTIVE: LazyLock<Mutex<HashMap<u32, PathBuf>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    static WATCHER: OnceLock<Result<(), String>> = OnceLock::new();
+
+    pub fn install() -> Result<(), String> {
+        match WATCHER.get_or_init(|| {
+            let mut signals = match Signals::new([SIGHUP, SIGINT, SIGTERM]) {
+                Ok(signals) => signals,
+                Err(e) => return Err(format!("could not watch browser shutdown signals: {e}")),
+            };
+            std::thread::spawn(move || {
+                for signal in signals.forever() {
+                    cleanup_and_exit(signal);
+                }
+            });
+            Ok(())
+        }) {
+            Ok(()) => Ok(()),
+            Err(e) => Err(e.clone()),
+        }
+    }
+
+    pub fn register(pid: u32, root: &std::path::Path) -> Result<(), String> {
+        install()?;
+        let mut active = ACTIVE
+            .lock()
+            .map_err(|_| "browser shutdown registry is poisoned".to_string())?;
+        active.insert(pid, root.to_path_buf());
+        Ok(())
+    }
+
+    pub fn deregister(pid: u32) {
+        match ACTIVE.lock() {
+            Ok(mut active) => {
+                active.remove(&pid);
+            }
+            Err(poisoned) => {
+                poisoned.into_inner().remove(&pid);
+            }
+        }
+    }
+
+    fn wait_for_group_exit(pid: u32, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if !browser_group_exists(pid) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn terminate_group(pid: u32) {
+        signal_browser_group(pid, nix::sys::signal::Signal::SIGTERM);
+        let wait = duration_env_ms("APPBOOK_BROWSER_STOP_TIMEOUT_MS", 3_000);
+        if !wait_for_group_exit(pid, wait) {
+            signal_browser_group(pid, nix::sys::signal::Signal::SIGKILL);
+            let _ = wait_for_group_exit(pid, Duration::from_millis(100));
+        }
+    }
+
+    fn cleanup_and_exit(signal: i32) -> ! {
+        let entries = match ACTIVE.lock() {
+            Ok(active) => active.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        for (pid, root) in entries {
+            terminate_group(pid);
+            remove_chrome_tree(&root);
+        }
+        std::process::exit(128 + signal);
+    }
+}
+
+fn finish_chrome_stop(pid: u32, root: &Path) {
+    remove_chrome_tree(root);
     #[cfg(unix)]
-    signal_chrome_group(child, nix::sys::signal::Signal::SIGTERM);
-    let wait = duration_env_ms("APPBOOK_BROWSER_STOP_TIMEOUT_MS", 1_000);
-    if !wait_for_chrome(child, wait) {
+    browser_signals::deregister(pid);
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+fn terminate_chrome(child: &mut Child, root: &Path, term_wait: Duration) {
+    #[cfg(unix)]
+    signal_browser_group(child.id(), nix::sys::signal::Signal::SIGTERM);
+    if !wait_for_chrome(child, term_wait) {
         #[cfg(unix)]
-        signal_chrome_group(child, nix::sys::signal::Signal::SIGKILL);
+        signal_browser_group(child.id(), nix::sys::signal::Signal::SIGKILL);
         let _ = child.kill();
         let _ = child.wait();
     }
-    remove_chrome_profile(profile);
+    finish_chrome_stop(child.id(), root);
+}
+
+fn stop_chrome(child: &mut Child, root: &Path) {
+    let wait = duration_env_ms("APPBOOK_BROWSER_STOP_TIMEOUT_MS", 3_000);
+    terminate_chrome(child, root, wait);
+}
+
+fn stop_chrome_after_close(child: &mut Child, root: &Path) {
+    let close_wait = duration_env_ms("APPBOOK_BROWSER_STOP_TIMEOUT_MS", 3_000);
+    if wait_for_chrome(child, close_wait) {
+        finish_chrome_stop(child.id(), root);
+    } else {
+        let term_wait = duration_env_ms("APPBOOK_BROWSER_TERM_TIMEOUT_MS", 1_000);
+        terminate_chrome(child, root, term_wait);
+    }
 }
 
 enum BrowserStderr {
@@ -506,24 +641,24 @@ enum BrowserStart {
     Spawned {
         attempt: u64,
         child: Child,
-        profile: PathBuf,
+        root: PathBuf,
     },
     Listening {
         attempt: u64,
         child: Child,
-        profile: PathBuf,
+        root: PathBuf,
         lines: Receiver<BrowserStderr>,
     },
     CdpFound {
         attempt: u64,
         child: Child,
-        profile: PathBuf,
+        root: PathBuf,
         lines: Receiver<BrowserStderr>,
         wsurl: String,
     },
     Connected {
         child: Child,
-        profile: PathBuf,
+        root: PathBuf,
         ws: Box<WebSocket<TcpStream>>,
     },
 }
@@ -538,15 +673,12 @@ impl BrowserStart {
         }
     }
 
-    fn into_child_profile(self) -> (Child, PathBuf) {
+    fn into_child_root(self) -> (Child, PathBuf) {
         match self {
-            Self::Spawned { child, profile, .. }
-            | Self::Listening { child, profile, .. }
-            | Self::CdpFound { child, profile, .. } => (child, profile),
-            Self::Connected { child, profile, ws } => {
-                drop(ws);
-                (child, profile)
-            }
+            Self::Spawned { child, root, .. }
+            | Self::Listening { child, root, .. }
+            | Self::CdpFound { child, root, .. } => (child, root),
+            Self::Connected { child, root, .. } => (child, root),
         }
     }
 }
@@ -609,7 +741,7 @@ fn move_browser_start(
             BrowserStart::Spawned {
                 attempt,
                 child,
-                profile,
+                root,
             },
             BrowserStartEvent::StderrOpened {
                 attempt: event_attempt,
@@ -621,7 +753,7 @@ fn move_browser_start(
                     state: BrowserStart::Spawned {
                         attempt,
                         child,
-                        profile,
+                        root,
                     },
                     error: BrowserStartMoveError::Late,
                 }))
@@ -629,7 +761,7 @@ fn move_browser_start(
                 Ok(BrowserStart::Listening {
                     attempt,
                     child,
-                    profile,
+                    root,
                     lines,
                 })
             }
@@ -638,7 +770,7 @@ fn move_browser_start(
             BrowserStart::Listening {
                 attempt,
                 child,
-                profile,
+                root,
                 lines,
             },
             BrowserStartEvent::CdpUrl {
@@ -651,7 +783,7 @@ fn move_browser_start(
                     state: BrowserStart::Listening {
                         attempt,
                         child,
-                        profile,
+                        root,
                         lines,
                     },
                     error: BrowserStartMoveError::Late,
@@ -660,7 +792,7 @@ fn move_browser_start(
                 Ok(BrowserStart::CdpFound {
                     attempt,
                     child,
-                    profile,
+                    root,
                     lines,
                     wsurl,
                 })
@@ -670,7 +802,7 @@ fn move_browser_start(
             BrowserStart::CdpFound {
                 attempt,
                 child,
-                profile,
+                root,
                 lines,
                 wsurl,
             },
@@ -684,14 +816,14 @@ fn move_browser_start(
                     state: BrowserStart::CdpFound {
                         attempt,
                         child,
-                        profile,
+                        root,
                         lines,
                         wsurl,
                     },
                     error: BrowserStartMoveError::Late,
                 }))
             } else {
-                Ok(BrowserStart::Connected { child, profile, ws })
+                Ok(BrowserStart::Connected { child, root, ws })
             }
         }
         (state, _) => Err(Box::new(BrowserStartRefusal {
@@ -702,8 +834,8 @@ fn move_browser_start(
 }
 
 fn fail_browser_start(state: BrowserStart, message: String) -> String {
-    let (mut child, profile) = state.into_child_profile();
-    stop_chrome(&mut child, &profile);
+    let (mut child, root) = state.into_child_root();
+    stop_chrome(&mut child, &root);
     message
 }
 
@@ -748,6 +880,9 @@ fn connect_cdp_ws(wsurl: &str, deadline: Instant) -> Result<WebSocket<TcpStream>
                     return Err(format!("{wsurl}: timed out waiting for Chromium CDP"));
                 }
                 stream
+                    .set_nodelay(true)
+                    .map_err(|e| format!("{wsurl}: {e}"))?;
+                stream
                     .set_read_timeout(Some(remaining))
                     .map_err(|e| format!("{wsurl}: {e}"))?;
                 stream
@@ -769,12 +904,15 @@ fn connect_cdp_ws(wsurl: &str, deadline: Instant) -> Result<WebSocket<TcpStream>
 impl CdpBrowser {
     fn launch(log: &mut dyn FnMut(&str)) -> Result<Self, String> {
         let chrome = ensure_chromium(log)?;
-        let profile = new_chrome_profile()?;
+        #[cfg(unix)]
+        browser_signals::install()?;
+        let ChromePaths { root, profile } = new_chrome_paths()?;
         let mut command = Command::new(&chrome);
         command
             .args(CHROME_ARGS)
             .arg(format!("--user-data-dir={}", profile.display()))
             .arg("about:blank")
+            .env("TMPDIR", &root)
             .stdin(Stdio::null())
             .stderr(Stdio::piped())
             .stdout(Stdio::null());
@@ -786,15 +924,20 @@ impl CdpBrowser {
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(e) => {
-                let _ = fs::remove_dir_all(&profile);
+                let _ = fs::remove_dir_all(&root);
                 return Err(chrome_start_error(
                     &chrome,
                     format!("{}: {e}", chrome.display()),
                 ));
             }
         };
+        #[cfg(unix)]
+        if let Err(e) = browser_signals::register(child.id(), &root) {
+            stop_chrome(&mut child, &root);
+            return Err(e);
+        }
         let Some(stderr) = child.stderr.take() else {
-            stop_chrome(&mut child, &profile);
+            stop_chrome(&mut child, &root);
             return Err("Chromium stderr was not piped".into());
         };
         let (stderr_tx, stderr_rx) = channel();
@@ -825,7 +968,7 @@ impl CdpBrowser {
         let mut state = BrowserStart::Spawned {
             attempt,
             child,
-            profile,
+            root,
         };
         state = transition_browser_start(
             state,
@@ -908,8 +1051,8 @@ impl CdpBrowser {
                 ws: Box::new(ws),
             },
         )?;
-        let (child, profile, ws) = match state {
-            BrowserStart::Connected { child, profile, ws } => (child, profile, *ws),
+        let (child, root, ws) = match state {
+            BrowserStart::Connected { child, root, ws } => (child, root, *ws),
             other => {
                 return Err(fail_browser_start(
                     other,
@@ -919,7 +1062,7 @@ impl CdpBrowser {
         };
         let mut browser = Self {
             child,
-            profile,
+            root,
             ws,
             next_id: 0,
             browser_context: String::new(),
@@ -1040,7 +1183,7 @@ impl CdpBrowser {
 impl Drop for CdpBrowser {
     fn drop(&mut self) {
         self.post("Browser.close", json!({}), None);
-        stop_chrome(&mut self.child, &self.profile);
+        stop_chrome_after_close(&mut self.child, &self.root);
     }
 }
 
@@ -1608,6 +1751,139 @@ pub fn thumbs(s: &Spec, dir: &Path, log: &mut dyn FnMut(&str), http: &dyn HttpGe
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+
+    fn exited_child() -> Child {
+        let mut command = if cfg!(windows) {
+            let mut command = Command::new("cmd");
+            command.args(["/C", "exit", "0"]);
+            command
+        } else {
+            let mut command = Command::new("sh");
+            command.args(["-c", "exit 0"]);
+            command
+        };
+        let mut child = command.spawn().unwrap();
+        child.wait().unwrap();
+        child
+    }
+
+    fn test_ws() -> Box<WebSocket<TcpStream>> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let _server = listener.accept().unwrap();
+        Box::new(WebSocket::from_raw_socket(
+            stream,
+            tungstenite::protocol::Role::Client,
+            None,
+        ))
+    }
+
+    fn browser_start_state(phase: BrowserStartPhase, attempt: u64) -> BrowserStart {
+        let child = exited_child();
+        let root = std::env::temp_dir();
+        match phase {
+            BrowserStartPhase::Spawned => BrowserStart::Spawned {
+                attempt,
+                child,
+                root,
+            },
+            BrowserStartPhase::Listening => BrowserStart::Listening {
+                attempt,
+                child,
+                root,
+                lines: channel().1,
+            },
+            BrowserStartPhase::CdpFound => BrowserStart::CdpFound {
+                attempt,
+                child,
+                root,
+                lines: channel().1,
+                wsurl: "ws://127.0.0.1/".into(),
+            },
+            BrowserStartPhase::Connected => BrowserStart::Connected {
+                child,
+                root,
+                ws: test_ws(),
+            },
+        }
+    }
+
+    fn browser_start_event(phase: BrowserStartPhase, attempt: u64) -> BrowserStartEvent {
+        match phase {
+            BrowserStartPhase::Listening => BrowserStartEvent::StderrOpened {
+                attempt,
+                lines: channel().1,
+            },
+            BrowserStartPhase::CdpFound => BrowserStartEvent::CdpUrl {
+                attempt,
+                wsurl: "ws://127.0.0.1/".into(),
+            },
+            BrowserStartPhase::Connected => BrowserStartEvent::Connected {
+                attempt,
+                ws: test_ws(),
+            },
+            BrowserStartPhase::Spawned => panic!("no browser-start event starts at Spawned"),
+        }
+    }
+
+    #[test]
+    fn browser_start_unlisted_pairs_are_refused() {
+        let phases = [
+            BrowserStartPhase::Spawned,
+            BrowserStartPhase::Listening,
+            BrowserStartPhase::CdpFound,
+            BrowserStartPhase::Connected,
+        ];
+        let event_phases = [
+            BrowserStartPhase::Listening,
+            BrowserStartPhase::CdpFound,
+            BrowserStartPhase::Connected,
+        ];
+        for from in phases {
+            for event in event_phases {
+                let pair = (from, event);
+                if BROWSER_START_TRANSITIONS.contains(&pair) {
+                    continue;
+                }
+                let result =
+                    move_browser_start(browser_start_state(from, 7), browser_start_event(event, 7));
+                let Err(refusal) = result else {
+                    panic!("unlisted browser-start move {pair:?} succeeded")
+                };
+                assert_eq!(refusal.error, BrowserStartMoveError::Unlisted, "{pair:?}");
+                assert_eq!(refusal.state.phase(), from, "{pair:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn browser_start_wrong_attempt_is_refused() {
+        for (from, event) in BROWSER_START_TRANSITIONS {
+            let result = move_browser_start(
+                browser_start_state(*from, 7),
+                browser_start_event(*event, 6),
+            );
+            let Err(refusal) = result else {
+                panic!("late browser-start move {from:?}->{event:?} succeeded")
+            };
+            assert_eq!(refusal.error, BrowserStartMoveError::Late);
+            assert_eq!(refusal.state.phase(), *from);
+        }
+    }
+
+    #[test]
+    fn browser_start_listed_moves_accept_their_own_attempt() {
+        for (from, event) in BROWSER_START_TRANSITIONS {
+            assert!(
+                move_browser_start(
+                    browser_start_state(*from, 7),
+                    browser_start_event(*event, 7),
+                )
+                .is_ok(),
+                "{from:?}->{event:?} must move"
+            );
+        }
+    }
 
     #[test]
     fn chrome_never_touches_the_login_keychain() {

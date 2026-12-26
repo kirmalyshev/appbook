@@ -41,7 +41,7 @@ impl EnvVarReset {
 }
 
 #[cfg(unix)]
-fn own_chrome_profiles(root: &Path) -> Vec<String> {
+fn own_browser_temp_entries(root: &Path) -> Vec<String> {
     let mut out: Vec<String> = fs::read_dir(root)
         .unwrap()
         .filter_map(|x| x.ok())
@@ -49,6 +49,8 @@ fn own_chrome_profiles(root: &Path) -> Vec<String> {
         .filter(|x| {
             x.strip_prefix("appbook-chrome-")
                 .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+                || x.starts_with("org.chromium.")
+                || x.starts_with(".org.chromium.")
         })
         .collect();
     out.sort();
@@ -847,12 +849,23 @@ fn fake_cdp_server() -> u16 {
 }
 
 #[cfg(unix)]
-fn browser_start_timeouts() -> (EnvVarReset, EnvVarReset, EnvVarReset) {
-    (
-        EnvVarReset::set("APPBOOK_BROWSER_START_TIMEOUT_MS", "250"),
+fn browser_timeouts(start_ms: &str) -> [EnvVarReset; 4] {
+    [
+        EnvVarReset::set("APPBOOK_BROWSER_START_TIMEOUT_MS", start_ms),
         EnvVarReset::set("APPBOOK_BROWSER_STOP_TIMEOUT_MS", "100"),
+        EnvVarReset::set("APPBOOK_BROWSER_TERM_TIMEOUT_MS", "100"),
         EnvVarReset::set("APPBOOK_CDP_TIMEOUT_MS", "500"),
-    )
+    ]
+}
+
+#[cfg(unix)]
+fn browser_start_timeouts() -> [EnvVarReset; 4] {
+    browser_timeouts("250")
+}
+
+#[cfg(unix)]
+fn browser_ready_timeouts() -> [EnvVarReset; 4] {
+    browser_timeouts("2000")
 }
 
 #[cfg(unix)]
@@ -873,7 +886,7 @@ fn assert_failed_run_leaves_nothing(
 ) -> Vec<String> {
     let failed = collect_bounded(s, dir);
     assert!(!failed.is_empty(), "the fake browser start must fail");
-    assert_eq!(own_chrome_profiles(tmpdir), before);
+    assert_eq!(own_browser_temp_entries(tmpdir), before);
     assert_no_browser_processes_using(tmpdir);
     failed
 }
@@ -890,7 +903,7 @@ fn silent_browser_start_errors_in_bounded_time_and_cleans_up() {
     let fake = t.path().join("silent-chrome");
     write_fake_browser(&fake, "#!/bin/sh\nwhile :; do sleep 1; done\n");
     let _chrome = EnvVarReset::set("APPBOOK_CHROME", fake.to_str().unwrap());
-    let before = own_chrome_profiles(tmpdir);
+    let before = own_browser_temp_entries(tmpdir);
     let failed = assert_failed_run_leaves_nothing(tmpdir, &dir, &s, &before);
     assert!(
         failed.iter().any(|x| x.contains("timed out")),
@@ -902,7 +915,7 @@ fn silent_browser_start_errors_in_bounded_time_and_cleans_up() {
 #[test]
 fn handshakeless_browser_start_errors_in_bounded_time_and_cleans_up() {
     let _guard = test_lock();
-    let _timeouts = browser_start_timeouts();
+    let _timeouts = browser_ready_timeouts();
     let (tmpdir, _tmp) = own_tmpdir();
     let tmpdir = tmpdir.path();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -916,7 +929,7 @@ fn handshakeless_browser_start_errors_in_bounded_time_and_cleans_up() {
         ),
     );
     let _chrome = EnvVarReset::set("APPBOOK_CHROME", fake.to_str().unwrap());
-    let before = own_chrome_profiles(tmpdir);
+    let before = own_browser_temp_entries(tmpdir);
     let failed = assert_failed_run_leaves_nothing(tmpdir, &dir, &s, &before);
     drop(listener);
     assert!(
@@ -929,7 +942,7 @@ fn handshakeless_browser_start_errors_in_bounded_time_and_cleans_up() {
 #[test]
 fn wrapper_browser_without_exec_stops_the_whole_process_group() {
     let _guard = test_lock();
-    let _timeouts = browser_start_timeouts();
+    let _timeouts = browser_ready_timeouts();
     let (tmpdir, _tmp) = own_tmpdir();
     let tmpdir = tmpdir.path();
     let (t, dir, s) = fake_browser_project();
@@ -947,7 +960,7 @@ fn wrapper_browser_without_exec_stops_the_whole_process_group() {
         ),
     );
     let _chrome = EnvVarReset::set("APPBOOK_CHROME", wrapper.to_str().unwrap());
-    let before = own_chrome_profiles(tmpdir);
+    let before = own_browser_temp_entries(tmpdir);
     let failed = assert_failed_run_leaves_nothing(tmpdir, &dir, &s, &before);
     assert!(!failed.is_empty());
 }
@@ -965,10 +978,10 @@ fn successful_fake_browser_run(tmpdir: &Path, body: &str) -> Vec<String> {
         ),
     );
     let _chrome = EnvVarReset::set("APPBOOK_CHROME", fake.to_str().unwrap());
-    let before = own_chrome_profiles(tmpdir);
+    let before = own_browser_temp_entries(tmpdir);
     let failed = collect_bounded(&s, &dir);
     assert_eq!(failed, Vec::<String>::new());
-    assert_eq!(own_chrome_profiles(tmpdir), before);
+    assert_eq!(own_browser_temp_entries(tmpdir), before);
     assert_no_browser_processes_using(tmpdir);
     failed
 }
@@ -977,7 +990,7 @@ fn successful_fake_browser_run(tmpdir: &Path, body: &str) -> Vec<String> {
 #[test]
 fn drop_with_hung_browser_kills_after_asking_it_to_end() {
     let _guard = test_lock();
-    let _timeouts = browser_start_timeouts();
+    let _timeouts = browser_ready_timeouts();
     let (tmpdir, _tmp) = own_tmpdir();
     successful_fake_browser_run(
         tmpdir.path(),
@@ -989,7 +1002,7 @@ fn drop_with_hung_browser_kills_after_asking_it_to_end() {
 #[test]
 fn drop_with_dead_browser_is_bounded_and_cleans_up() {
     let _guard = test_lock();
-    let _timeouts = browser_start_timeouts();
+    let _timeouts = browser_ready_timeouts();
     let (tmpdir, _tmp) = own_tmpdir();
     successful_fake_browser_run(
         tmpdir.path(),
@@ -998,8 +1011,104 @@ fn drop_with_dead_browser_is_bounded_and_cleans_up() {
 }
 
 #[cfg(unix)]
+struct AppbookChildGuard {
+    child: std::process::Child,
+    finished: bool,
+}
+
+#[cfg(unix)]
+impl Drop for AppbookChildGuard {
+    fn drop(&mut self) {
+        if self.finished || matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        let group = nix::unistd::Pid::from_raw(self.child.id() as i32);
+        let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGTERM);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(unix)]
 #[test]
-fn chrome_profile_is_removed_after_a_run() {
+fn sigint_stops_browser_removes_temp_tree_and_exits_130() {
+    let _guard = test_lock();
+    let (tmpdir, _tmp) = own_tmpdir();
+    let tmpdir = tmpdir.path();
+    let before = own_browser_temp_entries(tmpdir);
+    let project = tmp();
+    let dir = project.path();
+    fs::create_dir_all(dir.join("b")).unwrap();
+    fs::write(dir.join("b/one.html"), "<p>one</p>").unwrap();
+    let yaml_path = dir.join("appbook.yaml");
+    fs::write(
+        &yaml_path,
+        "screens:\n  - section: S\n    boards: b/*.html\n",
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let fake = dir.join("signal-chrome");
+    write_fake_browser(
+        &fake,
+        &format!(
+            "#!/bin/sh\necho 'DevTools listening on ws://127.0.0.1:{port}/devtools/browser/fake' >&2\nsleep 30\n"
+        ),
+    );
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_appbook"));
+    command
+        .arg("thumbs")
+        .arg(&yaml_path)
+        .env("APPBOOK_CHROME", &fake)
+        .env("TMPDIR", tmpdir)
+        .env("APPBOOK_BROWSER_START_TIMEOUT_MS", "30000")
+        .env("APPBOOK_BROWSER_STOP_TIMEOUT_MS", "100")
+        .env("APPBOOK_BROWSER_TERM_TIMEOUT_MS", "100")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let child = command.spawn().expect("appbook binary must start");
+    let mut child = AppbookChildGuard {
+        child,
+        finished: false,
+    };
+
+    assert!(
+        wait_for_condition(Duration::from_secs(10), || {
+            own_browser_temp_entries(tmpdir) != before
+        }),
+        "browser temp tree did not appear"
+    );
+    let group = nix::unistd::Pid::from_raw(child.child.id() as i32);
+    nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGINT)
+        .expect("SIGINT must reach the appbook process group");
+    assert!(
+        wait_for_condition(Duration::from_secs(10), || {
+            matches!(child.child.try_wait(), Ok(Some(_)))
+        }),
+        "appbook did not exit after SIGINT in bounded time"
+    );
+    let status = child
+        .child
+        .try_wait()
+        .unwrap()
+        .expect("appbook exit status must be known");
+    child.finished = true;
+    assert_eq!(status.code(), Some(130));
+    assert_no_browser_processes_using(tmpdir);
+    assert_eq!(own_browser_temp_entries(tmpdir), before);
+    drop(listener);
+}
+
+#[cfg(unix)]
+#[test]
+fn real_chromium_leaves_no_owned_temp_entries_after_a_run() {
     let _guard = test_lock();
     let t = tmp();
     let (tmpdir, _tmp) = own_tmpdir();
@@ -1012,9 +1121,9 @@ fn chrome_profile_is_removed_after_a_run() {
         body: vec![],
     });
     let lines = RefCell::new(vec![]);
-    let before = own_chrome_profiles(tmpdir);
+    let before = own_browser_temp_entries(tmpdir);
     assert_eq!(collect(&lines, &s, &dir, &http), Vec::<String>::new());
-    assert_eq!(own_chrome_profiles(tmpdir), before);
+    assert_eq!(own_browser_temp_entries(tmpdir), before);
     assert_no_browser_processes_using(tmpdir);
 }
 
@@ -1045,10 +1154,10 @@ fn failed_browser_start_removes_profile_and_stops_browser() {
         body: vec![],
     });
     let lines = RefCell::new(vec![]);
-    let before = own_chrome_profiles(tmpdir);
+    let before = own_browser_temp_entries(tmpdir);
     let failed = collect(&lines, &s, &dir, &http);
     assert!(!failed.is_empty(), "the fake browser start must fail");
     assert_eq!(fs::read_to_string(mode_out).unwrap().trim(), "700");
-    assert_eq!(own_chrome_profiles(tmpdir), before);
+    assert_eq!(own_browser_temp_entries(tmpdir), before);
     assert_no_browser_processes_using(tmpdir);
 }
