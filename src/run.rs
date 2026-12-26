@@ -67,7 +67,9 @@ pub fn run_with_interview(
     let t = Instant::now();
     log("building the books");
     let report = build_report(&spec, dir);
-    log(&older_than_board_line(report.older_than_board));
+    if report.older_than_board > 0 {
+        log(&older_than_board_line(report.older_than_board));
+    }
     if let Some(warning) = thin_competitor_warning(&spec, dir) {
         log(&warning);
     }

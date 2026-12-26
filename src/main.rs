@@ -301,7 +301,9 @@ fn main() {
             let mut quiet = |_: &str| {};
             detect_now(&spec, &dir, &http, &mut quiet);
             let report = build_report(&spec, &dir);
-            println!("{}", older_than_board_line(report.older_than_board));
+            if report.older_than_board > 0 {
+                println!("{}", older_than_board_line(report.older_than_board));
+            }
             if let Some(warning) = thin_competitor_warning(&spec, &dir) {
                 eprintln!("{warning}");
             }

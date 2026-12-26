@@ -40,7 +40,7 @@ pub fn stale(b: &Board, out: &Path) -> bool {
         .map(|f| file_mtime_ms(f))
         .max()
         .unwrap_or(0);
-    capture_is_older(board, shot)
+    capture_is_older(board, shot, 0)
 }
 
 fn chrome_platform() -> (&'static str, &'static str) {

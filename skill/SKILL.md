@@ -101,7 +101,7 @@ no search, no failure, and `design.html#part=compare` says so once per section r
 
 `appbook build <yaml>` writes `book/design.html` (with the Compare part and side panel at `design.html#part=compare`) and a short `book/compare.html` redirect next to appbook.yaml (the folder's own .gitignore
 already lists book/ and store/). Internal links may name a section id or tile key; they open the right part/sections, clear only the filter hiding the target, mark it briefly, and keep the target in `#to=` so Back and copied links work. Then `appbook thumbs <yaml>` captures every board the design book shows that is
-missing or at least two minutes older than its board or linked CSS, plus every landing URL and competitor `url`, in one Chromium (it installs Chromium itself on first run). The book marks those board pictures **Older than its board** with both file times and prints their count when building; a Now picture of the live product is not a board picture. Run it again
+missing or older than its board or linked CSS, plus every landing URL and competitor `url`, in one Chromium (it installs Chromium itself on first run). The book marks those generated board pictures **Older than its board** with both file times; a person's own `shots` get a two-minute checkout grace, and a Now picture of the live product is not a board picture. Run it again
 after a board changes, it renders only what moved. A competitor page that blocks or fails is logged with the competitor
 and URL and skipped without failing the run. Open `design.html` (and `design.html#part=compare`), take screenshots, and show the person; say what is still missing
 from `appbook missing` rather than calling the book done.

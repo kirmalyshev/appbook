@@ -122,10 +122,11 @@ pub fn board_source_files(board: &Path) -> Vec<PathBuf> {
     board_source_files_from_html(board, &fs::read_to_string(board).unwrap_or_default())
 }
 
-/// Whether an existing capture is older than the newest board input. Under two minutes is no
-/// difference: one fresh checkout writes the board and the capture together.
-pub fn capture_is_older(board_ms: u128, capture_ms: u128) -> bool {
-    capture_ms != 0 && board_ms >= capture_ms.saturating_add(BOARD_CAPTURE_GRACE_MS)
+/// Whether an existing capture is older than the newest board input. Generated captures use a
+/// zero grace; a person's own captures use two minutes because one fresh checkout writes the
+/// board and the capture together.
+pub fn capture_is_older(board_ms: u128, capture_ms: u128, grace_ms: u128) -> bool {
+    capture_ms != 0 && board_ms > capture_ms && board_ms - capture_ms >= grace_ms
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -420,7 +421,7 @@ impl BuildCache {
         files
     }
 
-    fn capture_age(&self, board: &Path, capture: &Path) -> Option<CaptureAge> {
+    fn capture_age(&self, board: &Path, capture: &Path, grace_ms: u128) -> Option<CaptureAge> {
         let capture_ms = self.file_mtime_ms(capture);
         if capture_ms == 0 {
             return None;
@@ -431,7 +432,7 @@ impl BuildCache {
             .map(|f| self.file_mtime_ms(f))
             .max()
             .unwrap_or(0);
-        capture_is_older(board_ms, capture_ms).then_some(CaptureAge {
+        capture_is_older(board_ms, capture_ms, grace_ms).then_some(CaptureAge {
             board_ms,
             capture_ms,
         })
@@ -4112,7 +4113,8 @@ fn frame_fig(
         caption.map(e).unwrap_or_else(|| name.clone())
     };
     let older = if overlay.is_none() {
-        ctx.capture_age(file, &rf).map(|age| {
+        let grace_ms = if generated { 0 } else { BOARD_CAPTURE_GRACE_MS };
+        ctx.capture_age(file, &rf, grace_ms).map(|age| {
             ctx.note_stale_mark();
             older_than_board_mark(age)
         })

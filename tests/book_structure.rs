@@ -4,7 +4,7 @@
 // with English fallback inside one logical tile. The CDP harness below is self-contained:
 // it launches appbook::thumbs::ensure_chromium with remote debugging and evaluates JS over a
 // websocket (tungstenite), reading DOM facts back as JSON (serde_json).
-use appbook::books::{build, build_report, capture_is_older, Board};
+use appbook::books::{build, build_report, capture_is_older, Board, BOARD_CAPTURE_GRACE_MS};
 use appbook::spec::{countries, get, load, not_on_store, set, value_string, Spec};
 use serde_json::{json, Value as J};
 use serde_norway::Value;
@@ -685,6 +685,17 @@ fn freshness_marks_stale_board_captures_and_uses_the_shared_threshold() {
     assert_ne!(with_captures, original);
     fs::write(&yaml_path, with_captures).unwrap();
 
+    let zero = Command::new(env!("CARGO_BIN_EXE_appbook"))
+        .args(["build", yaml_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(zero.status.success(), "zero-count build failed: {zero:?}");
+    let zero_stdout = String::from_utf8_lossy(&zero.stdout);
+    assert!(
+        !zero_stdout.contains("pictures older than"),
+        "{zero_stdout}"
+    );
+
     let base = 1_700_000_000;
     let shots = root.join("book/shots/boards");
     fs::create_dir_all(&shots).unwrap();
@@ -695,6 +706,7 @@ fn freshness_marks_stale_board_captures_and_uses_the_shared_threshold() {
         shots.join("onboarding-1-welcome-390.jpg"),
         shots.join("home-fresh-390.jpg"),
         root.join("custom/onboarding-2-goal-390.jpg"),
+        root.join("custom/home-own-fresh-390.jpg"),
         root.join("live/onboarding-1-welcome-390.jpg"),
     ] {
         fs::write(&file, "jpg").unwrap();
@@ -720,13 +732,22 @@ fn freshness_marks_stale_board_captures_and_uses_the_shared_threshold() {
         root.join("boards/onboarding-2-goal.html").as_path(),
         base + 3_600,
     );
-    set_mtime(&fresh_board, base + 119);
+    let own_fresh_board = root.join("boards/home-own-fresh.html");
+    fs::write(
+        &own_fresh_board,
+        home_html
+            .replace(r#"<link rel="stylesheet" href="board.css">"#, "")
+            .replace("<title>Today", "<title>Own fresh"),
+    )
+    .unwrap();
+    set_mtime(&fresh_board, base + 1);
+    set_mtime(&own_fresh_board, base + 1);
 
     let spec = load(&yaml_path);
     let report = build_report(&spec, root);
     let html = fs::read_to_string(report.out.join("design.html")).unwrap();
-    assert_eq!(report.older_than_board, 2);
-    assert_eq!(html.matches("Older than its board").count(), 2);
+    assert_eq!(report.older_than_board, 3);
+    assert_eq!(html.matches("Older than its board").count(), 3);
 
     let home = figure_with_key(&html, "boards/home");
     assert!(home.contains("Older than its board"), "{home}");
@@ -737,14 +758,30 @@ fn freshness_marks_stale_board_captures_and_uses_the_shared_threshold() {
     let custom = figure_with_key(&html, "boards/onboarding-2-goal");
     assert!(custom.contains("Older than its board"), "{custom}");
     let fresh = figure_with_key(&html, "boards/home-fresh");
-    assert!(!fresh.contains("Older than its board"), "{fresh}");
+    assert!(fresh.contains("Older than its board"), "{fresh}");
+    let own_fresh = figure_with_key(&html, "boards/home-own-fresh");
+    assert!(!own_fresh.contains("Older than its board"), "{own_fresh}");
     let live = figure_with_key(&html, "boards/onboarding-1-welcome");
     assert!(live.contains("class=\"cap\""), "{live}");
     assert!(!live.contains("Older than its board"), "{live}");
 
     let base_ms = base as u128 * 1_000;
-    assert!(!capture_is_older(base_ms + 119_000, base_ms));
-    assert!(capture_is_older(base_ms + 120_000, base_ms));
+    assert!(capture_is_older(base_ms + 1_000, base_ms, 0));
+    assert!(!capture_is_older(
+        base_ms + 1_000,
+        base_ms,
+        BOARD_CAPTURE_GRACE_MS
+    ));
+    assert!(!capture_is_older(
+        base_ms + 119_000,
+        base_ms,
+        BOARD_CAPTURE_GRACE_MS
+    ));
+    assert!(capture_is_older(
+        base_ms + 120_000,
+        base_ms,
+        BOARD_CAPTURE_GRACE_MS
+    ));
     let board = Board {
         section: "Home".into(),
         file: fresh_board.clone(),
@@ -754,7 +791,7 @@ fn freshness_marks_stale_board_captures_and_uses_the_shared_threshold() {
         h: 844,
         locale: None,
     };
-    assert!(!appbook::thumbs::stale(&board, &report.out));
+    assert!(appbook::thumbs::stale(&board, &report.out));
 
     let cli = Command::new(env!("CARGO_BIN_EXE_appbook"))
         .args(["build", yaml_path.to_str().unwrap()])
@@ -763,13 +800,10 @@ fn freshness_marks_stale_board_captures_and_uses_the_shared_threshold() {
     assert!(cli.status.success(), "build failed: {cli:?}");
     let stdout = String::from_utf8_lossy(&cli.stdout);
     assert_eq!(
-        stdout.matches("2 pictures older than their board").count(),
+        stdout.matches("3 pictures older than their board").count(),
         1,
         "{stdout}"
     );
-
-    set_mtime(&fresh_board, base + 120);
-    assert!(appbook::thumbs::stale(&board, &report.out));
 }
 
 #[test]
