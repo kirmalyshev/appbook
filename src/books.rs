@@ -5907,11 +5907,7 @@ const DESIGN_SCRIPT: &str = r##"
     }
     for (const b of boxes.filter(b => pane.contains(b))) b.hidden = !((b.matches("[data-k]") && !b.hidden) || b.querySelector("[data-k]:not([hidden])"));
     for (const s of pane.querySelectorAll(".arr")) { const p = s.previousElementSibling, n = s.nextElementSibling; s.hidden = !p || p.hidden || !n || n.hidden; }
-    for (const a of pane.querySelectorAll('.nav a[href^="#"]')) {
-      const t = document.getElementById(decodeTarget(a.hash.slice(1)));
-      const scope = t?.closest("details.c") ?? t;
-      a.hidden = !scope || !(scope.matches("[data-key]") || scope.querySelector("[data-key]"));
-    }
+    for (const a of pane.querySelectorAll('.nav a[href^="#"]')) a.hidden = !!document.getElementById(decodeTarget(a.hash.slice(1)))?.closest("[hidden]");
     level();
   };
   // rows that stand side by side get one height for title and note, so their pictures start on one line; what is under
@@ -5936,18 +5932,29 @@ const DESIGN_SCRIPT: &str = r##"
   const soon = () => { frame ||= requestAnimationFrame(() => { frame = 0; level(); }); };
   addEventListener("resize", soon);
   document.addEventListener("toggle", soon, true);
-  document.addEventListener("load", soon, true);
-  document.fonts?.ready.then(soon);
+  let keepTarget = null;
+  const keepOn = t => { keepTarget = t; };
+  const keepTo = () => {
+    if (keepTarget?.checkVisibility()) keepTarget.scrollIntoView({ block: "start" });
+  };
+  for (const n of ["wheel", "touchstart", "keydown", "mousedown"]) addEventListener(n, () => { keepTarget = null; }, { passive: true, capture: true });
+  document.addEventListener("load", () => { soon(); keepTo(); }, true);
+  document.fonts?.ready.then(() => { soon(); keepTo(); });
   const hashParams = () => new URLSearchParams(location.hash.includes("=") ? location.hash.slice(1) : "");
-  const writeHash = (target, push) => {
+  const writeHash = (target, push, y) => {
     const p = hashParams();
     p.set("loc", val("loc"));
     p.set("type", val("type"));
     p.set("part", val("part"));
-    if (target) p.set("to", target); else p.delete("to");
+    if (target) p.set("to", target); else { p.delete("to"); keepTarget = null; }
     const next = "#" + p.toString().replace(/%2C/g, ",");
     if (location.hash === next) return;
-    history[push ? "pushState" : "replaceState"](null, "", next);
+    if (push) {
+      history.replaceState({ ...(history.state || {}), y: y ?? scrollY }, "");
+      history.pushState({ jump: true }, "", next);
+    } else {
+      history.replaceState(history.state, "", next);
+    }
   };
   const targets = raw => {
     const byId = raw && document.getElementById(raw);
@@ -5983,7 +5990,8 @@ const DESIGN_SCRIPT: &str = r##"
     if (startLoc !== "all" && startType !== "all" && attempt("all", "all")) return;
     attempt(startLoc, startType);
   };
-  const jump = raw => {
+  const jump = (raw, keep) => {
+    keepTarget = null;
     const xs = targets(raw);
     if (!xs.length) return false;
     openPart(xs[0]);
@@ -5995,6 +6003,7 @@ const DESIGN_SCRIPT: &str = r##"
     const target = shown(xs) || xs[0];
     target.scrollIntoView({ block: "start" });
     flash(target);
+    if (keep) keepOn(target);
     return true;
   };
   document.addEventListener("click", e => {
@@ -6003,22 +6012,23 @@ const DESIGN_SCRIPT: &str = r##"
     const raw = decodeTarget(a.hash.slice(1));
     if (!raw || raw.includes("=")) return;
     e.preventDefault();
-    if (jump(raw)) writeHash(raw, true);
+    const y = scrollY; if (jump(raw, false)) writeHash(raw, true, y);
   });
   const fromHash = () => {
     const h = location.hash.slice(1);
     let target = null;
-    if (!h) { pick("loc", defLoc); pick("type", "all"); pick("part", document.querySelector('input[name="part"]')?.value ?? "mobile"); }
+    if (!h) { pick("loc", defLoc); pick("type", "all"); pick("part", document.querySelector('input[name="part"]:checked')?.value ?? "mobile"); }
     else if (h.includes("=")) { const p = new URLSearchParams(h); p.forEach((v, n) => pick(n, v)); target = p.get("to"); }
     else target = decodeTarget(h);
     apply();
-    if (target && jump(target)) writeHash(target, false);
+    if (target && jump(target, true)) writeHash(target, false);
+    else if (!target && typeof history.state?.y === "number") scrollTo(0, history.state.y);
   };
   document.querySelector(".fb").addEventListener("change", () => {
     apply();
     writeHash(null, false);
   });
-  let t; addEventListener("error", e => { clearTimeout(t); t = setTimeout(apply, 50); }, true);
+  let t; addEventListener("error", e => { clearTimeout(t); t = setTimeout(() => { apply(); keepTo(); }, 50); }, true);
   addEventListener("hashchange", fromHash);
   fromHash();
 })();

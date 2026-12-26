@@ -9,6 +9,7 @@ use appbook::spec::{countries, get, load, not_on_store, set, value_string, Spec}
 use serde_json::{json, Value as J};
 use serde_norway::Value;
 use std::fs;
+use std::io::Write;
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -676,11 +677,11 @@ fn jump_links_clear_only_hiding_filter_keep_hash_and_back() {
     }))()"##,
     );
     assert_eq!(before["targetVisible"], json!(false));
-    assert_eq!(before["linkHidden"], json!(false));
+    assert_eq!(before["linkHidden"], json!(true), "{before}");
     assert!(before["hash"].as_str().unwrap_or("").contains("type=store"));
     br.eval(
         &page,
-        r##"document.querySelector('a[href="#m-paywall"]').click()"##,
+        r##"(() => { const a = document.createElement("a"); a.href = "#m-paywall"; a.textContent = "paywall"; document.querySelector(".fb").after(a); a.click(); })()"##,
     );
     let jumped = br.eval(
         &page,
@@ -747,6 +748,72 @@ fn jump_links_clear_only_hiding_filter_keep_hash_and_back() {
         sleep(Duration::from_millis(30));
     }
 
+    br.pick(&page, "type", "all");
+    let scroll_y = br
+        .eval(
+            &page,
+            r#"(() => {
+          const y = Math.min(700, document.documentElement.scrollHeight - innerHeight);
+          scrollTo(0, y);
+          return scrollY;
+        })()"#,
+        )
+        .as_f64()
+        .unwrap();
+    br.eval(
+        &page,
+        r##"(() => { const a = document.createElement("a"); a.href = "#r-fitfable"; a.textContent = "FitFable"; document.querySelector(".fb").after(a); a.click(); })()"##,
+    );
+    let cross = br.eval(
+        &page,
+        r#"(() => ({
+      part: document.querySelector('input[name="part"]:checked').value,
+      visible: document.getElementById("r-fitfable").checkVisibility(),
+    }))()"#,
+    );
+    assert_eq!(cross["part"], json!("reference"));
+    assert_eq!(cross["visible"], json!(true));
+    br.eval(&page, "history.back(); true");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let back = br.eval(
+            &page,
+            r#"(() => ({
+          part: document.querySelector('input[name="part"]:checked')?.value,
+          y: scrollY,
+        }))()"#,
+        );
+        if back["part"] == json!("mobile")
+            && (back["y"].as_f64().unwrap_or(-1000.0) - scroll_y).abs() <= 4.0
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Back did not restore part and scroll within 5s: got {back}, want y {scroll_y}"
+        );
+        sleep(Duration::from_millis(30));
+    }
+    br.eval(&page, "history.forward(); true");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let forward = br.eval(
+            &page,
+            r#"(() => ({
+          part: document.querySelector('input[name="part"]:checked')?.value,
+          visible: document.getElementById("r-fitfable")?.checkVisibility(),
+        }))()"#,
+        );
+        if forward["part"] == json!("reference") && forward["visible"] == json!(true) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Forward did not show the jump target within 5s: {forward}"
+        );
+        sleep(Duration::from_millis(30));
+    }
+
     let tile_key = "boards/web-home#1280#target";
     let tile_url = format!(
         "file://{}#part=mobile&type=live&to=boards%2Fweb-home%231280%23target",
@@ -775,6 +842,77 @@ fn jump_links_clear_only_hiding_filter_keep_hash_and_back() {
     assert_eq!(tile_facts["visible"], json!(true));
     assert_eq!(tile_facts["marked"], json!(true));
     assert_eq!(tile_facts["to"], json!(tile_key));
+
+    let slow = TcpListener::bind("127.0.0.1:0").unwrap();
+    let slow_port = slow.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in slow.incoming().flatten() {
+            std::thread::spawn(move || {
+                sleep(Duration::from_millis(350));
+                let body = r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="360"><rect width="120" height="360" fill="#888"/></svg>"##;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream
+                    .try_clone()
+                    .and_then(|mut x| x.write_all(response.as_bytes()));
+            });
+        }
+    });
+    let before_slow = br.eval(
+        &tile,
+        &format!(
+            r#"(() => {{
+          const t = [...document.querySelectorAll("[data-key]")].find((a) => a.dataset.key == {tile_key:?});
+          return t?.getBoundingClientRect().top;
+        }})()"#,
+        ),
+    )
+    .as_f64()
+    .unwrap();
+    br.eval(
+        &tile,
+        &format!(
+            r#"(() => {{
+          const t = [...document.querySelectorAll("[data-key]")].find((a) => a.dataset.key == {tile_key:?});
+          const row = t.closest(".row");
+          const img = new Image();
+          img.alt = "slow";
+          img.src = "http://127.0.0.1:{slow_port}/slow.svg";
+          row.insertBefore(img, row.querySelector(".fs"));
+        }})()"#,
+        ),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let late = br.eval(
+            &tile,
+            &format!(
+                r#"(() => {{
+              const t = [...document.querySelectorAll("[data-key]")].find((a) => a.dataset.key == {tile_key:?});
+              const img = [...document.images].find((x) => x.alt === "slow");
+              return {{
+                loaded: img?.complete && img?.naturalWidth > 0,
+                top: t?.getBoundingClientRect().top,
+              }};
+            }})()"#,
+            ),
+        );
+        if late["loaded"] == json!(true) {
+            assert!(
+                (late["top"].as_f64().unwrap_or(-1000.0) - before_slow).abs() <= 2.0,
+                "late image moved the copied-link target: before {before_slow}, after {late}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "slow image did not load within 5s: {late}"
+        );
+        sleep(Duration::from_millis(30));
+    }
 
     let store_url = format!(
         "file://{}#part=mobile&loc=en&type=all&to=store-03-de-only.jpg",
@@ -987,7 +1125,7 @@ fn design_store_frames_in_locale_grids_and_reference_groups_by_area() {
         &page,
         r#"(() => Array.from(document.querySelectorAll(".pa .nav a")).filter((a) => !a.hidden).map((a) => a.textContent))()"#,
     );
-    assert_eq!(visible_nav, json!(["English", "Deutsch"]));
+    assert_eq!(visible_nav, json!(["Deutsch"]));
     let visible_store = br.eval(
         &page,
         r#"(() => ({
