@@ -3,17 +3,18 @@ use crate::books::{
     file_mtime_ms, Board,
 };
 use crate::detect::HttpGet;
-use crate::spec::{get, http_url, slug, string_list, Spec};
+use crate::spec::{get, http_url, opt_string, slug, string_list, Spec};
 use base64::Engine;
 use serde_json::json;
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tungstenite::{client, Message, WebSocket};
 
@@ -1577,6 +1578,213 @@ fn capture_board(browser: &mut CdpBrowser, b: &Board, out: &Path) -> Result<(), 
     result
 }
 
+fn percent_decode_path(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let value = u8::from_str_radix(&raw[i + 1..i + 3], 16).ok()?;
+            out.push(value);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn url_path_encode(raw: &str) -> String {
+    let mut out = String::new();
+    for b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'.' | b'_' | b'~') {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn canonical_inside(root: &Path, path: &Path) -> Option<PathBuf> {
+    let root = fs::canonicalize(root).ok()?;
+    let path = fs::canonicalize(path).ok()?;
+    path.starts_with(root).then_some(path)
+}
+
+fn resolve_site_file(root: &Path, request_path: &str) -> Option<PathBuf> {
+    let raw = request_path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(request_path);
+    let decoded = percent_decode_path(raw)?;
+    if decoded.contains('\\') || decoded.contains('\0') {
+        return None;
+    }
+    let mut candidate = root.to_path_buf();
+    for part in decoded.trim_start_matches('/').split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return None;
+        }
+        candidate.push(part);
+    }
+    if candidate.is_dir() {
+        let index = candidate.join("index.html");
+        return canonical_inside(root, &index).filter(|x| x.is_file());
+    }
+    if candidate.is_file() {
+        return canonical_inside(root, &candidate).filter(|x| x.is_file());
+    }
+    if candidate.extension().is_none() {
+        let html = candidate.with_extension("html");
+        if html.is_file() {
+            return canonical_inside(root, &html).filter(|x| x.is_file());
+        }
+    }
+    None
+}
+
+fn site_content_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|x| x.to_str())
+        .map(|x| x.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("js" | "mjs") => "text/javascript; charset=utf-8",
+        Some("json" | "map") => "application/json",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("ico") => "image/x-icon",
+        Some("woff") => "font/woff",
+        Some("woff2") => "font/woff2",
+        Some("txt") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+fn serve_site_connection(mut stream: TcpStream, root: &Path) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => return,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|x| x == b"\r\n\r\n") {
+                    break;
+                }
+                if buf.len() > 65536 {
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+    let head = String::from_utf8_lossy(&buf);
+    let Some(line) = head.lines().next() else {
+        return;
+    };
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("/");
+    if !matches!(method, "GET" | "HEAD") {
+        let body = b"method not allowed";
+        let _ = stream.write_all(
+            format!(
+                "HTTP/1.1 405 Method Not Allowed\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        );
+        if method != "HEAD" {
+            let _ = stream.write_all(body);
+        }
+        return;
+    }
+    let resolved = resolve_site_file(root, path);
+    let (status, content_type, body) =
+        match resolved.and_then(|file| fs::read(&file).ok().map(|body| (file, body))) {
+            Some((file, body)) => (200u16, site_content_type(&file), body),
+            None => (404u16, "text/plain; charset=utf-8", b"not found".to_vec()),
+        };
+    let reason = if status == 200 { "OK" } else { "Not Found" };
+    let _ = stream.write_all(
+        format!(
+            "HTTP/1.1 {status} {reason}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        )
+        .as_bytes(),
+    );
+    if method == "GET" {
+        let _ = stream.write_all(&body);
+    }
+}
+
+struct SiteServer {
+    addr: std::net::SocketAddr,
+    shutdown: std::sync::Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl SiteServer {
+    fn start(root: &Path) -> Result<Self, String> {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let root = root.to_path_buf();
+        let shutdown = std::sync::Arc::new(AtomicBool::new(false));
+        let stop = shutdown.clone();
+        let thread = std::thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let root = root.clone();
+                        std::thread::spawn(move || serve_site_connection(stream, &root));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+        Ok(Self {
+            addr,
+            shutdown,
+            thread: Some(thread),
+        })
+    }
+
+    fn page_url(&self, rel: &str) -> String {
+        format!("http://{}/{}", self.addr, url_path_encode(rel))
+    }
+}
+
+impl Drop for SiteServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct LandingCapture {
     pub w: u32,
@@ -1585,6 +1793,8 @@ pub struct LandingCapture {
     pub page: String,
     pub shot: PathBuf,
     pub competitor: Option<String>,
+    pub site_rel: Option<String>,
+    pub strict_input_ms: Option<u128>,
 }
 
 pub fn landing_page_name(raw: &str) -> String {
@@ -1601,6 +1811,8 @@ fn captures_for(url: &str, _out: &Path, base: PathBuf) -> Vec<LandingCapture> {
             page: landing_page_name(url),
             shot: base.join(format!("{}-{w}.jpg", landing_page_name(url))),
             competitor: None,
+            site_rel: None,
+            strict_input_ms: None,
         })
         .collect()
 }
@@ -1615,6 +1827,162 @@ pub fn landing_captures(landing: &serde_norway::Mapping, out: &Path) -> Vec<Land
     urls.into_iter()
         .flat_map(|u| captures_for(&u, out, out.join("shots").join("landing")))
         .collect()
+}
+
+#[derive(Clone, Debug)]
+struct SitePage {
+    rel: String,
+    input_ms: u128,
+}
+
+#[derive(Default)]
+struct SiteInventory {
+    root: Option<PathBuf>,
+    pages: Vec<SitePage>,
+    problems: Vec<String>,
+}
+
+fn newest_non_html_in(dir: &Path) -> u128 {
+    let mut newest = 0;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            newest = newest.max(newest_non_html_in(&path));
+            continue;
+        }
+        if path
+            .extension()
+            .and_then(|x| x.to_str())
+            .map(|x| matches!(x.to_ascii_lowercase().as_str(), "html" | "htm"))
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let meta = if kind.is_symlink() {
+            fs::metadata(&path).ok()
+        } else {
+            entry.metadata().ok()
+        };
+        if meta.as_ref().is_some_and(|x| x.is_file()) {
+            newest = newest.max(file_mtime_ms(&path));
+        }
+    }
+    newest
+}
+
+fn slash_path(path: &Path) -> String {
+    path.components()
+        .map(|x| x.as_os_str().to_string_lossy().to_string())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn site_shot_stem(rel: &str) -> String {
+    let without_index = if rel == "index.html" {
+        ""
+    } else if let Some(prefix) = rel.strip_suffix("/index.html") {
+        prefix
+    } else {
+        rel
+    };
+    let stem = without_index.trim_matches('/');
+    if stem.is_empty() { "home" } else { stem }.to_string()
+}
+
+fn site_landing_inventory(landing: &serde_norway::Mapping, dir: &Path) -> SiteInventory {
+    let mut out = SiteInventory::default();
+    let Some(raw) = opt_string(landing.get(crate::spec::yaml_key("site"))) else {
+        return out;
+    };
+    let root = dir.join(&raw);
+    if !root.is_dir() {
+        out.problems
+            .push(format!("parts.landing.site: folder not found: {raw}"));
+        return out;
+    }
+    let Ok(root) = fs::canonicalize(&root) else {
+        out.problems
+            .push(format!("parts.landing.site: folder cannot be read: {raw}"));
+        return out;
+    };
+    let requested = string_list(landing.get(crate::spec::yaml_key("pages")));
+    let patterns = if requested.is_empty() {
+        vec!["*.html".to_string(), "**/*.html".to_string()]
+    } else {
+        requested
+    };
+    let shared_ms = newest_non_html_in(&root);
+    for pattern in patterns {
+        let pattern = pattern.trim();
+        if pattern.is_empty() {
+            continue;
+        }
+        let glob_pattern = root.join(pattern).to_string_lossy().to_string();
+        let matches = glob::glob(&glob_pattern)
+            .map(|xs| xs.flatten().collect::<Vec<_>>())
+            .unwrap_or_default();
+        for file in matches {
+            if !file.is_file()
+                || !file
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    .map(|x| matches!(x.to_ascii_lowercase().as_str(), "html" | "htm"))
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            let Ok(canonical) = fs::canonicalize(&file) else {
+                continue;
+            };
+            let Ok(rel_path) = canonical.strip_prefix(&root) else {
+                continue;
+            };
+            let rel = slash_path(rel_path);
+            if rel.is_empty() || out.pages.iter().any(|x| x.rel == rel) {
+                continue;
+            }
+            out.pages.push(SitePage {
+                input_ms: file_mtime_ms(&canonical).max(shared_ms),
+                rel,
+            });
+        }
+    }
+    out.pages.sort_by(|a, b| a.rel.cmp(&b.rel));
+    if out.pages.is_empty() {
+        out.problems
+            .push(format!("parts.landing.pages: no matching page in {raw}"));
+    }
+    out.root = Some(root);
+    out
+}
+
+fn site_captures(inventory: &SiteInventory, out: &Path) -> Vec<LandingCapture> {
+    let mut captures = Vec::new();
+    for page in &inventory.pages {
+        let stem = site_shot_stem(&page.rel);
+        for (w, h) in [(390, 844), (1280, 800)] {
+            captures.push(LandingCapture {
+                w,
+                h,
+                url: String::new(),
+                page: page.rel.clone(),
+                shot: out
+                    .join("shots")
+                    .join("site")
+                    .join(format!("{stem}-{w}.jpg")),
+                competitor: None,
+                site_rel: Some(page.rel.clone()),
+                strict_input_ms: Some(page.input_ms),
+            });
+        }
+    }
+    captures
 }
 
 pub fn reference_captures(s: &Spec, out: &Path) -> Vec<LandingCapture> {
@@ -1805,18 +2173,31 @@ fn thumbs_inner(
     let out = book_dir(dir);
     let all = boards(s, dir);
     let todo: Vec<_> = all.iter().filter(|b| stale(b, &out)).cloned().collect();
+    let mut site_inventory = SiteInventory::default();
     let wanted = {
         let mut v = vec![];
         if let Some(serde_norway::Value::Mapping(landing)) = get(s, "parts.landing") {
+            site_inventory = site_landing_inventory(landing, dir);
+            for problem in &site_inventory.problems {
+                log(problem);
+            }
             v.extend(landing_captures(landing, &out));
+            v.extend(site_captures(&site_inventory, &out));
         }
         v.extend(reference_captures(s, &out));
         v
     };
     let stamp = out.join("shots").join("landing").join(".fullpage-v2");
-    let pages: Vec<_> = wanted
+    let mut pages: Vec<_> = wanted
         .iter()
-        .filter(|x| !stamp.exists() || !nonempty_file(&x.shot))
+        .filter(|x| {
+            if let Some(input_ms) = x.strict_input_ms {
+                let shot_ms = file_mtime_ms(&x.shot);
+                shot_ms == 0 || !nonempty_file(&x.shot) || capture_is_older(input_ms, shot_ms, 0)
+            } else {
+                !stamp.exists() || !nonempty_file(&x.shot)
+            }
+        })
         .cloned()
         .collect();
     let downloads: Vec<_> = desktop_images(s, dir, Some(&out))
@@ -1855,6 +2236,31 @@ fn thumbs_inner(
             )),
         }
     }
+    if todo.is_empty() && pages.is_empty() {
+        return failed;
+    }
+    let _site_server = if pages.iter().any(|x| x.site_rel.is_some()) {
+        match site_inventory.root.as_deref().map(SiteServer::start) {
+            Some(Ok(server)) => {
+                for x in &mut pages {
+                    if let Some(rel) = &x.site_rel {
+                        x.url = server.page_url(rel);
+                    }
+                }
+                Some(server)
+            }
+            Some(Err(e)) => {
+                failed.push(format!(
+                    "parts.landing.site: loopback server did not start: {e}"
+                ));
+                pages.retain(|x| x.site_rel.is_none());
+                None
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
     if todo.is_empty() && pages.is_empty() {
         return failed;
     }
@@ -2012,6 +2418,79 @@ mod tests {
                 ws: test_ws(),
             },
         }
+    }
+
+    #[test]
+    fn site_resolution_serves_index_extensionless_and_refuses_escape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("site");
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::write(root.join("index.html"), "home").unwrap();
+        fs::write(root.join("pricing.html"), "pricing").unwrap();
+        fs::write(root.join("docs/index.html"), "docs").unwrap();
+        assert_eq!(
+            resolve_site_file(&root, "/").unwrap(),
+            fs::canonicalize(root.join("index.html")).unwrap()
+        );
+        assert_eq!(
+            resolve_site_file(&root, "/pricing").unwrap(),
+            fs::canonicalize(root.join("pricing.html")).unwrap()
+        );
+        assert_eq!(
+            resolve_site_file(&root, "/pricing.html").unwrap(),
+            fs::canonicalize(root.join("pricing.html")).unwrap()
+        );
+        assert_eq!(
+            resolve_site_file(&root, "/docs/").unwrap(),
+            fs::canonicalize(root.join("docs/index.html")).unwrap()
+        );
+        assert!(resolve_site_file(&root, "/../index.html").is_none());
+        assert!(resolve_site_file(&root, "/%2e%2e/index.html").is_none());
+        assert!(resolve_site_file(&root, "/%2E%2E/index.html").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn site_resolution_refuses_a_symlink_outside_the_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("site");
+        let outside = tmp.path().join("outside.html");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&outside, "outside").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("linked.html")).unwrap();
+        assert!(resolve_site_file(&root, "/linked.html").is_none());
+    }
+
+    #[test]
+    fn site_inventory_defaults_to_html_pages_and_nested_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("site");
+        fs::create_dir_all(root.join("pricing")).unwrap();
+        fs::write(root.join("index.html"), "home").unwrap();
+        fs::write(root.join("pricing/index.html"), "pricing").unwrap();
+        fs::write(root.join("pricing/table.html"), "table").unwrap();
+        fs::write(root.join("asset.css"), "css").unwrap();
+        let landing: serde_norway::Value = serde_norway::from_str("site: site\n").unwrap();
+        let inventory = site_landing_inventory(landing.as_mapping().unwrap(), tmp.path());
+        assert!(inventory.problems.is_empty(), "{:?}", inventory.problems);
+        assert_eq!(
+            inventory
+                .pages
+                .iter()
+                .map(|x| x.rel.as_str())
+                .collect::<Vec<_>>(),
+            vec!["index.html", "pricing/index.html", "pricing/table.html"]
+        );
+        let captures = site_captures(&inventory, &tmp.path().join("book"));
+        assert!(captures
+            .iter()
+            .any(|x| x.shot.ends_with("shots/site/home-390.jpg")));
+        assert!(captures
+            .iter()
+            .any(|x| x.shot.ends_with("shots/site/pricing-1280.jpg")));
+        assert!(captures
+            .iter()
+            .any(|x| x.shot.ends_with("shots/site/pricing/table.html-390.jpg")));
     }
 
     fn browser_start_event(phase: BrowserStartPhase, attempt: u64) -> BrowserStartEvent {
