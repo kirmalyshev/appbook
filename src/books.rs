@@ -4216,11 +4216,8 @@ fn named_file_fits(x: &CaptureIdx, target_key: &BoardCaptureKey, target_locale: 
         if rank == (1, 1) {
             return language.as_deref() == Some(target_locale);
         }
-        if rank == (2, 1) || rank == (3, 0) {
-            return language.as_deref() == Some(target_locale) || target_locale == dflt;
-        }
     }
-    target_locale == dflt
+    target_locale == dflt || x.prefixes.iter().any(|(locale, _)| locale == target_locale)
 }
 
 struct CaptureMatch {
@@ -7399,6 +7396,7 @@ parts:
             ("de/01-home.html", "01-home.html", "de-home-390.jpg"),
             ("01-home-de.html", "01-home.html", "de-home-390.jpg"),
             ("de/home.html", "home.html", "de-new-home-390.jpg"),
+            ("de/01-home.html", "01-home.html", "de-app-home-390.jpg"),
         ] {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path();
