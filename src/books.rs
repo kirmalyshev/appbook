@@ -875,33 +875,70 @@ fn norm_stem(f: &Path) -> String {
         .to_lowercase()
 }
 
+fn width_suffix_len(value: &str) -> usize {
+    ["-1280", "-1440", "-390"]
+        .iter()
+        .find(|suffix| value.ends_with(**suffix))
+        .map_or(0, |suffix| suffix.len())
+}
+
 fn strip_width(f: &Path) -> String {
-    SIZE_SUFFIX_RE.replace(&norm_stem(f), "").to_string()
+    let mut stem = norm_stem(f);
+    let width_len = width_suffix_len(&stem);
+    stem.truncate(stem.len() - width_len);
+    stem
 }
 
 fn norm_locale(tag: &str) -> String {
     tag.replace('_', "-").to_ascii_lowercase()
 }
 
+fn norm_locale_byte(x: u8) -> u8 {
+    if x == b'_' {
+        b'-'
+    } else {
+        x.to_ascii_lowercase()
+    }
+}
+
+fn norm_locale_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .all(|(x, y)| norm_locale_byte(x) == norm_locale_byte(y))
+}
+
+fn starts_with_norm_locale_prefix(value: &str, prefix: &str) -> bool {
+    value.len() > prefix.len()
+        && matches!(value.as_bytes()[prefix.len()], b'-' | b'_')
+        && norm_locale_eq(&value[..prefix.len()], prefix)
+}
+
+fn locale_base_len(tag: &str) -> usize {
+    tag.find(['-', '_']).unwrap_or(tag.len())
+}
+
 fn locale_base(tag: &str) -> &str {
     tag.split('-').next().unwrap_or(tag)
+}
+
+fn locale_base_eq(a: &str, b: &str) -> bool {
+    let a_len = locale_base_len(a);
+    let b_len = locale_base_len(b);
+    a_len == b_len && norm_locale_eq(&a[..a_len], &b[..b_len])
 }
 
 /// The declared locale a folder names. Exact spelling wins; a bare language and its regional
 /// form name one another (`de` is `de-DE`, and `de-DE` is `de`), while two regions do not.
 fn match_locale_token(token: &str, locales: &[String]) -> Option<String> {
-    let token = norm_locale(token);
-    if let Some(exact) = locales.iter().find(|l| norm_locale(l) == token) {
+    if let Some(exact) = locales.iter().find(|l| norm_locale_eq(l, token)) {
         return Some(exact.clone());
     }
-    let base = locale_base(&token);
-    if !token.contains('-') {
-        return locales
-            .iter()
-            .find(|l| locale_base(&norm_locale(l)) == base)
-            .cloned();
+    let base = &token[..locale_base_len(token)];
+    if !token.contains(['-', '_']) {
+        return locales.iter().find(|l| locale_base_eq(l, token)).cloned();
     }
-    locales.iter().find(|l| norm_locale(l) == base).cloned()
+    locales.iter().find(|l| norm_locale_eq(l, base)).cloned()
 }
 
 /// The spellings a file name may use, longest first: every declared spelling, plus a declared
@@ -929,11 +966,15 @@ fn build_locale_spellings(locales: &[String]) -> LocaleSpellings {
 }
 
 fn locale_suffix_in_stem(stem: &str, spellings: &[(String, String)]) -> Option<(String, usize)> {
-    let stem = stem.replace('_', "-").to_ascii_lowercase();
     for (spelling, locale) in spellings {
-        let suffix = format!("-{spelling}");
-        if stem.len() > suffix.len() && stem.ends_with(&suffix) {
-            return Some((locale.clone(), suffix.len()));
+        let suffix_len = spelling.len() + 1;
+        if stem.len() > suffix_len {
+            let start = stem.len() - spelling.len();
+            if matches!(stem.as_bytes()[start - 1], b'-' | b'_')
+                && norm_locale_eq(&stem[start..], spelling)
+            {
+                return Some((locale.clone(), suffix_len));
+            }
         }
     }
     None
@@ -993,7 +1034,7 @@ fn logical_key_width_and_language(
     if let Some(pos) = key.rfind('.') {
         key.truncate(pos);
     }
-    let width_len = SIZE_SUFFIX_RE.find(&key).map_or(0, |m| m.len());
+    let width_len = width_suffix_len(&key);
     if !keep_width {
         key.truncate(key.len() - width_len);
     }
@@ -4021,13 +4062,11 @@ fn capture_probe_detail(
             loose_locale: None,
         };
     }
-    let normalized = language_stem.replace('_', "-");
     let prefixed: Vec<_> = spellings
         .iter()
         .filter_map(|(raw, locale)| {
-            let prefix = format!("{raw}-");
-            normalized.starts_with(&prefix).then(|| {
-                let rest = language_stem[prefix.len()..].to_string();
+            starts_with_norm_locale_prefix(language_stem, raw).then(|| {
+                let rest = language_stem[raw.len() + 1..].to_string();
                 (raw.clone(), locale.clone(), rest)
             })
         })
