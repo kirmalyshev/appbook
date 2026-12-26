@@ -3669,6 +3669,10 @@ struct CaptureEntry {
     rebuilt: bool,
 }
 
+fn capture_name_rank(capture: &Path, board: &Path) -> usize {
+    usize::from(strip_width(capture) != norm_stem(board))
+}
+
 fn capture_extension_rank(file: &Path) -> usize {
     match file
         .extension()
@@ -3785,11 +3789,15 @@ impl Captures {
             })
             .filter_map(|(spelling, entry)| {
                 let fit = Names::fit(at, &entry.folders)?;
+                let own_rank = (capture_name_rank(&entry.file, board), Reverse(fit.clone()));
                 let theirs = rivals
                     .iter()
-                    .filter_map(|board| Names::fit(&board.0, &entry.folders))
-                    .max();
-                (theirs.as_ref() < Some(&fit)).then_some((
+                    .filter_map(|board| {
+                        Names::fit(&board.0, &entry.folders)
+                            .map(|fit| (capture_name_rank(&entry.file, &board.1), Reverse(fit)))
+                    })
+                    .min();
+                (theirs.as_ref().is_none_or(|theirs| own_rank.lt(theirs))).then_some((
                     (
                         usize::from(entry.rebuilt),
                         spelling,
@@ -4045,9 +4053,13 @@ fn capture_probe_for_boards(file: &Path, names: &Names) -> (PathBuf, String) {
 }
 
 fn capture_probe_for_boards_detail(file: &Path, names: &Names) -> CaptureProbe {
-    capture_probe_detail(file, &names.spellings, |full, rest| {
+    let mut found = capture_probe_detail(file, &names.spellings, |full, rest| {
         !names.board_names.contains(full) && names.board_rest_names.contains(rest)
-    })
+    });
+    if names.board_names.contains(&strip_width(file)) {
+        found.loose_locale = None;
+    }
+    found
 }
 
 fn capture_language_for_boards(
@@ -4058,9 +4070,7 @@ fn capture_language_for_boards(
     names: &Names,
 ) -> Option<String> {
     let found = capture_probe_for_boards_detail(file, names);
-    path_language(ctx, dir, &found.probe, locales)
-        .locale
-        .or_else(|| found.loose_locale.clone())
+    path_language(ctx, dir, &found.probe, locales).locale
 }
 
 fn capture_index(
@@ -5076,12 +5086,18 @@ fn web_map_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, web: &Mappin
                             exact
                         };
                         if target_exists {
-                            candidates
-                                .into_iter()
-                                .find(|f| {
-                                    capture_language_for_boards(ctx, dir, f, &locales, &names)
-                                        .unwrap_or_else(|| dflt.clone())
-                                        == target_locale
+                            let matching_language = |f: &&PathBuf| {
+                                capture_language_for_boards(ctx, dir, f, &locales, &names)
+                                    .unwrap_or_else(|| dflt.clone())
+                                    == target_locale
+                            };
+                            now_files
+                                .iter()
+                                .find(|f| matching_language(f) && named(f) == name)
+                                .or_else(|| {
+                                    now_files
+                                        .iter()
+                                        .find(|f| matching_language(f) && named(f) == jpg)
                                 })
                                 .cloned()
                         } else {
@@ -6778,6 +6794,27 @@ parts:
             caps.of(&ctx, &root.join("boards/a/de/home.html"), 390),
             None
         );
+
+        let exact_case = |suffix_board: &str| {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            html_board(&root.join(format!("boards/{suffix_board}")));
+            html_board(&root.join("boards/de/home.html"));
+            write(&root.join("shots/home-de-390.jpg"), "capture");
+            let spec: Spec = serde_norway::from_str(source).unwrap();
+            let ctx = BuildCache::new();
+            let names = Names::new(&ctx, &spec, root);
+            let files = scan_files(root, Some(&Value::String("shots".into())), true);
+            let caps = Captures::new(&ctx, files, &names);
+            let capture = root.join("shots/home-de-390.jpg");
+            assert_eq!(
+                caps.of(&ctx, &root.join(format!("boards/{suffix_board}")), 390),
+                Some(capture.as_path())
+            );
+            assert_eq!(caps.of(&ctx, &root.join("boards/de/home.html"), 390), None);
+        };
+        exact_case("app/home-de.html");
+        exact_case("mobile/app/home-de.html");
     }
 
     #[test]
@@ -6801,6 +6838,26 @@ parts:
     }
 
     #[test]
+    fn web_map_now_jpg_fallback_is_filtered_by_language_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        html_board(&root.join("boards/de/home.html"));
+        write(&root.join("now/en/home-390.png"), "english png");
+        write(&root.join("now/de/home-390.jpg"), "german jpg");
+        write(
+            &root.join("map.json"),
+            r#"[{"now":"home-390.png","target":"boards/de/home.html","screen":"home","state":"today","width":390}]"#,
+        );
+        let spec: Spec = serde_norway::from_str(
+            "market:\n  locales: [en, de]\nparts:\n  web:\n    map: map.json\n    base: .\n    now: now\n    sections:\n      - section: Home\n        screens: [home]\n",
+        )
+        .unwrap();
+        let d = design_book_with_cache(&spec, root, &BuildCache::new());
+        assert!(d.contains("class=\"cap\" href=\"../now/de/home-390.jpg\""));
+        assert!(!d.contains("../now/en/home-390.png"));
+    }
+
+    #[test]
     fn a_declared_loose_capture_stays_an_extra_tile_in_its_language() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -6817,6 +6874,32 @@ parts:
         ));
         assert!(d.contains("../now/de-new-home-390.jpg"));
         assert!(d.contains("Deutsch"));
+    }
+
+    #[test]
+    fn a_capture_named_like_a_board_keeps_the_default_language() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        html_board(&root.join("boards/no-results.html"));
+        html_board(&root.join("boards/home.html"));
+        write(&root.join("now/no-results-390.jpg"), "exact");
+        write(&root.join("now/no-cards-390.jpg"), "named");
+        write(
+            &root.join("map.json"),
+            r#"[{"now":"no-results-390.jpg","target":"boards/no-results.html","screen":"home","state":"exact","width":390},{"now":"no-cards-390.jpg","target":"boards/home.html","screen":"home","state":"named","width":390}]"#,
+        );
+        let spec: Spec = serde_norway::from_str(
+            "market:\n  locales: [en, no]\nparts:\n  mobile:\n    now: now\n    sections:\n      - section: Main\n        boards: boards/*.html\n  web:\n    map: map.json\n    base: .\n    now: now\n    sections:\n      - section: Home\n        screens: [home]\n",
+        )
+        .unwrap();
+        let d = design_book_with_cache(&spec, root, &BuildCache::new());
+        assert_eq!(
+            d.matches("class=\"cap\" href=\"../now/no-results-390.jpg\"")
+                .count(),
+            2
+        );
+        assert!(d.contains("class=\"cap\" href=\"../now/no-cards-390.jpg\""));
+        assert!(!d.contains("data-key=\"boards/no-results#capture-"));
     }
 
     #[test]
