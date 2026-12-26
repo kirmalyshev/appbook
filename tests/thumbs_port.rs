@@ -551,14 +551,13 @@ fn site_errors_name_yaml_fields_and_other_captures_continue() {
         body: vec![],
     });
     let lines = RefCell::new(vec![]);
-    assert_eq!(collect(&lines, &missing, dir, &http), Vec::<String>::new());
+    let failed = collect(&lines, &missing, dir, &http);
+    assert_eq!(failed.len(), 1, "{failed:?}");
     assert!(
-        lines
-            .borrow()
+        failed
             .iter()
             .any(|x| x.contains("parts.landing.site: folder not found")),
-        "missing folder line absent: {:?}",
-        lines.borrow()
+        "missing folder failure absent: {failed:?}"
     );
     assert!(
         lines
@@ -572,14 +571,13 @@ fn site_errors_name_yaml_fields_and_other_captures_continue() {
 
     fs::create_dir_all(dir.join("dist")).unwrap();
     let empty = yaml("parts:\n  landing:\n    site: dist\n");
-    let before = lines.borrow().len();
-    assert_eq!(collect(&lines, &empty, dir, &http), Vec::<String>::new());
+    let failed = collect(&lines, &empty, dir, &http);
+    assert_eq!(failed.len(), 1, "{failed:?}");
     assert!(
-        lines.borrow()[before..]
+        failed
             .iter()
             .any(|x| x.contains("parts.landing.pages: no matching page")),
-        "no-page line absent: {:?}",
-        lines.borrow()
+        "no-page failure absent: {failed:?}"
     );
 }
 

@@ -1923,8 +1923,9 @@ fn site_landing_inventory(landing: &serde_norway::Mapping, dir: &Path) -> SiteIn
             .push(format!("parts.landing.site: folder cannot be read: {raw}"));
         return out;
     };
-    let requested = string_list(landing.get(crate::spec::yaml_key("pages")));
-    let patterns = if requested.is_empty() {
+    let pages_value = landing.get(crate::spec::yaml_key("pages"));
+    let requested = string_list(pages_value);
+    let patterns = if !pages_value.is_some_and(|x| !x.is_null()) {
         vec!["*.html".to_string(), "**/*.html".to_string()]
     } else {
         requested
@@ -2190,9 +2191,6 @@ fn thumbs_inner(
         let mut v = vec![];
         if let Some(serde_norway::Value::Mapping(landing)) = get(s, "parts.landing") {
             site_inventory = site_landing_inventory(landing, dir);
-            for problem in &site_inventory.problems {
-                log(problem);
-            }
             v.extend(landing_captures(landing, &out));
             v.extend(site_captures(&site_inventory, &out));
         }
@@ -2228,7 +2226,7 @@ fn thumbs_inner(
             if downloads.len() == 1 { "" } else { "s" }
         ));
     }
-    let mut failed = Vec::<String>::new();
+    let mut failed = site_inventory.problems.clone();
     for x in downloads {
         let remote = x.remote.clone().unwrap_or_default();
         match http.get(&remote) {
@@ -2527,6 +2525,13 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["pricing/index.html", "pricing/table.html"]
         );
+        let empty: serde_norway::Value = serde_norway::from_str("site: site\npages: []\n").unwrap();
+        let inventory = site_landing_inventory(empty.as_mapping().unwrap(), tmp.path());
+        assert!(inventory.pages.is_empty());
+        assert!(inventory
+            .problems
+            .iter()
+            .any(|x| x.contains("parts.landing.pages")));
     }
 
     #[test]
