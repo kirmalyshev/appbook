@@ -8,7 +8,7 @@ use appbook::run::{run, run_quick};
 use appbook::skill::{link_skill, materialize_skill};
 use appbook::spec::{load, missing, save};
 use appbook::store::{fetch_store, import_store};
-use appbook::thumbs::{park_if_browser_shutdown, thumbs};
+use appbook::thumbs::thumbs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -316,7 +316,6 @@ fn main() {
             let t = Instant::now();
             let mut log = |line: &str| println!("{line}");
             let failed = thumbs(&spec, &dir, &mut log, &http);
-            park_if_browser_shutdown();
             println!("({} ms)", t.elapsed().as_millis());
             if !failed.is_empty() {
                 eprintln!("{} captures failed:\n{}", failed.len(), failed.join("\n"));

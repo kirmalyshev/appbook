@@ -51,6 +51,8 @@ fn own_browser_temp_entries(root: &Path) -> Vec<String> {
                 .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
                 || x.starts_with("org.chromium.")
                 || x.starts_with(".org.chromium.")
+                || x.starts_with("com.google.chrome.for.testing.")
+                || x.starts_with(".com.google.chrome.for.testing.")
         })
         .collect();
     out.sort();
@@ -1030,12 +1032,7 @@ impl Drop for AppbookChildGuard {
 }
 
 #[cfg(unix)]
-#[test]
-fn sigint_stops_browser_removes_temp_tree_and_exits_130() {
-    let _guard = test_lock();
-    let (tmpdir, _tmp) = own_tmpdir();
-    let tmpdir = tmpdir.path();
-    let before = own_browser_temp_entries(tmpdir);
+fn signal_test_project() -> (TempDir, PathBuf) {
     let project = tmp();
     let dir = project.path();
     fs::create_dir_all(dir.join("b")).unwrap();
@@ -1046,26 +1043,37 @@ fn sigint_stops_browser_removes_temp_tree_and_exits_130() {
         "screens:\n  - section: S\n    boards: b/*.html\n",
     )
     .unwrap();
+    (project, yaml_path)
+}
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let fake = dir.join("signal-chrome");
-    write_fake_browser(
-        &fake,
-        &format!(
-            "#!/bin/sh\necho 'DevTools listening on ws://127.0.0.1:{port}/devtools/browser/fake' >&2\nsleep 30\n"
-        ),
-    );
-
-    let mut command = Command::new(env!("CARGO_BIN_EXE_appbook"));
+#[cfg(unix)]
+fn spawn_appbook_thumbs(
+    yaml_path: &Path,
+    fake: &Path,
+    tmpdir: &Path,
+    start_timeout: &str,
+    stop_timeout: &str,
+    hup_ignored_at_start: bool,
+) -> AppbookChildGuard {
+    let mut command = if hup_ignored_at_start {
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg("trap '' HUP; exec \"$@\"")
+            .arg("appbook-sh")
+            .arg(env!("CARGO_BIN_EXE_appbook"));
+        command
+    } else {
+        Command::new(env!("CARGO_BIN_EXE_appbook"))
+    };
     command
         .arg("thumbs")
-        .arg(&yaml_path)
-        .env("APPBOOK_CHROME", &fake)
+        .arg(yaml_path)
+        .env("APPBOOK_CHROME", fake)
         .env("TMPDIR", tmpdir)
-        .env("APPBOOK_BROWSER_START_TIMEOUT_MS", "30000")
-        .env("APPBOOK_BROWSER_STOP_TIMEOUT_MS", "100")
-        .env("APPBOOK_BROWSER_TERM_TIMEOUT_MS", "100")
+        .env("APPBOOK_BROWSER_START_TIMEOUT_MS", start_timeout)
+        .env("APPBOOK_BROWSER_STOP_TIMEOUT_MS", stop_timeout)
+        .env("APPBOOK_BROWSER_TERM_TIMEOUT_MS", "1000")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -1074,10 +1082,59 @@ fn sigint_stops_browser_removes_temp_tree_and_exits_130() {
         command.process_group(0);
     }
     let child = command.spawn().expect("appbook binary must start");
-    let mut child = AppbookChildGuard {
+    AppbookChildGuard {
         child,
         finished: false,
-    };
+    }
+}
+
+#[cfg(unix)]
+fn wait_appbook(
+    child: &mut AppbookChildGuard,
+    deadline: Duration,
+) -> (std::process::ExitStatus, String, String) {
+    assert!(
+        wait_for_condition(deadline, || {
+            matches!(child.child.try_wait(), Ok(Some(_)))
+        }),
+        "appbook did not exit in bounded time"
+    );
+    let status = child
+        .child
+        .try_wait()
+        .unwrap()
+        .expect("appbook exit status must be known");
+    child.finished = true;
+    let mut out = String::new();
+    if let Some(mut pipe) = child.child.stdout.take() {
+        let _ = pipe.read_to_string(&mut out);
+    }
+    let mut err = String::new();
+    if let Some(mut pipe) = child.child.stderr.take() {
+        let _ = pipe.read_to_string(&mut err);
+    }
+    (status, out, err)
+}
+
+#[cfg(unix)]
+#[test]
+fn sigint_stops_browser_removes_temp_tree_and_exits_130() {
+    let _guard = test_lock();
+    let (tmpdir, _tmp) = own_tmpdir();
+    let tmpdir = tmpdir.path();
+    let before = own_browser_temp_entries(tmpdir);
+    let (project, yaml_path) = signal_test_project();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let fake = project.path().join("signal-chrome");
+    write_fake_browser(
+        &fake,
+        &format!(
+            "#!/bin/sh\necho 'DevTools listening on ws://127.0.0.1:{port}/devtools/browser/fake' >&2\nsleep 30\n"
+        ),
+    );
+    let mut child = spawn_appbook_thumbs(&yaml_path, &fake, tmpdir, "30000", "100", false);
 
     assert!(
         wait_for_condition(Duration::from_secs(10), || {
@@ -1088,28 +1145,7 @@ fn sigint_stops_browser_removes_temp_tree_and_exits_130() {
     let group = nix::unistd::Pid::from_raw(child.child.id() as i32);
     nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGINT)
         .expect("SIGINT must reach the appbook process group");
-    assert!(
-        wait_for_condition(Duration::from_secs(10), || {
-            matches!(child.child.try_wait(), Ok(Some(_)))
-        }),
-        "appbook did not exit after SIGINT in bounded time"
-    );
-    let status = child
-        .child
-        .try_wait()
-        .unwrap()
-        .expect("appbook exit status must be known");
-    child.finished = true;
-    let mut out = String::new();
-    if let Some(mut pipe) = child.child.stdout.take() {
-        use std::io::Read;
-        let _ = pipe.read_to_string(&mut out);
-    }
-    let mut err = String::new();
-    if let Some(mut pipe) = child.child.stderr.take() {
-        use std::io::Read;
-        let _ = pipe.read_to_string(&mut err);
-    }
+    let (status, out, err) = wait_appbook(&mut child, Duration::from_secs(10));
     assert_eq!(
         status.code(),
         Some(130),
@@ -1122,7 +1158,71 @@ fn sigint_stops_browser_removes_temp_tree_and_exits_130() {
 
 #[cfg(unix)]
 #[test]
-fn real_chromium_leaves_no_owned_temp_entries_after_a_run() {
+fn sigint_plain_program_browser_stops_before_sigkill_limit() {
+    let _guard = test_lock();
+    let (tmpdir, _tmp) = own_tmpdir();
+    let tmpdir = tmpdir.path();
+    let before = own_browser_temp_entries(tmpdir);
+    let (project, yaml_path) = signal_test_project();
+    let fake = project.path().join("plain-chrome");
+    write_fake_browser(&fake, "#!/bin/sh\nexec sleep 5\n");
+    let mut child = spawn_appbook_thumbs(&yaml_path, &fake, tmpdir, "30000", "5000", false);
+
+    assert!(
+        wait_for_condition(Duration::from_secs(10), || {
+            own_browser_temp_entries(tmpdir) != before
+        }),
+        "browser temp tree did not appear"
+    );
+    let group = nix::unistd::Pid::from_raw(child.child.id() as i32);
+    nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGINT)
+        .expect("SIGINT must reach the appbook process group");
+    let (status, out, err) = wait_appbook(&mut child, Duration::from_millis(2500));
+    assert_eq!(
+        status.code(),
+        Some(130),
+        "appbook stdout:\n{out}\nappbook stderr:\n{err}"
+    );
+    assert_eq!(own_browser_temp_entries(tmpdir), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn sighup_ignored_at_start_does_not_end_the_run() {
+    let _guard = test_lock();
+    let (tmpdir, _tmp) = own_tmpdir();
+    let tmpdir = tmpdir.path();
+    let before = own_browser_temp_entries(tmpdir);
+    let (project, yaml_path) = signal_test_project();
+    let fake = project.path().join("nohup-chrome");
+    write_fake_browser(&fake, "#!/bin/sh\nexec sleep 5\n");
+    let mut child = spawn_appbook_thumbs(&yaml_path, &fake, tmpdir, "700", "1000", true);
+
+    assert!(
+        wait_for_condition(Duration::from_secs(10), || {
+            own_browser_temp_entries(tmpdir) != before
+        }),
+        "browser temp tree did not appear"
+    );
+    let group = nix::unistd::Pid::from_raw(child.child.id() as i32);
+    nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGHUP)
+        .expect("SIGHUP must reach the appbook process group");
+    let (status, out, err) = wait_appbook(&mut child, Duration::from_secs(4));
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "appbook stdout:\n{out}\nappbook stderr:\n{err}"
+    );
+    assert!(
+        err.contains("timed out"),
+        "the ignored SIGHUP must let the start reach its own timeout: {err}"
+    );
+    assert_eq!(own_browser_temp_entries(tmpdir), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn real_chromium_removes_the_linked_socket_folder_after_a_run() {
     let _guard = test_lock();
     let t = tmp();
     let (tmpdir, _tmp) = own_tmpdir();
@@ -1130,6 +1230,16 @@ fn real_chromium_leaves_no_owned_temp_entries_after_a_run() {
     let dir = t.path().join("project");
     fs::create_dir_all(&dir).unwrap();
     let s = profile_test_project(&dir);
+    let real = ensure_chromium(&mut |_| {}).expect("real Chromium must be available");
+    let wrapper = t.path().join("real-chrome-wrapper");
+    write_fake_browser(
+        &wrapper,
+        "#!/bin/sh\nprofile=\nfor a in \"$@\"; do case $a in --user-data-dir=*) profile=\"${a#--user-data-dir=}\";; esac; done\n\"$APPBOOK_REAL_CHROME\" \"$@\" &\nbrowser=$!\n(\n  n=0\n  while [ \"$n\" -lt 200 ]; do\n    if [ -L \"$profile/SingletonSocket\" ]; then\n      readlink \"$profile/SingletonSocket\" >\"$APPBOOK_SOCKET_LINK_OUT\" 2>/dev/null || :\n      exit 0\n    fi\n    n=$((n + 1))\n    sleep 0.05 2>/dev/null || sleep 1\n  done\n) &\nmonitor=$!\nwait \"$browser\"\nstatus=$?\nkill \"$monitor\" 2>/dev/null || :\nwait \"$monitor\" 2>/dev/null || :\nexit \"$status\"\n",
+    );
+    let link_out = t.path().join("socket-link");
+    let _real = EnvVarReset::set("APPBOOK_REAL_CHROME", real.to_str().unwrap());
+    let _link_out = EnvVarReset::set("APPBOOK_SOCKET_LINK_OUT", link_out.to_str().unwrap());
+    let _chrome = EnvVarReset::set("APPBOOK_CHROME", wrapper.to_str().unwrap());
     let http = Mock(|_| HttpResponse {
         status: 404,
         body: vec![],
@@ -1139,6 +1249,29 @@ fn real_chromium_leaves_no_owned_temp_entries_after_a_run() {
     assert_eq!(collect(&lines, &s, &dir, &http), Vec::<String>::new());
     assert_eq!(own_browser_temp_entries(tmpdir), before);
     assert_no_browser_processes_using(tmpdir);
+
+    let link = fs::read_to_string(&link_out)
+        .expect("the real browser profile must have a SingletonSocket link");
+    let target = PathBuf::from(link.trim());
+    assert!(
+        target.is_absolute(),
+        "socket link target: {}",
+        target.display()
+    );
+    assert_eq!(
+        target.file_name(),
+        Some(std::ffi::OsStr::new("SingletonSocket")),
+        "socket link target: {}",
+        target.display()
+    );
+    let folder = target
+        .parent()
+        .expect("the socket link target has a parent");
+    assert!(
+        !folder.exists(),
+        "linked socket folder survived the run: {}",
+        folder.display()
+    );
 }
 
 #[cfg(unix)]
