@@ -876,10 +876,12 @@ fn norm_stem(f: &Path) -> String {
 }
 
 fn width_suffix_len(value: &str) -> usize {
-    ["-1280", "-1440", "-390"]
-        .iter()
-        .find(|suffix| value.ends_with(**suffix))
-        .map_or(0, |suffix| suffix.len())
+    for suffix in ["-1280", "-1440", "-390"] {
+        if value.ends_with(suffix) {
+            return suffix.len();
+        }
+    }
+    0
 }
 
 fn strip_width(f: &Path) -> String {
