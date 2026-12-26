@@ -3897,14 +3897,14 @@ fn capture_probe_rule(
         return (probe, name);
     }
     let normalized = language_stem.replace('_', "-");
-    let prefixed = spellings.iter().filter_map(|(raw, _)| {
+    let mut prefixed = spellings.iter().filter_map(|(raw, _)| {
         let prefix = format!("{raw}-");
         normalized.starts_with(&prefix).then(|| {
             let rest = language_stem[prefix.len()..].to_string();
             (raw.clone(), rest)
         })
     });
-    if let Some((raw, rest)) = prefixed.filter(|(_, rest)| legacy_prefix(&stripped, rest)) {
+    if let Some((raw, rest)) = prefixed.find(|(_, rest)| legacy_prefix(&stripped, rest)) {
         (probe_with_stem(&format!("{rest}-{raw}")), rest)
     } else {
         (file.to_path_buf(), stripped)
