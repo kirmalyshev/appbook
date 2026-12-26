@@ -239,6 +239,7 @@ type BesideMap = HashMap<String, Vec<(PathBuf, String)>>;
 type BoardEntry = (Vec<String>, PathBuf, u32, Option<String>, String);
 type CaptureEntry = (Vec<String>, PathBuf);
 type CaptureMap = HashMap<Option<String>, HashMap<String, Vec<CaptureEntry>>>;
+type LocaleSpellings = Vec<(String, String)>;
 
 fn last_part_has_wildcard(raw: &str) -> bool {
     let trimmed = raw.trim_end_matches(['/', '\\']);
@@ -261,6 +262,7 @@ struct BuildCache {
     meta_cache: RefCell<HashMap<StoreKey, Option<Rc<StoreMeta>>>>,
     reviews_cache: RefCell<HashMap<StoreKey, Option<Rc<Vec<Review>>>>>,
     board_says_cache: RefCell<HashMap<(ExactPath, String), BoardSays>>,
+    locale_spellings_cache: RefCell<HashMap<Vec<String>, Rc<LocaleSpellings>>>,
     is_file_cache: RefCell<HashMap<ExactPath, bool>>,
     names_cache: RefCell<Option<Rc<Names>>>,
     beside_cache: RefCell<Option<Rc<BesideMap>>>,
@@ -282,6 +284,7 @@ impl BuildCache {
             meta_cache: RefCell::new(HashMap::new()),
             reviews_cache: RefCell::new(HashMap::new()),
             board_says_cache: RefCell::new(HashMap::new()),
+            locale_spellings_cache: RefCell::new(HashMap::new()),
             is_file_cache: RefCell::new(HashMap::new()),
             names_cache: RefCell::new(None),
             beside_cache: RefCell::new(None),
@@ -291,6 +294,17 @@ impl BuildCache {
 
     fn new() -> Self {
         Self::with_remember(true)
+    }
+
+    fn locale_spellings(&self, locales: &[String]) -> Rc<LocaleSpellings> {
+        if let Some(hit) = self.locale_spellings_cache.borrow().get(locales) {
+            return hit.clone();
+        }
+        let spellings = Rc::new(build_locale_spellings(locales));
+        self.locale_spellings_cache
+            .borrow_mut()
+            .insert(locales.to_vec(), spellings.clone());
+        spellings
     }
 
     #[cfg(test)]
@@ -858,7 +872,7 @@ fn locale_base(tag: &str) -> &str {
     tag.split('-').next().unwrap_or(tag)
 }
 
-/// The declared locale a token names. Exact spelling wins; a bare language and its regional
+/// The declared locale a folder names. Exact spelling wins; a bare language and its regional
 /// form name one another (`de` is `de-DE`, and `de-DE` is `de`), while two regions do not.
 fn match_locale_token(token: &str, locales: &[String]) -> Option<String> {
     let token = norm_locale(token);
@@ -875,64 +889,44 @@ fn match_locale_token(token: &str, locales: &[String]) -> Option<String> {
     locales.iter().find(|l| norm_locale(l) == base).cloned()
 }
 
-fn locale_piece(piece: &str, first: bool) -> bool {
-    if first {
-        (piece.len() == 2 || piece.len() == 3) && piece.bytes().all(|b| b.is_ascii_alphabetic())
-    } else {
-        (piece.len() == 2 && piece.bytes().all(|b| b.is_ascii_alphabetic()))
-            || (piece.len() == 3 && piece.bytes().all(|b| b.is_ascii_digit()))
-            || (piece.len() == 4 && piece.bytes().all(|b| b.is_ascii_alphabetic()))
+/// The spellings a file name may use, longest first: every declared spelling, plus a declared
+/// regional spelling's bare language when that bare spelling is not declared itself.
+fn build_locale_spellings(locales: &[String]) -> LocaleSpellings {
+    let exact: HashSet<String> = locales.iter().map(|l| norm_locale(l)).collect();
+    let mut spellings = Vec::<(String, String)>::new();
+    for loc in locales {
+        let spelling = norm_locale(loc);
+        if !spellings.iter().any(|(known, _)| known == &spelling) {
+            spellings.push((spelling, loc.clone()));
+        }
     }
+    for loc in locales {
+        let spelling = norm_locale(loc);
+        let Some((base, _)) = spelling.split_once('-') else {
+            continue;
+        };
+        if !exact.contains(base) && !spellings.iter().any(|(known, _)| known == base) {
+            spellings.push((base.to_string(), loc.clone()));
+        }
+    }
+    spellings.sort_by_key(|x| Reverse(x.0.len()));
+    spellings
 }
 
-/// The declared beginning of a capture stem, before the board name it belongs to.
-fn leading_locale_token(stem: &str, locales: &[String]) -> Option<(String, usize)> {
-    let parts: Vec<&str> = stem.split(['-', '_']).filter(|p| !p.is_empty()).collect();
-    if parts.len() < 2 {
-        return None;
-    }
-    for len in (1..=3).rev() {
-        if parts.len() <= len {
-            continue;
-        }
-        let piece = &parts[..len];
-        if locale_piece(piece[0], true) && piece[1..].iter().all(|p| locale_piece(p, false)) {
-            let token = piece.join("-");
-            if match_locale_token(&token, locales).is_some() {
-                let used = token.len() + 1;
-                return Some((token, used));
-            }
+fn locale_suffix_in_stem(stem: &str, spellings: &[(String, String)]) -> Option<(String, usize)> {
+    let stem = stem.replace('_', "-").to_ascii_lowercase();
+    for (spelling, locale) in spellings {
+        let suffix = format!("-{spelling}");
+        if stem.len() > suffix.len() && stem.ends_with(&suffix) {
+            return Some((locale.clone(), suffix.len()));
         }
     }
     None
 }
 
-/// The declared ending of a file stem, when it is a suffix of a longer name.
-fn trailing_locale_token(stem: &str, locales: &[String]) -> Option<String> {
-    let parts: Vec<&str> = stem.split(['-', '_']).filter(|p| !p.is_empty()).collect();
-    if parts.len() < 2 {
-        return None;
-    }
-    for len in (1..=3).rev() {
-        if parts.len() <= len {
-            continue;
-        }
-        let piece = &parts[parts.len() - len..];
-        if locale_piece(piece[0], true) && piece[1..].iter().all(|p| locale_piece(p, false)) {
-            let token = piece.join("-");
-            if match_locale_token(&token, locales).is_some() {
-                return Some(token);
-            }
-        }
-    }
-    None
-}
-
-fn locale_suffix(file: &Path, locales: &[String]) -> Option<(String, usize)> {
-    let stem = strip_width(file);
-    let token = trailing_locale_token(&stem, locales)?;
-    let locale = match_locale_token(&token, locales)?;
-    Some((locale, token.len() + 1))
+fn locale_suffix(ctx: &BuildCache, file: &Path, locales: &[String]) -> Option<(String, usize)> {
+    let spellings = ctx.locale_spellings(locales);
+    locale_suffix_in_stem(&strip_width(file), &spellings)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -946,7 +940,7 @@ struct PathLanguage {
 /// file name first, then the nearest folder naming a declared locale; nothing outside the
 /// project counts. `locale` is empty when no declared locale matched.
 fn path_language(ctx: &BuildCache, dir: &Path, file: &Path, locales: &[String]) -> PathLanguage {
-    if let Some((locale, suffix_len)) = locale_suffix(file, locales) {
+    if let Some((locale, suffix_len)) = locale_suffix(ctx, file, locales) {
         return PathLanguage {
             locale: Some(locale),
             suffix_len,
@@ -3563,6 +3557,7 @@ fn fig(cls: &str, l: &str, k: &str, kinds: &[&str], key: &str, inner: String) ->
 struct Names {
     dir: PathBuf,
     locales: Vec<String>,
+    spellings: Rc<LocaleSpellings>,
     boards: HashMap<String, Vec<BoardEntry>>,
     board_names: HashSet<String>,
     board_rest_names: HashSet<String>,
@@ -3570,9 +3565,12 @@ struct Names {
 
 impl Names {
     fn new(ctx: &BuildCache, s: &Spec, dir: &Path) -> Rc<Self> {
+        let locales = string_list(get(s, "market.locales"));
+        let spellings = ctx.locale_spellings(&locales);
         let mut names = Names {
             dir: dir.to_path_buf(),
-            locales: string_list(get(s, "market.locales")),
+            locales,
+            spellings,
             boards: HashMap::new(),
             board_names: HashSet::new(),
             board_rest_names: HashSet::new(),
@@ -3655,7 +3653,7 @@ impl Captures {
     fn new(ctx: &BuildCache, files: Vec<PathBuf>, names: &Rc<Names>) -> Self {
         let mut by_name = CaptureMap::new();
         for f in files {
-            let (probe, logical) = capture_probe_for_boards(&f, &names.locales, names);
+            let (probe, logical) = capture_probe_for_boards(&f, names);
             let name = if let Some(w) = file_width(&f) {
                 format!("{logical}-{w}.jpg")
             } else {
@@ -3868,26 +3866,46 @@ struct CaptureIdx {
 
 fn capture_probe_rule(
     file: &Path,
-    locales: &[String],
+    spellings: &[(String, String)],
     legacy_prefix: impl Fn(&str, &str) -> bool,
 ) -> (PathBuf, String) {
     let stripped = strip_width(file);
-    if let Some((_, suffix_len)) = locale_suffix(file, locales) {
-        let mut name = stripped.clone();
-        name.truncate(name.len().saturating_sub(suffix_len));
-        return (file.to_path_buf(), name);
-    }
-    let prefixed = leading_locale_token(&stripped, locales)
-        .map(|(raw, used)| (raw, stripped[used..].to_string()));
-    if let Some((raw, rest)) = prefixed.filter(|(_, rest)| legacy_prefix(&stripped, rest)) {
+    let language_stem = stripped
+        .strip_suffix(".html")
+        .or_else(|| stripped.strip_suffix(".htm"))
+        .unwrap_or(&stripped);
+    let probe_with_stem = |stem: &str| {
         let mut probe = file.to_path_buf();
         let ext = file
             .extension()
             .and_then(|x| x.to_str())
             .map(|x| format!(".{x}"))
             .unwrap_or_default();
-        probe.set_file_name(format!("{rest}-{raw}{ext}"));
-        (probe, rest)
+        probe.set_file_name(format!("{stem}{ext}"));
+        probe
+    };
+    if let Some((_, suffix_len)) = locale_suffix_in_stem(language_stem, spellings) {
+        let mut name = stripped.clone();
+        if language_stem == stripped.as_str() {
+            name.truncate(name.len().saturating_sub(suffix_len));
+        }
+        let probe = if language_stem == stripped.as_str() {
+            file.to_path_buf()
+        } else {
+            probe_with_stem(language_stem)
+        };
+        return (probe, name);
+    }
+    let normalized = language_stem.replace('_', "-");
+    let prefixed = spellings.iter().filter_map(|(raw, _)| {
+        let prefix = format!("{raw}-");
+        normalized.starts_with(&prefix).then(|| {
+            let rest = language_stem[prefix.len()..].to_string();
+            (raw.clone(), rest)
+        })
+    });
+    if let Some((raw, rest)) = prefixed.filter(|(_, rest)| legacy_prefix(&stripped, rest)) {
+        (probe_with_stem(&format!("{rest}-{raw}")), rest)
     } else {
         (file.to_path_buf(), stripped)
     }
@@ -3895,8 +3913,8 @@ fn capture_probe_rule(
 
 /// A board capture's exact board name wins; the legacy prefix reads as a locale only when it
 /// leaves the name of a real board and does not take one itself.
-fn capture_probe_for_boards(file: &Path, locales: &[String], names: &Names) -> (PathBuf, String) {
-    capture_probe_rule(file, locales, |full, rest| {
+fn capture_probe_for_boards(file: &Path, names: &Names) -> (PathBuf, String) {
+    capture_probe_rule(file, &names.spellings, |full, rest| {
         !names.board_names.contains(full) && names.board_rest_names.contains(rest)
     })
 }
@@ -3908,7 +3926,7 @@ fn capture_language_for_boards(
     locales: &[String],
     names: &Names,
 ) -> Option<String> {
-    let (probe, _) = capture_probe_for_boards(file, locales, names);
+    let (probe, _) = capture_probe_for_boards(file, names);
     path_language(ctx, dir, &probe, locales).locale
 }
 
@@ -3922,7 +3940,7 @@ fn capture_index(
     files
         .iter()
         .map(|f| {
-            let (probe, n) = capture_probe_for_boards(f, locales, names);
+            let (probe, n) = capture_probe_for_boards(f, names);
             let loc = path_language(ctx, dir, &probe, locales).locale;
             CaptureIdx {
                 f: f.clone(),
@@ -5036,9 +5054,9 @@ impl StoreTiles {
     }
 }
 
-fn scan_store_pattern(ctx: &BuildCache, dir: &Path, raw: &str) -> Vec<PathBuf> {
+fn scan_store_pattern(ctx: &BuildCache, dir: &Path, raw: &str, nested_flat: bool) -> Vec<PathBuf> {
     let mut files = ctx.scan_files(dir, Some(&Value::String(raw.to_string())), true);
-    if FLAT_GLOB_RE.is_match(raw) {
+    if nested_flat && FLAT_GLOB_RE.is_match(raw) {
         let alt = FLAT_EXT_RE.replace(raw, "**/*.jpg").to_string();
         files.extend(ctx.scan_files(dir, Some(&Value::String(alt)), true));
         files.sort();
@@ -5100,6 +5118,7 @@ fn store_input_tiles(
     store: &Mapping,
     input: Option<&Value>,
     locales: &[String],
+    nested_flat: bool,
 ) -> StoreTiles {
     let mut localized = vec![Vec::<StoreTile>::new(); locales.len()];
     let mut shared = Vec::<StoreTile>::new();
@@ -5108,7 +5127,7 @@ fn store_input_tiles(
             for (i, loc) in locales.iter().enumerate() {
                 let expanded = raw.replace("{locale}", &store_dir_name(store, loc));
                 let base = store_pattern_base(dir, &expanded);
-                let mut tiles: Vec<_> = scan_store_pattern(ctx, dir, &expanded)
+                let mut tiles: Vec<_> = scan_store_pattern(ctx, dir, &expanded, nested_flat)
                     .iter()
                     .map(|f| store_tile(ctx, dir, &base, f, false))
                     .collect();
@@ -5116,7 +5135,7 @@ fn store_input_tiles(
             }
         } else {
             let base = store_pattern_base(dir, &raw);
-            let mut tiles: Vec<_> = scan_store_pattern(ctx, dir, &raw)
+            let mut tiles: Vec<_> = scan_store_pattern(ctx, dir, &raw, nested_flat)
                 .iter()
                 .map(|f| store_tile(ctx, dir, &base, f, true))
                 .collect();
@@ -5177,9 +5196,30 @@ fn store_part(
         .into_iter()
         .map(|x| x.to_lowercase())
         .collect();
-    let frames = store_input_tiles(ctx, dir, store, store.get(yaml_key("frames")), &locales);
-    let large = store_input_tiles(ctx, dir, store, store.get(yaml_key("large")), &locales);
-    let play = store_input_tiles(ctx, dir, store, store.get(yaml_key("play")), &locales);
+    let frames = store_input_tiles(
+        ctx,
+        dir,
+        store,
+        store.get(yaml_key("frames")),
+        &locales,
+        true,
+    );
+    let large = store_input_tiles(
+        ctx,
+        dir,
+        store,
+        store.get(yaml_key("large")),
+        &locales,
+        false,
+    );
+    let play = store_input_tiles(
+        ctx,
+        dir,
+        store,
+        store.get(yaml_key("play")),
+        &locales,
+        false,
+    );
 
     let mut panel_sets = Vec::new();
     let mut secs = String::new();
@@ -5228,29 +5268,42 @@ fn store_part(
             e(&name)
         ));
 
-        for (kind, heading, missing, tiles) in [
+        for (kind, heading, missing, empty, tiles) in [
             (
                 "frames",
                 "Phone frames",
                 "No phone frames in this language.",
+                "No store frames yet.",
                 &frames,
             ),
             (
                 "large",
                 "Large phone frames",
                 "No large phone frames in this language.",
+                "No large store frames yet.",
                 &large,
             ),
             (
                 "play",
                 "Google Play",
                 "No Google Play assets in this language.",
+                "No Google Play assets yet.",
                 &play,
             ),
         ] {
             let mine = tiles.files_for(li);
             let any_language = (0..locales.len()).any(|i| tiles.has_files(i));
             if !any_language {
+                if store.get(yaml_key(kind)).is_some() {
+                    secs.push_str(&format!("<h4 class=\"sub\">{heading}</h4>"));
+                    secs.push_str(&format!(
+                        "<p class=\"note\" data-l=\"{}\" data-k=\"store\" data-kinds=\"store\" data-key=\"store-none-{}-{}\">{}</p>",
+                        e(loc),
+                        e(kind),
+                        e(slug(loc)),
+                        empty
+                    ));
+                }
                 continue;
             }
             secs.push_str(&format!("<h4 class=\"sub\">{heading}</h4>"));
@@ -6331,6 +6384,50 @@ parts:
     }
 
     #[test]
+    fn file_names_use_only_declared_locale_spellings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let ctx = BuildCache::new();
+        let boards = ["at-home", "home-dark", "no-results", "results"];
+        let probe = |name: &str, locales: &[String]| {
+            let file = root.join("shots").join(format!("{name}.jpg"));
+            let spellings = build_locale_spellings(locales);
+            let (probe, board) = capture_probe_rule(&file, &spellings, |full, rest| {
+                !boards.contains(&full) && boards.contains(&rest)
+            });
+            (path_language(&ctx, root, &probe, locales).locale, board)
+        };
+        for (locales, de) in [
+            (vec!["en".to_string(), "de".to_string()], "de"),
+            (vec!["en".to_string(), "de-DE".to_string()], "de-DE"),
+        ] {
+            for (name, language, board) in [
+                ("paywall-pro-de", Some(de), "paywall-pro"),
+                ("log-in-de", Some(de), "log-in"),
+                ("no-results", None, "no-results"),
+                ("home-de-390", Some(de), "home"),
+                ("paywall-de-dark", None, "paywall-de-dark"),
+                ("compare-en-de", Some(de), "compare-en"),
+                ("de-home-dark", Some(de), "home-dark"),
+                ("de-at-home", Some(de), "at-home"),
+                ("home-de.html-390", Some(de), "home-de.html"),
+            ] {
+                let (got_language, got_board) = probe(name, &locales);
+                assert_eq!(
+                    got_language.as_deref(),
+                    language,
+                    "{name} language in {locales:?}"
+                );
+                assert_eq!(got_board, board, "{name} board in {locales:?}");
+            }
+        }
+        let no = vec!["en".to_string(), "no".to_string()];
+        let (language, board) = probe("no-results", &no);
+        assert!(language.is_none());
+        assert_eq!(board, "no-results");
+    }
+
+    #[test]
     fn steps_flows_and_web_map_use_the_same_language_folder_key() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -6372,6 +6469,73 @@ parts:
         assert!(d.matches("data-key=\"boards/flow#").count() >= 2);
         assert!(d.contains("data-l=\"en\" data-k=\"board\""));
         assert!(d.contains("data-l=\"de\" data-k=\"board\""));
+    }
+
+    #[test]
+    fn flat_store_globs_scan_subfolders_only_for_phone_frames() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(&root.join("frames/shared.jpg"), "f");
+        write(&root.join("frames/de/nested.jpg"), "f");
+        write(&root.join("large/shared.jpg"), "l");
+        write(&root.join("large/de/german.jpg"), "l");
+        write(&root.join("play/shared.jpg"), "p");
+        write(&root.join("play/de/german.jpg"), "p");
+        let spec: Spec = serde_norway::from_str(
+            r#"
+market:
+  locales: [en, de]
+parts:
+  store:
+    frames: frames/*.jpg
+    large: large/*.jpg
+    play: play/*.jpg
+"#,
+        )
+        .unwrap();
+        let d = design_book_with_cache(&spec, root, &BuildCache::new());
+        assert!(d.contains("frames/de/nested.jpg"));
+        assert!(d.contains("large/shared.jpg"));
+        assert!(d.contains("play/shared.jpg"));
+        assert!(!d.contains("large/de/german.jpg"));
+        assert!(!d.contains("play/de/german.jpg"));
+    }
+
+    #[test]
+    fn configured_store_kinds_with_no_files_say_so_once_in_each_language() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let spec: Spec = serde_norway::from_str(
+            r#"
+market:
+  locales: [en, de]
+parts:
+  store:
+    frames: frames/{locale}/*.jpg
+    large: large/{locale}/*.jpg
+    play: play/{locale}/*.jpg
+"#,
+        )
+        .unwrap();
+        let d = design_book_with_cache(&spec, root, &BuildCache::new());
+        assert_eq!(d.matches("No store frames yet.").count(), 2);
+        assert_eq!(d.matches("No large store frames yet.").count(), 2);
+        assert_eq!(d.matches("No Google Play assets yet.").count(), 2);
+
+        let frames_only: Spec = serde_norway::from_str(
+            r#"
+market:
+  locales: [en, de]
+parts:
+  store:
+    frames: frames/{locale}/*.jpg
+"#,
+        )
+        .unwrap();
+        let d = design_book_with_cache(&frames_only, root, &BuildCache::new());
+        assert_eq!(d.matches("No store frames yet.").count(), 2);
+        assert!(!d.contains("Large phone frames"));
+        assert!(!d.contains("Google Play"));
     }
 
     #[test]
