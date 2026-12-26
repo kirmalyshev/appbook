@@ -26,3 +26,4 @@ where to find info on them, the market, the visual direction) into ONE file, `ap
 | `skill/` | the Claude Code skill that runs the interview in conversation |
 | `examples/` | demo fixtures (`mealmark/`: fictional answers, small stand-in media, and seven sample boards, with the paywall in English and German language folders) |
 | `.agent-fleet/` | fleet config: profiles + routing rules, `ready.sh` (installs, trusts the worktree for agy and claude), the worker brief, the merge gate |
+| `.claude/settings.json` | one PostToolUse hook delivers fleet mail at an agent's next tool call, and does nothing without `agent-fleet` |
