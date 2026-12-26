@@ -523,7 +523,7 @@ mod browser_signals {
                 Err(e) => return Err(format!("could not watch browser shutdown signals: {e}")),
             };
             std::thread::spawn(move || {
-                for signal in signals.forever() {
+                if let Some(signal) = signals.forever().next() {
                     cleanup_and_exit(signal);
                 }
             });
