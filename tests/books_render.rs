@@ -415,8 +415,8 @@ fn design_store_locale_keeps_declared_casing() {
     assert!(d.contains("id=\"as-es-MX\""));
     assert!(d.contains("value=\"es-MX\""));
     assert!(d.contains("data-l=\"es-MX\" data-k=\"store\""));
-    assert!(d.contains(">Español (es-MX)</h2>"));
-    assert!(d.contains(">Español (es-MX)</a>"));
+    assert!(d.contains(">Español</bdi></h2>"));
+    assert!(d.contains(">Español</bdi></a>"));
 }
 
 // "design: a store locale uses its native name and an unlisted locale says so"
@@ -432,10 +432,10 @@ fn design_store_locale_native_name_and_unlisted() {
         "market:\n  locales: [id, ru]\nparts:\n  store:\n    frames: frames/{locale}/*.jpg\n    unlisted: [ru]\n",
     );
     let d = design_book(&s, dir);
-    assert!(d.contains(">Bahasa Indonesia (id)</a>"));
-    assert!(d.contains(">Bahasa Indonesia (id)</h2>"));
-    assert!(d.contains(">Русский (ru · no store listing yet)</a>"));
-    assert!(d.contains(">Русский (ru · no store listing yet)</h2>"));
+    assert!(d.contains(">Bahasa Indonesia</bdi></a>"));
+    assert!(d.contains(">Bahasa Indonesia</bdi></h2>"));
+    assert!(d.contains(">Русский · no store listing yet</bdi></a>"));
+    assert!(d.contains(">Русский · no store listing yet</bdi></h2>"));
 }
 
 // "design: nested store frames keep distinct logical tile keys"
@@ -555,7 +555,7 @@ fn design_locale_live_capture_overlays_default() {
     let d = design_book(&s, dir);
     assert!(d.contains("class=\"cap\" href=\"../now/en-paywall.jpg\""));
     assert!(d.contains("data-l=\"de\" data-k=\"live\" data-kinds=\"live\""));
-    assert!(d.contains("Paywall · DE"));
+    assert!(d.contains("Paywall · Deutsch"));
 }
 
 // "boards: the thumbs inventory includes part sections and web-map targets once" (mealmark fixture)
@@ -570,7 +570,7 @@ fn boards_inventory_includes_parts_and_web_map_targets_once() {
             .map(|b| b.w)
             .collect()
     };
-    assert_eq!(at("boards/paywall.html"), vec![390]);
+    assert_eq!(at("boards/en/paywall.html"), vec![390]);
     assert_eq!(at("boards/web-home.html"), vec![1280, 390]);
     let keys: Vec<String> = bs
         .iter()
@@ -610,7 +610,7 @@ fn filters_absent_with_one_present_with_two() {
     assert!(d.contains("<input type=\"radio\" name=\"loc\" value=\"en\" checked>"));
     assert!(d.contains("<input type=\"radio\" name=\"loc\" value=\"de\">"));
     assert!(d.contains("<figure class=\"b\" data-l=\"de\""));
-    assert!(d.contains("Paywall · de"));
+    assert!(d.contains("Paywall · Deutsch"));
     assert!(!d.contains("paywall · en"));
 }
 
@@ -1243,6 +1243,44 @@ fn a_capture_of_a_board_known_only_by_a_step_or_the_web_map_stays_that_board_s()
 }
 
 #[test]
+fn a_web_now_capture_never_comes_from_another_language() {
+    let book = |captures: &[&str]| {
+        let t = tmp();
+        let dir = t.path();
+        fs::create_dir_all(dir.join("boards/de")).unwrap();
+        fs::write(dir.join("boards/de/home.html"), "<p>x</p>").unwrap();
+        for f in captures {
+            fs::create_dir_all(dir.join(f).parent().unwrap()).unwrap();
+            fs::write(dir.join(f), "").unwrap();
+        }
+        fs::write(
+            dir.join("map.json"),
+            r#"[{"now":"home-390.png","target":"boards/de/home.html","screen":"home","state":"today","width":390}]"#,
+        )
+        .unwrap();
+        let s = yaml(
+            "market:
+  locales: [en, de]
+parts:
+  web:
+    map: map.json
+    base: .
+    now: web-shots/**/*.jpg
+    sections:
+      - section: Home
+        screens: [home]
+",
+        );
+        design_book(&s, dir)
+    };
+    let both = book(&["web-shots/en/home-390.jpg", "web-shots/de/home-390.jpg"]);
+    assert!(both.contains("class=\"cap\" href=\"../web-shots/de/home-390.jpg\""));
+    assert!(!both.contains("../web-shots/en/home-390.jpg"));
+    let wrong_only = book(&["web-shots/en/home-390.jpg"]);
+    assert!(!wrong_only.contains("../web-shots/en/home-390.jpg"));
+}
+
+#[test]
 fn a_capture_s_language_is_read_inside_the_project() {
     let shown = |project: &str, locales: &str, capture: &str, board: &str| {
         let t = tmp();
@@ -1595,11 +1633,8 @@ fn store_sets_map_languages_to_countries_and_name_fallback_in_title() {
     let s_gb = find(&dup_shared, "store-en-gb");
     assert_eq!(s_en["cc"], serde_json::json!("us"));
     assert_eq!(s_gb["cc"], serde_json::json!("gb"));
-    assert_eq!(s_en["label"], serde_json::json!("Store · English (en)"));
-    assert_eq!(
-        s_gb["label"],
-        serde_json::json!("Store · English (en) · en-GB")
-    );
+    assert_eq!(s_en["label"], serde_json::json!("Store · English"));
+    assert_eq!(s_gb["label"], serde_json::json!("Store · English (UK)"));
     assert_ne!(s_en["label"], s_gb["label"]);
 
     let dup_both = parse_sets(
@@ -1609,14 +1644,8 @@ fn store_sets_map_languages_to_countries_and_name_fallback_in_title() {
     let s_gb2 = find(&dup_both, "store-en-gb");
     assert_eq!(s_us2["cc"], serde_json::json!("us"));
     assert_eq!(s_gb2["cc"], serde_json::json!("gb"));
-    assert_eq!(
-        s_us2["label"],
-        serde_json::json!("Store · English (en) · en-US")
-    );
-    assert_eq!(
-        s_gb2["label"],
-        serde_json::json!("Store · English (en) · en-GB")
-    );
+    assert_eq!(s_us2["label"], serde_json::json!("Store · English (US)"));
+    assert_eq!(s_gb2["label"], serde_json::json!("Store · English (UK)"));
     assert_ne!(s_us2["label"], s_gb2["label"]);
 }
 

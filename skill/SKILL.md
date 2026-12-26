@@ -41,7 +41,8 @@ The tree, each node with what to look up first and the recommended answer:
 1. **App and market** (`app.*`, `market.*`, `direction.*`). Recommend from the repo (README, product docs) before asking.
    Countries and category gate the store lookups below, so ask them first. `market.locales` (right after countries) is the
    languages the app ships, first is the default; `-` means one language. A board file `<name>-<locale>.html` is that locale's
-   variant, any other board the default's; both books get a Country / Locale filter only when there are two or more.
+   variant; without a suffix, the nearest folder inside the project naming a declared locale decides (`boards/de/paywall.html`),
+   and an unmarked board is the default's. Both books get a Country / Locale filter only when there are two or more.
 2. **Competitor list** (`discovery`, `competitors`). Fill `app.keywords` (two to five App Store keyword phrases), then run
    `appbook discover <yaml>`: it searches every keyword in each `market.countries` across the iOS and Mac App Stores,
    reads the category top charts per country, and ranks recurring candidates without writing them to yaml. Add names
@@ -76,10 +77,10 @@ The tree, each node with what to look up first and the recommended answer:
    and never writes the detection back to yaml. An explicit `parts.<x>` object or `false` is the override. Ask each
    selected `parts.<part>` only when its files are not already answered:
    - `landing`: a glob of landing captures (`landing/*.jpg`) or one or more landing URLs, separated by `;` (`https://example.com; https://example.com/help`); each URL is captured full-page at phone and desktop width. Assets may be committed image files.
-   - `mobile`: sections as `Section=glob; Section=glob`; optional `steps` in yaml for an ordered, numbered flow (`title`, optional `note`, `boards`) and optional `flows` for multi-board rows (`section`, `heading`, `title`, `boards`). Give each board you draw a `<title>` and a one-line `<meta name="description">`: the book shows them as the screen's name and note.
+   - `mobile`: sections as `Section=glob; Section=glob`; optional `steps` in yaml for an ordered, numbered flow (`title`, optional `note`, `boards`) and optional `flows` for multi-board rows (`section`, `heading`, `title`, `boards`). Boards may sit in one folder per language (`boards/en/paywall.html`, `boards/de/paywall.html`); a `-de` suffix still works and wins when both are present. Give each board you draw a `<title>` and a one-line `<meta name="description">`: the book shows them as the screen's name and note.
    - `web`: `map=web-map.json` for Now → Target rows (`{now,target,screen,state,width,note}`), plus the sections' screen names; ordered onboarding `steps` may be repeated here.
    - `desktop`: sections as `Section=glob; Section=glob`, the same shape as `mobile` (`steps`, `flows`), rendered wide for Mac and Windows screens; the glob/list may also name local jpg/png/webp images or http(s) image URLs, downloaded once into the book output.
-   - `store`: a frame glob with `{locale}` (`store-frames/{locale}/*.jpg`), `dirs` when folder names differ from locale codes, `unlisted` locales when frames exist before the store listing does, and optional Play assets.
+   - `store`: a frame glob or list with `{locale}` (`store-frames/{locale}/*.jpg`), optional `large` phone frames and `play` assets in the same shape, `dirs` when folder names differ from locale codes, `unlisted` locales when frames exist before the store listing does. Patterns without `{locale}` are shared by every language.
    - `reference`: `yes` when `competitors[].captures` has `landing`, `store`, `onboarding` or `product` folders or `competitors[].url` has public pages to capture; the reserved `captures.beside` mapping (board path or stem → capture) places a competitor capture beside the board it informed.
    `-` skips a part. Legacy `screens:` still becomes the Mobile part when `parts.mobile` is absent.
 

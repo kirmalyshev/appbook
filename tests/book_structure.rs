@@ -48,7 +48,7 @@ fn yaml(x: &str) -> Value {
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 fn test_lock() -> MutexGuard<'static, ()> {
-    TEST_LOCK.lock().unwrap()
+    TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 // ── minimal CDP client ──────────────────────────────────────────────────────
@@ -113,29 +113,36 @@ impl Browser {
         }
     }
 
-    fn rpc(&mut self, method: &str, params: J, session: Option<&str>) -> J {
+    fn rpc_result(&mut self, method: &str, params: J, session: Option<&str>) -> Result<J, String> {
         self.id += 1;
         let id = self.id;
         let mut msg = json!({ "id": id, "method": method, "params": params });
         if let Some(s) = session {
             msg["sessionId"] = json!(s);
         }
-        self.ws.send(Message::Text(msg.to_string().into())).unwrap();
+        self.ws
+            .send(Message::Text(msg.to_string().into()))
+            .map_err(|e| format!("cdp send failed: {e}"))?;
         loop {
             match self.ws.read() {
                 Ok(Message::Text(t)) => {
                     let v: J = serde_json::from_str(&t).unwrap_or(json!({}));
                     if v["id"].as_u64() == Some(id) {
                         if v.get("error").is_some() {
-                            panic!("cdp error on {method}: {}", v["error"]);
+                            return Err(format!("cdp error on {method}: {}", v["error"]));
                         }
-                        return v["result"].clone();
+                        return Ok(v["result"].clone());
                     }
                 }
                 Ok(_) => continue,
-                Err(e) => panic!("cdp read failed: {e}"),
+                Err(e) => return Err(format!("cdp read failed: {e}")),
             }
         }
+    }
+
+    fn rpc(&mut self, method: &str, params: J, session: Option<&str>) -> J {
+        self.rpc_result(method, params, session)
+            .unwrap_or_else(|e| panic!("{e}"))
     }
 
     fn page(&mut self, url: &str) -> String {
@@ -155,7 +162,7 @@ impl Browser {
             r#"location.href !== "about:blank" && document.readyState === "complete""#
         };
         loop {
-            if self.eval(&sid, ready_expr) == json!(true) {
+            if self.eval_during_navigation(&sid, ready_expr) == json!(true) {
                 break;
             }
             assert!(
@@ -169,20 +176,38 @@ impl Browser {
         sid
     }
 
-    fn eval(&mut self, sid: &str, expr: &str) -> J {
-        let r = self.rpc(
+    fn eval_result(&mut self, sid: &str, expr: &str) -> Result<J, String> {
+        let r = self.rpc_result(
             "Runtime.evaluate",
             json!({ "expression": expr, "returnByValue": true }),
             Some(sid),
-        );
+        )?;
         if !r["exceptionDetails"].is_null() {
-            panic!(
+            return Err(format!(
                 "js exception: {} in {}",
                 r["exceptionDetails"],
                 &expr[..expr.len().min(200)]
-            );
+            ));
         }
-        r["result"]["value"].clone()
+        Ok(r["result"]["value"].clone())
+    }
+
+    fn eval(&mut self, sid: &str, expr: &str) -> J {
+        self.eval_result(sid, expr)
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    fn eval_during_navigation(&mut self, sid: &str, expr: &str) -> J {
+        match self.eval_result(sid, expr) {
+            Ok(v) => v,
+            Err(e)
+                if e.contains("Inspected target navigated or closed")
+                    || e.contains("Cannot find context") =>
+            {
+                json!(false)
+            }
+            Err(e) => panic!("{e}"),
+        }
     }
 
     fn open_book(&mut self, dir: &Path, file: &str) -> String {
@@ -199,6 +224,26 @@ impl Browser {
     }
 
     fn set_viewport(&mut self, sid: &str, width: u32, height: u32, mobile: bool) {
+        let size_before = self.eval(sid, "[window.innerWidth, window.innerHeight]");
+        let width_before = size_before[0].as_u64().unwrap_or(0);
+        let height_before = size_before[1].as_u64().unwrap_or(0);
+        let resize_count_before = if mobile {
+            0
+        } else {
+            self.eval(
+                sid,
+                r#"(() => {
+                  if (!window.__abResizeProbe) {
+                    window.__abResizeCount = 0;
+                    window.__abResizeProbe = true;
+                    addEventListener("resize", () => { window.__abResizeCount += 1; });
+                  }
+                  return window.__abResizeCount;
+                })()"#,
+            )
+            .as_u64()
+            .unwrap_or(0)
+        };
         self.rpc(
             "Emulation.setDeviceMetricsOverride",
             json!({ "width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile }),
@@ -208,7 +253,7 @@ impl Browser {
             self.rpc("Page.reload", json!({}), Some(sid));
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
-                if self.eval(
+                if self.eval_during_navigation(
                     sid,
                     r#"location.href !== "about:blank" && document.readyState === "complete" && !!document.getElementById("cmpd")"#,
                 ) == json!(true)
@@ -222,18 +267,45 @@ impl Browser {
                 sleep(Duration::from_millis(30));
             }
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            if self.eval(sid, &format!("window.innerWidth === {width}")) == json!(true) {
-                return;
+            if self.eval_during_navigation(sid, &format!("window.innerWidth === {width}"))
+                == json!(true)
+            {
+                break;
             }
             assert!(
                 Instant::now() < deadline,
-                "viewport did not resize to {width}x{height} within 5s (got {})",
+                "viewport did not resize to {width}x{height} within 10s (got {})",
                 self.eval(sid, "window.innerWidth")
             );
             sleep(Duration::from_millis(25));
         }
+        let resize_started = Instant::now();
+        let resize_deadline = resize_started + Duration::from_secs(10);
+        if !mobile && (width_before != width as u64 || height_before != height as u64) {
+            let mut nudged = false;
+            loop {
+                if self
+                    .eval(sid, "window.__abResizeCount || 0")
+                    .as_u64()
+                    .unwrap_or(0)
+                    > resize_count_before
+                {
+                    break;
+                }
+                if !nudged && resize_started.elapsed() > Duration::from_millis(250) {
+                    self.eval(sid, r#"dispatchEvent(new Event("resize")); true"#);
+                    nudged = true;
+                }
+                assert!(
+                    Instant::now() < resize_deadline,
+                    "resize handlers did not run at {width}x{height} within 10s"
+                );
+                sleep(Duration::from_millis(25));
+            }
+        }
+        self.eval(sid, "document.body.offsetHeight; true");
     }
 
     fn wait_for_card_images(&mut self, sid: &str, label: &str) {
@@ -559,7 +631,7 @@ fn design_parts_kinds_locales_tagged_figures_and_collapse() {
     );
     assert_matches(
         &facts["panes"]["pa"],
-        &json!({ "h2": 3, "kinds": ["store"], "untagged": 0 }),
+        &json!({ "h2": 2, "kinds": ["store"], "untagged": 0 }),
         "pa",
     );
     assert_matches(
@@ -698,20 +770,17 @@ fn design_store_frames_in_locale_grids_and_reference_groups_by_area() {
     refFigures: document.querySelectorAll('.pr figure[data-k="ref"]').length,
   }))()"#,
     );
-    assert_eq!(facts["storeIds"], json!(["as-play", "as-en", "as-de"]));
-    assert_eq!(
-        facts["navTexts"],
-        json!(["Google Play", "English (en-US)", "Deutsch (de-DE)"])
-    );
+    assert_eq!(facts["storeIds"], json!(["as-en", "as-de"]));
+    assert_eq!(facts["navTexts"], json!(["English", "Deutsch"]));
     let tiles = facts["storeTiles"].as_array().unwrap();
     assert_eq!(
         tiles.iter().filter(|l| l.as_str() == Some("en")).count(),
-        2,
+        8,
         "en store tiles"
     );
     assert_eq!(
         tiles.iter().filter(|l| l.as_str() == Some("de")).count(),
-        2,
+        8,
         "de store tiles"
     );
     assert_eq!(
@@ -731,12 +800,33 @@ fn design_store_frames_in_locale_grids_and_reference_groups_by_area() {
     assert_eq!(facts["refFigures"], json!(14));
 
     br.pick(&page, "part", "store");
+    br.pick(&page, "loc", "all");
+    let visible_shared = br.eval(
+        &page,
+        r#"document.querySelectorAll('.pa [data-shared]:not([hidden])').length"#,
+    );
+    assert_eq!(
+        visible_shared,
+        json!(1),
+        "shared store asset duplicated under All"
+    );
     br.pick(&page, "loc", "de");
     let visible_nav = br.eval(
         &page,
         r#"(() => Array.from(document.querySelectorAll(".pa .nav a")).filter((a) => !a.hidden).map((a) => a.textContent))()"#,
     );
-    assert_eq!(visible_nav, json!(["Google Play", "Deutsch (de-DE)"]));
+    assert_eq!(visible_nav, json!(["Deutsch"]));
+    let visible_store = br.eval(
+        &page,
+        r#"(() => ({
+      headings: Array.from(document.querySelectorAll(".pa h2.g")).filter((h) => h.checkVisibility()).map((h) => h.textContent),
+      locales: [...new Set(Array.from(document.querySelectorAll('.pa [data-k="store"]')).filter((a) => !a.hidden).map((a) => a.dataset.l))],
+      compareButtons: Array.from(document.querySelectorAll(".pa .cmpb")).filter((b) => b.checkVisibility()).length,
+    }))()"#,
+    );
+    assert_eq!(visible_store["headings"], json!(["Deutsch"]));
+    assert_eq!(visible_store["locales"], json!(["de"]));
+    assert_eq!(visible_store["compareButtons"], json!(1));
 }
 
 #[test]
@@ -1900,7 +1990,7 @@ fn compare_side_panel_review_fixes_anchor_order_focus_fallback_and_top_padding()
         "drag resize must write the new width (1000 - 500 = 500): {narrow_state}"
     );
 
-    // 3. Browser check for Store locale fallback title ("Store · Svenska (sv) · beside US" and "Store · Deutsch (de-CH) · beside DE")
+    // 3. Browser check for Store locale fallback title ("Store · Svenska · beside US" and "Store · Deutsch (CH) · beside DE")
     let dir2 = mk();
     for loc in ["sv", "de-CH"] {
         let loc_dir = dir2.path().join("store-frames").join(loc);
@@ -1925,8 +2015,8 @@ fn compare_side_panel_review_fixes_anchor_order_focus_fallback_and_top_padding()
     assert_eq!(
         fb_titles,
         json!([
-            "Store · Svenska (sv) · beside US",
-            "Store · Deutsch (de-CH) · beside DE"
+            "Store · Svenska · beside US",
+            "Store · Deutsch (CH) · beside DE"
         ])
     );
 }

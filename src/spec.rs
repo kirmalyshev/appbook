@@ -36,7 +36,7 @@ pub const QUESTIONS: &[Question] = &[
     Question { key: "parts.mobile", ask: "Mobile app part: sections as Section=board glob, separated by ; (- skips the part)", kind: None },
     Question { key: "parts.web", ask: "Web application part: sections as Section=board glob, or map=<web-map.json> (- skips the part)", kind: None },
     Question { key: "parts.desktop", ask: "Desktop app part: sections as Section=board or image glob/URL, separated by ; (- skips the part)", kind: None },
-    Question { key: "parts.store", ask: "Store part: frames glob with {locale}, e.g. appstore/{locale}/*.jpg (- skips the part)", kind: None },
+    Question { key: "parts.store", ask: "Store part: frames glob or list with {locale}, e.g. appstore/{locale}/*.jpg; optional large/play follow in yaml (- skips the part)", kind: None },
     Question { key: "parts.reference", ask: "Reference part: yes if competitors' capture folders should be a pane (- skips the part)", kind: None },
     Question { key: "discovery", ask: "How the competitor list was found: search keywords, \"You might also like\", category top charts per country, names you had (separate with ;)", kind: Some("list") },
 ];
