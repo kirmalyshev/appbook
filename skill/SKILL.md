@@ -34,7 +34,7 @@ before asking (below), put only decisions to the person. Done when the frontier 
 `appbook missing <yaml>` (unanswered keys, one a line, exit 0 when none): the frontier is those keys, minus any whose
 prerequisite is still open. Detection is already applied there: parts the product kind excludes (for example Mobile
 and Store for a web-only product) are not in the frontier. A resumed session asks only what is left. The CLI
-`appbook interview <yaml>` asks the same questions one at a time; it is the fallback (`-` answers "none", blank skips). Its optional store-card question accepts `none` or entries like `header=cards/me.png; Rival search=cards/rival.png` and writes minimal `app.store.cards` / `competitors[].store_cards` entries.
+`appbook interview <yaml>` asks the same questions one at a time; it is the fallback (`-` answers "none", blank skips). Its optional store-card question accepts `none` (recorded as looked-empty header/search cards) or entries like `header=cards/me.png; Rival search=cards/rival.png` and writes minimal `app.store.cards` / `competitors[].store_cards` entries.
 
 The tree, each node with what to look up first and the recommended answer:
 

@@ -196,10 +196,18 @@ fn interview_store_cards_question_records_pairs_none_and_stays_optional() {
         Some("cards/own.png"),
         "none fills only owners without an answer"
     );
-    assert!(appbook::spec::get(&s, "competitors.1.store_cards")
-        .and_then(Value::as_sequence)
-        .unwrap()
-        .is_empty());
+    for (i, kind) in [(0, "header"), (1, "search")] {
+        assert_eq!(
+            appbook::spec::get(&s, &format!("competitors.1.store_cards.{i}.kind"))
+                .and_then(|v| v.as_str()),
+            Some(kind)
+        );
+        assert!(
+            appbook::spec::get(&s, &format!("competitors.1.store_cards.{i}.file"))
+                .is_some_and(Value::is_null),
+            "none records a looked-empty {kind} card, not an uncollected empty list"
+        );
+    }
 
     {
         let mut ask = |q: &str| {

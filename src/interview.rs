@@ -125,8 +125,20 @@ fn parse_store_cards_answer(s: &Spec, raw: &str) -> Option<Vec<(Option<usize>, S
 }
 
 fn write_missing_store_card_answers(s: &mut Spec) {
+    let write_none = |s: &mut Spec, key: &str| {
+        for kind in ["header", "search"] {
+            push_mapping(
+                s,
+                key,
+                &[
+                    ("kind", Value::String(kind.to_string())),
+                    ("file", Value::Null),
+                ],
+            );
+        }
+    };
     if !answered(get(s, "app.store.cards")) {
-        set(s, "app.store.cards", Value::Sequence(vec![]));
+        write_none(s, "app.store.cards");
     }
     if let Some(count) = get(s, "competitors")
         .and_then(Value::as_sequence)
@@ -135,7 +147,7 @@ fn write_missing_store_card_answers(s: &mut Spec) {
         for i in 0..count {
             let key = format!("competitors.{i}.store_cards");
             if !answered(get(s, &key)) {
-                set(s, &key, Value::Sequence(vec![]));
+                write_none(s, &key);
             }
         }
     }
