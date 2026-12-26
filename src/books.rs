@@ -4523,7 +4523,7 @@ fn render_section_rows(
             for (b, matches) in &matched {
                 let mut ranked: Vec<_> = matches
                     .iter()
-                    .filter(|x| x.rank.0 < 3 && capture_locale(*x) == b.locale)
+                    .filter(|x| x.rank.0 < 3 && capture_locale(x) == b.locale)
                     .map(|x| (x.rank, &x.capture))
                     .collect();
                 ranked.sort_by_key(|(rank, _)| *rank);
