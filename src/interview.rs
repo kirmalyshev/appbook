@@ -104,7 +104,11 @@ fn split_card_key(key: &str) -> Option<(String, String)> {
     None
 }
 
-type StoreCardAnswer = (Option<usize>, String, Option<String>);
+struct StoreCardAnswer {
+    owner: Option<usize>,
+    kind: String,
+    file: Option<String>,
+}
 
 fn parse_store_cards_answer(s: &Spec, raw: &str) -> Option<Vec<StoreCardAnswer>> {
     let mut out = Vec::new();
@@ -127,7 +131,11 @@ fn parse_store_cards_answer(s: &Spec, raw: &str) -> Option<Vec<StoreCardAnswer>>
         } else {
             Some(file.to_string())
         };
-        out.push((card_owner(s, &owner)?, kind, file));
+        out.push(StoreCardAnswer {
+            owner: card_owner(s, &owner)?,
+            kind,
+            file,
+        });
     }
     Some(out)
 }
@@ -165,8 +173,8 @@ fn ask_store_cards<F: FnMut(&Spec)>(s: &mut Spec, ask: &mut Ask<'_>, save: &mut 
             return;
         }
         if let Some(entries) = parse_store_cards_answer(s, answer).filter(|xs| !xs.is_empty()) {
-            for (owner, kind, file) in entries {
-                let key = match owner {
+            for entry in entries {
+                let key = match entry.owner {
                     None => "app.store.cards".to_string(),
                     Some(i) => format!("competitors.{i}.store_cards"),
                 };
@@ -174,8 +182,8 @@ fn ask_store_cards<F: FnMut(&Spec)>(s: &mut Spec, ask: &mut Ask<'_>, save: &mut 
                     s,
                     &key,
                     &[
-                        ("kind", Value::String(kind)),
-                        ("file", file.map(Value::String).unwrap_or(Value::Null)),
+                        ("kind", Value::String(entry.kind)),
+                        ("file", entry.file.map(Value::String).unwrap_or(Value::Null)),
                     ],
                 );
             }
