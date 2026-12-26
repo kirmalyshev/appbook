@@ -6268,11 +6268,17 @@ const DESIGN_SCRIPT: &str = r##"
   addEventListener("resize", soon);
   document.addEventListener("toggle", soon, true);
   let keepTarget = null;
+  let readerMoveAt = 0, selfScrollAt = 0;
+  const markSelfScroll = () => { selfScrollAt = performance.now(); };
+  const selfScrolling = () => selfScrollAt > readerMoveAt && performance.now() - selfScrollAt < 250;
   const keepOn = t => { keepTarget = t; };
   const keepTo = () => {
-    if (keepTarget?.checkVisibility()) keepTarget.scrollIntoView({ block: "start" });
+    if (keepTarget?.checkVisibility()) {
+      markSelfScroll();
+      keepTarget.scrollIntoView({ block: "start" });
+    }
   };
-  for (const n of ["wheel", "touchstart", "keydown", "mousedown"]) addEventListener(n, () => { keepTarget = null; }, { passive: true, capture: true });
+  for (const n of ["wheel", "touchstart", "keydown", "mousedown"]) addEventListener(n, () => { keepTarget = null; readerMoveAt = performance.now(); }, { passive: true, capture: true });
   document.addEventListener("load", () => { soon(); keepTo(); }, true);
   document.fonts?.ready.then(() => { soon(); keepTo(); });
   const hashParams = () => new URLSearchParams(location.hash.includes("=") ? location.hash.slice(1) : "");
@@ -6291,6 +6297,16 @@ const DESIGN_SCRIPT: &str = r##"
       history.replaceState(history.state, "", next);
     }
   };
+  let scrollWrite = 0;
+  addEventListener("scroll", () => {
+    if (selfScrolling()) return;
+    clearTimeout(scrollWrite);
+    const href = location.href;
+    scrollWrite = setTimeout(() => {
+      if (location.href !== href || selfScrolling()) return;
+      history.replaceState({ ...(history.state || {}), y: scrollY }, "");
+    }, 150);
+  }, { passive: true });
   const targets = raw => {
     const byId = raw && document.getElementById(raw);
     if (byId) return [byId];
@@ -6336,6 +6352,7 @@ const DESIGN_SCRIPT: &str = r##"
     for (const t of xs) openDetails(t);
     level();
     const target = shown(xs) || xs[0];
+    markSelfScroll();
     target.scrollIntoView({ block: "start" });
     flash(target);
     if (keep) keepOn(target);
@@ -6360,7 +6377,7 @@ const DESIGN_SCRIPT: &str = r##"
     apply();
     const y = typeof history.state?.y === "number" ? history.state.y : null;
     if (target && y == null && jump(target, true)) writeHash(target, false);
-    else if (y != null) scrollTo(0, y);
+    else if (y != null) { markSelfScroll(); scrollTo(0, y); }
   };
   document.querySelector(".fb").addEventListener("change", () => {
     apply();

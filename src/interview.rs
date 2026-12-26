@@ -68,6 +68,31 @@ fn store_cards_complete(s: &Spec) -> bool {
         .unwrap_or(true)
 }
 
+fn store_cards_prompt(s: &Spec) -> String {
+    let competitors = get(s, "competitors")
+        .and_then(Value::as_sequence)
+        .map(|cs| cs.len())
+        .unwrap_or(0);
+    let mut open = Vec::new();
+    if !answered(get(s, "app.store.cards")) {
+        open.push("app".to_string());
+    }
+    for i in 0..competitors {
+        if !answered(get(s, &format!("competitors.{i}.store_cards"))) {
+            let name = get(s, &format!("competitors.{i}.name"))
+                .map(value_string)
+                .filter(|x| !x.is_empty())
+                .unwrap_or_else(|| format!("competitor {}", i + 1));
+            open.push(name);
+        }
+    }
+    if open.len() < competitors + 1 && !open.is_empty() {
+        format!("{STORE_CARDS_ASK} (still open: {})", open.join(", "))
+    } else {
+        STORE_CARDS_ASK.to_string()
+    }
+}
+
 fn card_owner(s: &Spec, owner: &str) -> Option<Option<usize>> {
     if matches!(owner.to_ascii_lowercase().as_str(), "app" | "own" | "me") {
         return Some(None);
@@ -140,6 +165,14 @@ fn parse_store_cards_answer(s: &Spec, raw: &str) -> Option<Vec<StoreCardAnswer>>
     Some(out)
 }
 
+fn store_card_duplicate(s: &Spec, key: &str, kind: &str, file: &Value) -> bool {
+    get(s, key).and_then(Value::as_sequence).is_some_and(|xs| {
+        xs.iter().any(|x| {
+            get(x, "kind").and_then(Value::as_str) == Some(kind) && get(x, "file") == Some(file)
+        })
+    })
+}
+
 fn write_missing_store_card_answers(s: &mut Spec) {
     if !answered(get(s, "app.store.cards")) {
         set(s, "app.store.cards", Value::Sequence(vec![]));
@@ -161,7 +194,7 @@ fn ask_store_cards<F: FnMut(&Spec)>(s: &mut Spec, ask: &mut Ask<'_>, save: &mut 
     if store_cards_complete(s) {
         return;
     }
-    let mut prompt = STORE_CARDS_ASK.to_string();
+    let mut prompt = store_cards_prompt(s);
     while let Some(raw) = ask(&prompt) {
         let answer = raw.trim();
         if answer.is_empty() {
@@ -178,19 +211,19 @@ fn ask_store_cards<F: FnMut(&Spec)>(s: &mut Spec, ask: &mut Ask<'_>, save: &mut 
                     None => "app.store.cards".to_string(),
                     Some(i) => format!("competitors.{i}.store_cards"),
                 };
-                push_mapping(
-                    s,
-                    &key,
-                    &[
-                        ("kind", Value::String(entry.kind)),
-                        ("file", entry.file.map(Value::String).unwrap_or(Value::Null)),
-                    ],
-                );
+                let file = entry.file.map(Value::String).unwrap_or(Value::Null);
+                if !store_card_duplicate(s, &key, &entry.kind, &file) {
+                    push_mapping(
+                        s,
+                        &key,
+                        &[("kind", Value::String(entry.kind)), ("file", file)],
+                    );
+                }
             }
             save(s);
             return;
         }
-        prompt = format!("Could not read that. {STORE_CARDS_ASK}");
+        prompt = format!("Could not read that. {}", store_cards_prompt(s));
     }
 }
 
