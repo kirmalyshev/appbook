@@ -719,8 +719,10 @@ mod browser_signals {
     }
 
     fn wait_for_group_exit(pid: u32, timeout: Duration) -> bool {
+        let child = nix::unistd::Pid::from_raw(pid as i32);
         let deadline = Instant::now() + timeout;
         loop {
+            let _ = nix::sys::wait::waitpid(child, Some(nix::sys::wait::WaitPidFlag::WNOHANG));
             if !browser_group_exists(pid) {
                 return true;
             }

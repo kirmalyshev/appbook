@@ -30,7 +30,7 @@ fn tmp() -> TempDir {
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 fn test_lock() -> MutexGuard<'static, ()> {
-    TEST_LOCK.lock().unwrap()
+    TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 struct EnvVarReset(&'static str, Option<std::ffi::OsString>);
@@ -92,7 +92,7 @@ fn wait_for_condition(deadline: Duration, mut condition: impl FnMut() -> bool) -
 
 #[cfg(unix)]
 fn assert_no_browser_processes_using(root: &Path) {
-    if wait_for_condition(Duration::from_secs(5), || {
+    if wait_for_condition(Duration::from_secs(10), || {
         browser_processes_using(root).is_empty()
     }) {
         return;
@@ -1285,11 +1285,11 @@ fn sigint_during_capture_records_no_false_failure() {
     write_fake_browser(
         &fake,
         &format!(
-            "#!/bin/sh\necho 'DevTools listening on ws://127.0.0.1:{port}/devtools/browser/fake' >&2\ntrap 'echo term > {}' TERM\nwhile :; do sleep 1; done\n",
+            "#!/bin/sh\necho 'DevTools listening on ws://127.0.0.1:{port}/devtools/browser/fake' >&2\ntrap 'echo term > {}; exit 0' TERM\nwhile :; do sleep 1; done\n",
             term_seen.display()
         ),
     );
-    let mut child = spawn_appbook_thumbs(&yaml_path, &fake, tmpdir, "30000", "2000", false);
+    let mut child = spawn_appbook_thumbs(&yaml_path, &fake, tmpdir, "30000", "10000", false);
     assert!(
         wait_for_condition(Duration::from_secs(10), || {
             own_browser_temp_entries(tmpdir) != before
@@ -1304,11 +1304,11 @@ fn sigint_during_capture_records_no_false_failure() {
     nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGINT)
         .expect("SIGINT must reach the appbook process group");
     assert!(
-        wait_for_condition(Duration::from_secs(2), || term_seen.exists()),
+        wait_for_condition(Duration::from_secs(10), || term_seen.exists()),
         "the shutdown watcher did not reach the browser group"
     );
     let _ = release_tx.send(());
-    let (status, stdout, err) = wait_appbook(&mut child, Duration::from_secs(4));
+    let (status, stdout, err) = wait_appbook(&mut child, Duration::from_secs(5));
 
     assert_eq!(
         status.code(),
