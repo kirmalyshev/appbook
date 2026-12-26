@@ -832,6 +832,23 @@ fn fake_cdp_server_with_capture_gate(capture_gate: Option<CaptureGate>) -> u16 {
                 .get("method")
                 .and_then(|x| x.as_str())
                 .unwrap_or_default();
+            if method == "Page.navigate" {
+                if let Some(session) = request.get("sessionId").cloned() {
+                    for mut event in vec![
+                        serde_json::json!({"method":"Network.requestWillBeSent","params":{"requestId":"fake-document"}}),
+                        serde_json::json!({"method":"Network.responseReceived","params":{"requestId":"fake-document","frameId":"frame","type":"Document","response":{"status":200}}}),
+                        serde_json::json!({"method":"Network.loadingFinished","params":{"requestId":"fake-document"}}),
+                    ] {
+                        event["sessionId"] = session.clone();
+                        if ws
+                            .send(tungstenite::Message::Text(event.to_string().into()))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
             if method == "Page.captureScreenshot" {
                 if let Some((started, release)) = &capture_gate {
                     let _ = started.send(());
@@ -1272,7 +1289,7 @@ fn sigint_during_capture_records_no_false_failure() {
             term_seen.display()
         ),
     );
-    let mut child = spawn_appbook_thumbs(&yaml_path, &fake, tmpdir, "30000", "300", false);
+    let mut child = spawn_appbook_thumbs(&yaml_path, &fake, tmpdir, "30000", "2000", false);
     assert!(
         wait_for_condition(Duration::from_secs(10), || {
             own_browser_temp_entries(tmpdir) != before
