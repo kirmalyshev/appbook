@@ -48,7 +48,7 @@ fn yaml(x: &str) -> Value {
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 fn test_lock() -> MutexGuard<'static, ()> {
-    TEST_LOCK.lock().unwrap()
+    TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 // ── minimal CDP client ──────────────────────────────────────────────────────
@@ -199,6 +199,26 @@ impl Browser {
     }
 
     fn set_viewport(&mut self, sid: &str, width: u32, height: u32, mobile: bool) {
+        let size_before = self.eval(sid, "[window.innerWidth, window.innerHeight]");
+        let width_before = size_before[0].as_u64().unwrap_or(0);
+        let height_before = size_before[1].as_u64().unwrap_or(0);
+        let resize_count_before = if mobile {
+            0
+        } else {
+            self.eval(
+                sid,
+                r#"(() => {
+                  if (!window.__abResizeProbe) {
+                    window.__abResizeCount = 0;
+                    window.__abResizeProbe = true;
+                    addEventListener("resize", () => { window.__abResizeCount += 1; });
+                  }
+                  return window.__abResizeCount;
+                })()"#,
+            )
+            .as_u64()
+            .unwrap_or(0)
+        };
         self.rpc(
             "Emulation.setDeviceMetricsOverride",
             json!({ "width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile }),
@@ -222,15 +242,48 @@ impl Browser {
                 sleep(Duration::from_millis(30));
             }
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if self.eval(sid, &format!("window.innerWidth === {width}")) == json!(true) {
-                return;
+                break;
             }
             assert!(
                 Instant::now() < deadline,
-                "viewport did not resize to {width}x{height} within 5s (got {})",
+                "viewport did not resize to {width}x{height} within 10s (got {})",
                 self.eval(sid, "window.innerWidth")
+            );
+            sleep(Duration::from_millis(25));
+        }
+        let resize_deadline = Instant::now() + Duration::from_secs(10);
+        if !mobile && (width_before != width as u64 || height_before != height as u64) {
+            loop {
+                if self
+                    .eval(sid, "window.__abResizeCount || 0")
+                    .as_u64()
+                    .unwrap_or(0)
+                    > resize_count_before
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < resize_deadline,
+                    "resize handlers did not run at {width}x{height} within 10s"
+                );
+                sleep(Duration::from_millis(25));
+            }
+        }
+        self.eval(
+            sid,
+            r#"window.__abViewportFrame = false; requestAnimationFrame(() => { window.__abViewportFrame = true; }); true"#,
+        );
+        let frame_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if self.eval(sid, "window.__abViewportFrame === true") == json!(true) {
+                return;
+            }
+            assert!(
+                Instant::now() < frame_deadline,
+                "viewport frame did not run at {width}x{height} within 10s"
             );
             sleep(Duration::from_millis(25));
         }
