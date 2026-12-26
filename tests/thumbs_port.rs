@@ -1067,8 +1067,8 @@ fn sigint_stops_browser_removes_temp_tree_and_exits_130() {
         .env("APPBOOK_BROWSER_STOP_TIMEOUT_MS", "100")
         .env("APPBOOK_BROWSER_TERM_TIMEOUT_MS", "100")
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
@@ -1100,7 +1100,21 @@ fn sigint_stops_browser_removes_temp_tree_and_exits_130() {
         .unwrap()
         .expect("appbook exit status must be known");
     child.finished = true;
-    assert_eq!(status.code(), Some(130));
+    let mut out = String::new();
+    if let Some(mut pipe) = child.child.stdout.take() {
+        use std::io::Read;
+        let _ = pipe.read_to_string(&mut out);
+    }
+    let mut err = String::new();
+    if let Some(mut pipe) = child.child.stderr.take() {
+        use std::io::Read;
+        let _ = pipe.read_to_string(&mut err);
+    }
+    assert_eq!(
+        status.code(),
+        Some(130),
+        "appbook stdout:\n{out}\nappbook stderr:\n{err}"
+    );
     assert_no_browser_processes_using(tmpdir);
     assert_eq!(own_browser_temp_entries(tmpdir), before);
     drop(listener);
