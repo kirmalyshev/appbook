@@ -1587,8 +1587,15 @@ fn percent_decode_path(raw: &str) -> Option<String> {
             if i + 2 >= bytes.len() {
                 return None;
             }
-            let value = u8::from_str_radix(&raw[i + 1..i + 3], 16).ok()?;
-            out.push(value);
+            let hex = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                }
+            };
+            out.push(hex(bytes[i + 1])? * 16 + hex(bytes[i + 2])?);
             i += 3;
         } else {
             out.push(bytes[i]);
@@ -1859,7 +1866,7 @@ fn newest_non_html_in(dir: &Path) -> u128 {
         if path
             .extension()
             .and_then(|x| x.to_str())
-            .map(|x| matches!(x.to_ascii_lowercase().as_str(), "html" | "htm"))
+            .map(|x| x.eq_ignore_ascii_case("html"))
             .unwrap_or(false)
         {
             continue;
@@ -1900,6 +1907,11 @@ fn site_landing_inventory(landing: &serde_norway::Mapping, dir: &Path) -> SiteIn
     let Some(raw) = opt_string(landing.get(crate::spec::yaml_key("site"))) else {
         return out;
     };
+    if raw.trim().is_empty() {
+        out.problems
+            .push("parts.landing.site: folder not found: (empty)".into());
+        return out;
+    }
     let root = dir.join(&raw);
     if !root.is_dir() {
         out.problems
@@ -1932,7 +1944,7 @@ fn site_landing_inventory(landing: &serde_norway::Mapping, dir: &Path) -> SiteIn
                 || !file
                     .extension()
                     .and_then(|x| x.to_str())
-                    .map(|x| matches!(x.to_ascii_lowercase().as_str(), "html" | "htm"))
+                    .map(|x| x.eq_ignore_ascii_case("html"))
                     .unwrap_or(false)
             {
                 continue;
@@ -2491,6 +2503,88 @@ mod tests {
         assert!(captures
             .iter()
             .any(|x| x.shot.ends_with("shots/site/pricing/table.html-390.jpg")));
+    }
+
+    #[test]
+    fn site_inventory_honors_pages_globs_and_deduplicates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("site");
+        fs::create_dir_all(root.join("pricing")).unwrap();
+        fs::write(root.join("index.html"), "home").unwrap();
+        fs::write(root.join("pricing/index.html"), "pricing").unwrap();
+        fs::write(root.join("pricing/table.html"), "table").unwrap();
+        let landing: serde_norway::Value = serde_norway::from_str(
+            "site: site\npages:\n  - pricing/*.html\n  - pricing/index.html\n",
+        )
+        .unwrap();
+        let inventory = site_landing_inventory(landing.as_mapping().unwrap(), tmp.path());
+        assert!(inventory.problems.is_empty(), "{:?}", inventory.problems);
+        assert_eq!(
+            inventory
+                .pages
+                .iter()
+                .map(|x| x.rel.as_str())
+                .collect::<Vec<_>>(),
+            vec!["pricing/index.html", "pricing/table.html"]
+        );
+    }
+
+    #[test]
+    fn site_urls_roundtrip_odd_file_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("site");
+        fs::create_dir_all(&root).unwrap();
+        let rel = "odd names/100% ä=.html";
+        fs::write(root.join(rel), "odd").unwrap();
+        let server = SiteServer::start(&root).unwrap();
+        let url = server.page_url(rel);
+        let path = url::Url::parse(&url).unwrap().path().to_string();
+        assert_eq!(
+            resolve_site_file(&root, &path).unwrap(),
+            fs::canonicalize(root.join(rel)).unwrap()
+        );
+    }
+
+    #[test]
+    fn site_server_answers_get_head_and_refuses_post() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("site");
+        fs::create_dir_all(root.join("assets")).unwrap();
+        fs::write(root.join("index.html"), "home").unwrap();
+        fs::write(root.join("assets/site.css"), "body{}").unwrap();
+        let server = SiteServer::start(&root).unwrap();
+        let request = |head: &str| {
+            let mut stream = TcpStream::connect(server.addr).unwrap();
+            stream.write_all(head.as_bytes()).unwrap();
+            let mut out = String::new();
+            stream.read_to_string(&mut out).unwrap();
+            out
+        };
+        let get = request("GET /assets/site.css HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(get.starts_with("HTTP/1.1 200 OK\r\n"), "{get}");
+        assert!(get.contains("content-type: text/css"), "{get}");
+        assert!(get.ends_with("body{}"), "{get}");
+        let head = request("HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+        assert!(head.contains("content-type: text/html"), "{head}");
+        assert!(!head.ends_with("home"), "HEAD sent a body: {head}");
+        let post = request("POST / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(
+            post.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
+            "{post}"
+        );
+    }
+
+    #[test]
+    fn site_server_stops_when_dropped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("site");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("index.html"), "home").unwrap();
+        let server = SiteServer::start(&root).unwrap();
+        let addr = server.addr;
+        drop(server);
+        assert!(TcpStream::connect(addr).is_err());
     }
 
     fn browser_start_event(phase: BrowserStartPhase, attempt: u64) -> BrowserStartEvent {

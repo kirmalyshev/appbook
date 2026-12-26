@@ -441,6 +441,149 @@ fn landing_urls_capture_full_pages_one_set_per_path() {
 }
 
 #[test]
+fn built_site_pages_capture_through_loopback_and_strict_inputs() {
+    let _guard = test_lock();
+    let t = tmp();
+    let dir = t.path();
+    fs::create_dir_all(dir.join("site/assets")).unwrap();
+    fs::write(
+        dir.join("site/assets/site.css"),
+        "body{margin:0}main{height:1200px}",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("site/index.html"),
+        "<!doctype html><title>Home</title><link rel=stylesheet href=\"/assets/site.css\"><main>home</main>",
+    )
+    .unwrap();
+    let s = yaml("parts:\n  landing:\n    site: site\n    pages: [index.html]\n");
+    let http = Mock(|_| HttpResponse {
+        status: 404,
+        body: vec![],
+    });
+    let lines = RefCell::new(vec![]);
+    assert_eq!(collect(&lines, &s, dir, &http), Vec::<String>::new());
+    assert_eq!(lines.borrow()[0], "2 of 2 captures to render");
+    for w in [390, 1280] {
+        assert!(dir.join(format!("book/shots/site/home-{w}.jpg")).exists());
+    }
+    let bytes = fs::read(dir.join("book/shots/site/home-1280.jpg")).unwrap();
+    let (_, height) = jpeg_size(&bytes);
+    assert!(
+        height > 800,
+        "root-linked css did not reach the loopback capture: height {height}"
+    );
+    let before = lines.borrow().len();
+    assert_eq!(collect(&lines, &s, dir, &http), Vec::<String>::new());
+    assert_eq!(lines.borrow()[before], "0 of 2 captures to render");
+    let later = SystemTime::now() + Duration::from_secs(3600);
+    let css = fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join("site/assets/site.css"))
+        .unwrap();
+    css.set_modified(later).unwrap();
+    drop(css);
+    let before = lines.borrow().len();
+    assert_eq!(collect(&lines, &s, dir, &http), Vec::<String>::new());
+    assert_eq!(lines.borrow()[before], "2 of 2 captures to render");
+
+    let older = SystemTime::now() - Duration::from_secs(3600);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join("site/assets/site.css"))
+        .unwrap()
+        .set_modified(older)
+        .unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join("site/index.html"))
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+    let before = lines.borrow().len();
+    assert_eq!(collect(&lines, &s, dir, &http), Vec::<String>::new());
+    assert_eq!(lines.borrow()[before], "2 of 2 captures to render");
+}
+
+#[test]
+fn built_site_default_pages_have_distinct_capture_names_and_stay_fresh() {
+    let _guard = test_lock();
+    let t = tmp();
+    let dir = t.path();
+    fs::create_dir_all(dir.join("site/pricing")).unwrap();
+    for file in [
+        "index.html",
+        "pricing.html",
+        "pricing/index.html",
+        "pricing/table.html",
+    ] {
+        fs::write(dir.join("site").join(file), "<p>page</p>").unwrap();
+    }
+    for stem in ["home", "pricing.html", "pricing", "pricing/table.html"] {
+        for w in [390, 1280] {
+            let shot = dir.join(format!("book/shots/site/{stem}-{w}.jpg"));
+            fs::create_dir_all(shot.parent().unwrap()).unwrap();
+            fs::write(shot, "jpg").unwrap();
+        }
+    }
+    let s = yaml("parts:\n  landing:\n    site: site\n");
+    let http = Mock(|_| HttpResponse {
+        status: 404,
+        body: vec![],
+    });
+    let lines = RefCell::new(vec![]);
+    assert_eq!(collect(&lines, &s, dir, &http), Vec::<String>::new());
+    assert_eq!(lines.borrow().as_slice(), ["0 of 8 captures to render"]);
+}
+
+#[test]
+fn site_errors_name_yaml_fields_and_other_captures_continue() {
+    let _guard = test_lock();
+    let t = tmp();
+    let dir = t.path();
+    fs::create_dir_all(dir.join("b")).unwrap();
+    fs::write(dir.join("b/one.html"), "<p>one</p>").unwrap();
+    let missing = yaml(
+        "parts:\n  landing:\n    site: missing-dist\nscreens:\n  - section: S\n    boards: b/*.html\n",
+    );
+    let http = Mock(|_| HttpResponse {
+        status: 404,
+        body: vec![],
+    });
+    let lines = RefCell::new(vec![]);
+    assert_eq!(collect(&lines, &missing, dir, &http), Vec::<String>::new());
+    assert!(
+        lines
+            .borrow()
+            .iter()
+            .any(|x| x.contains("parts.landing.site: folder not found")),
+        "missing folder line absent: {:?}",
+        lines.borrow()
+    );
+    assert!(
+        lines
+            .borrow()
+            .iter()
+            .any(|x| x == "1 of 1 captures to render"),
+        "the board capture did not continue: {:?}",
+        lines.borrow()
+    );
+    assert!(dir.join("book/shots/b/one-390.jpg").exists());
+
+    fs::create_dir_all(dir.join("dist")).unwrap();
+    let empty = yaml("parts:\n  landing:\n    site: dist\n");
+    let before = lines.borrow().len();
+    assert_eq!(collect(&lines, &empty, dir, &http), Vec::<String>::new());
+    assert!(
+        lines.borrow()[before..]
+            .iter()
+            .any(|x| x.contains("parts.landing.pages: no matching page")),
+        "no-page line absent: {:?}",
+        lines.borrow()
+    );
+}
+
+#[test]
 fn url_capture_waits_for_content_injected_after_load() {
     let _guard = test_lock();
     let t = tmp();
