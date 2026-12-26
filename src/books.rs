@@ -997,7 +997,12 @@ struct PathLanguage {
 /// The one language rule for boards and captures inside a project: a locale suffix in the
 /// file name first, then the nearest folder naming a declared locale; parent steps leading
 /// outside the yaml's own folder say nothing. `locale` is empty when no declared locale matched.
-fn path_language(ctx: &BuildCache, dir: &Path, file: &Path, locales: &[String]) -> PathLanguage {
+fn path_language_in_rel(
+    ctx: &BuildCache,
+    file: &Path,
+    rel: &str,
+    locales: &[String],
+) -> PathLanguage {
     if let Some((locale, suffix_len)) = locale_suffix(ctx, file, locales) {
         return PathLanguage {
             locale: Some(locale),
@@ -1005,8 +1010,7 @@ fn path_language(ctx: &BuildCache, dir: &Path, file: &Path, locales: &[String]) 
             folder: None,
         };
     }
-    let rel = ctx.rel(dir, file).replace('\\', "/");
-    let parts = visible_path_parts(&rel);
+    let parts = visible_path_parts(rel);
     for (i, part) in parts[..parts.len().saturating_sub(1)].iter().rev() {
         if let Some(locale) = match_locale_token(part, locales) {
             return PathLanguage {
@@ -1017,6 +1021,11 @@ fn path_language(ctx: &BuildCache, dir: &Path, file: &Path, locales: &[String]) 
         }
     }
     PathLanguage::default()
+}
+
+fn path_language(ctx: &BuildCache, dir: &Path, file: &Path, locales: &[String]) -> PathLanguage {
+    let rel = ctx.rel(dir, file).replace('\\', "/");
+    path_language_in_rel(ctx, file, &rel, locales)
 }
 
 fn path_locale(ctx: &BuildCache, dir: &Path, file: &Path, locales: &[String]) -> Option<String> {
@@ -1033,6 +1042,7 @@ fn logical_key_width_and_language(
     keep_width: bool,
 ) -> (String, PathLanguage) {
     let mut key = ctx.rel(dir, file).replace('\\', "/");
+    let language = path_language_in_rel(ctx, file, &key, locales);
     if let Some(pos) = key.rfind('.') {
         key.truncate(pos);
     }
@@ -1040,7 +1050,6 @@ fn logical_key_width_and_language(
     if !keep_width {
         key.truncate(key.len() - width_len);
     }
-    let language = path_language(ctx, dir, file, locales);
     if language.suffix_len > 0 {
         if keep_width && width_len > 0 {
             let end = key.len() - width_len;
