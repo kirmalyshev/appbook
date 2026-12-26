@@ -194,6 +194,15 @@ pub fn relative_path(from_dir: &Path, to: &Path) -> String {
     relative_between(&from, &to_c)
 }
 
+/// Path parts inside the project as the language and folder rules see them. Leading parent
+/// steps and spelling noise say nothing; the original index stays for removing a folder later.
+fn visible_path_parts(path: &str) -> Vec<(usize, &str)> {
+    path.split('/')
+        .enumerate()
+        .filter(|(_, part)| !matches!(*part, "" | "." | ".."))
+        .collect()
+}
+
 #[derive(Clone)]
 struct DirEntryInfo {
     path: PathBuf,
@@ -237,8 +246,14 @@ type StoreKey = (PathBuf, String, String);
 type BoardSays = (Option<String>, Option<String>);
 type BesideMap = HashMap<String, Vec<(PathBuf, String)>>;
 type BoardEntry = (Vec<String>, PathBuf, u32, Option<String>, String);
-type CaptureEntry = (Vec<String>, PathBuf);
 type CaptureMap = HashMap<Option<String>, HashMap<String, Vec<CaptureEntry>>>;
+type CaptureRankKey = (
+    usize,
+    usize,
+    Reverse<(Vec<bool>, Reverse<usize>)>,
+    usize,
+    usize,
+);
 type LocaleSpellings = Vec<(String, String)>;
 
 fn last_part_has_wildcard(raw: &str) -> bool {
@@ -937,8 +952,8 @@ struct PathLanguage {
 }
 
 /// The one language rule for boards and captures inside a project: a locale suffix in the
-/// file name first, then the nearest folder naming a declared locale; nothing outside the
-/// project counts. `locale` is empty when no declared locale matched.
+/// file name first, then the nearest folder naming a declared locale; parent steps leading
+/// outside the yaml's own folder say nothing. `locale` is empty when no declared locale matched.
 fn path_language(ctx: &BuildCache, dir: &Path, file: &Path, locales: &[String]) -> PathLanguage {
     if let Some((locale, suffix_len)) = locale_suffix(ctx, file, locales) {
         return PathLanguage {
@@ -948,16 +963,13 @@ fn path_language(ctx: &BuildCache, dir: &Path, file: &Path, locales: &[String]) 
         };
     }
     let rel = ctx.rel(dir, file).replace('\\', "/");
-    if rel.split('/').any(|part| part == "..") {
-        return PathLanguage::default();
-    }
-    let parts: Vec<&str> = rel.split('/').collect();
-    for i in (0..parts.len().saturating_sub(1)).rev() {
-        if let Some(locale) = match_locale_token(parts[i], locales) {
+    let parts = visible_path_parts(&rel);
+    for (i, part) in parts[..parts.len().saturating_sub(1)].iter().rev() {
+        if let Some(locale) = match_locale_token(part, locales) {
             return PathLanguage {
                 locale: Some(locale),
                 suffix_len: 0,
-                folder: Some(i),
+                folder: Some(*i),
             };
         }
     }
@@ -3605,10 +3617,9 @@ impl Names {
     /// The folders of a file as the project sees them: where the project itself lies says nothing.
     fn folders(&self, ctx: &BuildCache, file: &Path) -> Vec<String> {
         let path = ctx.rel(&self.dir, file).replace('\\', "/").to_lowercase();
-        let mut folders: Vec<_> = path
-            .split('/')
-            .filter(|f| !matches!(*f, "" | "." | ".."))
-            .map(String::from)
+        let mut folders: Vec<_> = visible_path_parts(&path)
+            .into_iter()
+            .map(|(_, f)| String::from(f))
             .collect();
         folders.pop();
         folders
@@ -3642,6 +3653,29 @@ impl Names {
     }
 }
 
+#[derive(Clone)]
+struct CaptureEntry {
+    folders: Vec<String>,
+    file: PathBuf,
+    ext_rank: usize,
+    rebuilt: bool,
+}
+
+fn capture_extension_rank(file: &Path) -> usize {
+    match file
+        .extension()
+        .and_then(|x| x.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "jpg" | "jpeg" => 0,
+        "png" => 1,
+        "webp" => 2,
+        _ => 3,
+    }
+}
+
 /// The captures a person already has, by language and file name. `<board>-<width>.jpg` is the capture of that board and
 /// of no other (`home-dark-390.jpg` is not `home`), its language is its own, and its folders settle which of several is meant.
 struct Captures {
@@ -3654,23 +3688,39 @@ impl Captures {
         let mut by_name = CaptureMap::new();
         for f in files {
             let (probe, logical) = capture_probe_for_boards(&f, names);
-            let name = if let Some(w) = file_width(&f) {
-                format!("{logical}-{w}.jpg")
-            } else {
-                f.file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string()
-            };
+            let original = strip_width(&f);
+            let mut aliases = vec![(original.clone(), false)];
+            if logical != original {
+                aliases.push((logical, true));
+            }
             let language = path_language(ctx, &names.dir, &probe, &names.locales)
                 .locale
                 .or_else(|| names.locales.first().cloned());
-            let entry = by_name
-                .entry(language.clone())
-                .or_default()
-                .entry(name.to_lowercase())
-                .or_default();
-            entry.push((names.folders(ctx, &f), f));
+            let width = file_width(&f);
+            for (alias, rebuilt) in aliases {
+                let name = if let Some(w) = width {
+                    format!("{alias}-{w}")
+                } else {
+                    f.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string()
+                };
+                let entry = by_name
+                    .entry(language.clone())
+                    .or_default()
+                    .entry(name.to_lowercase())
+                    .or_default();
+                entry.push(CaptureEntry {
+                    folders: names.folders(ctx, &f),
+                    file: f.clone(),
+                    ext_rank: capture_extension_rank(&f),
+                    rebuilt,
+                });
+                if width.is_none() {
+                    break;
+                }
+            }
         }
         Captures {
             by_name,
@@ -3711,31 +3761,57 @@ impl Captures {
             .collect();
         let mut spellings = vec![base, stem, logical_stem.clone()];
         spellings.dedup();
-        let mut found: Vec<_> = spellings
+        let candidates = spellings
             .iter()
             .enumerate()
             .flat_map(|(spelling, name)| {
                 let named = self
                     .by_name
                     .get(language)
-                    .and_then(|by_name| by_name.get(&format!("{name}-{w}.jpg")));
+                    .and_then(|by_name| by_name.get(&format!("{name}-{w}")));
                 named.into_iter().flatten().map(move |c| (spelling, c))
             })
-            .filter_map(|(spelling, (folders, file))| {
-                let fit = Names::fit(at, folders)?;
+            .filter_map(|(spelling, entry)| {
+                let fit = Names::fit(at, &entry.folders)?;
                 let theirs = rivals
                     .iter()
-                    .filter_map(|entry| Names::fit(&entry.0, folders))
+                    .filter_map(|board| Names::fit(&board.0, &entry.folders))
                     .max();
-                (theirs.as_ref() < Some(&fit))
-                    .then_some(((Reverse(fit), folders.len(), spelling), file))
-            })
+                (theirs.as_ref() < Some(&fit)).then_some((
+                    (
+                        usize::from(entry.rebuilt),
+                        spelling,
+                        Reverse(fit),
+                        entry.folders.len(),
+                        entry.ext_rank,
+                    ),
+                    entry,
+                ))
+            });
+        let mut best_by_file: HashMap<&PathBuf, (CaptureRankKey, &CaptureEntry)> = HashMap::new();
+        for (key, entry) in candidates {
+            best_by_file
+                .entry(&entry.file)
+                .and_modify(|best| {
+                    if key < best.0 {
+                        *best = (key.clone(), entry);
+                    }
+                })
+                .or_insert((key, entry));
+        }
+        let mut found: Vec<_> = best_by_file
+            .into_values()
+            .map(|(key, entry)| (key, &entry.folders, &entry.file))
             .collect();
-        found.sort();
-        match found.as_slice() {
-            [(best, _), (next, _), ..] if best == next => None,
-            [(_, file), ..] => Some(file),
-            [] => None,
+        found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(b.2)));
+        let Some(best) = found.first() else {
+            return None;
+        };
+        let tied: Vec<_> = found.iter().take_while(|x| x.0 == best.0).collect();
+        if tied.iter().any(|x| x.1 != best.1) {
+            None
+        } else {
+            Some(best.2.as_path())
         }
     }
 }
@@ -3861,14 +3937,22 @@ fn shot_fig(
 struct CaptureIdx {
     f: PathBuf,
     n: String,
+    raw: String,
+    legacy_prefix: bool,
     loc: Option<String>,
 }
 
-fn capture_probe_rule(
+struct CaptureProbe {
+    probe: PathBuf,
+    name: String,
+    legacy_prefix: bool,
+}
+
+fn capture_probe_detail(
     file: &Path,
     spellings: &[(String, String)],
     legacy_prefix: impl Fn(&str, &str) -> bool,
-) -> (PathBuf, String) {
+) -> CaptureProbe {
     let stripped = strip_width(file);
     let language_stem = stripped
         .strip_suffix(".html")
@@ -3894,7 +3978,11 @@ fn capture_probe_rule(
         } else {
             probe_with_stem(language_stem)
         };
-        return (probe, name);
+        return CaptureProbe {
+            probe,
+            name,
+            legacy_prefix: false,
+        };
     }
     let normalized = language_stem.replace('_', "-");
     let mut prefixed = spellings.iter().filter_map(|(raw, _)| {
@@ -3905,16 +3993,39 @@ fn capture_probe_rule(
         })
     });
     if let Some((raw, rest)) = prefixed.find(|(_, rest)| legacy_prefix(&stripped, rest)) {
-        (probe_with_stem(&format!("{rest}-{raw}")), rest)
+        CaptureProbe {
+            probe: probe_with_stem(&format!("{rest}-{raw}")),
+            name: rest,
+            legacy_prefix: true,
+        }
     } else {
-        (file.to_path_buf(), stripped)
+        CaptureProbe {
+            probe: file.to_path_buf(),
+            name: stripped,
+            legacy_prefix: false,
+        }
     }
+}
+
+fn capture_probe_rule(
+    file: &Path,
+    spellings: &[(String, String)],
+    legacy_prefix: impl Fn(&str, &str) -> bool,
+) -> (PathBuf, String) {
+    let found = capture_probe_detail(file, spellings, legacy_prefix);
+    (found.probe, found.name)
 }
 
 /// A board capture's exact board name wins; the legacy prefix reads as a locale only when it
 /// leaves the name of a real board and does not take one itself.
 fn capture_probe_for_boards(file: &Path, names: &Names) -> (PathBuf, String) {
     capture_probe_rule(file, &names.spellings, |full, rest| {
+        !names.board_names.contains(full) && names.board_rest_names.contains(rest)
+    })
+}
+
+fn capture_probe_for_boards_detail(file: &Path, names: &Names) -> CaptureProbe {
+    capture_probe_detail(file, &names.spellings, |full, rest| {
         !names.board_names.contains(full) && names.board_rest_names.contains(rest)
     })
 }
@@ -3940,15 +4051,66 @@ fn capture_index(
     files
         .iter()
         .map(|f| {
-            let (probe, n) = capture_probe_for_boards(f, names);
-            let loc = path_language(ctx, dir, &probe, locales).locale;
+            let found = capture_probe_for_boards_detail(f, names);
+            let loc = path_language(ctx, dir, &found.probe, locales).locale;
             CaptureIdx {
                 f: f.clone(),
-                n,
+                n: found.name,
+                raw: strip_width(f),
+                legacy_prefix: found.legacy_prefix,
                 loc,
             }
         })
         .collect()
+}
+
+fn capture_match_rank(
+    ctx: &BuildCache,
+    dir: &Path,
+    x: &CaptureIdx,
+    board: &Path,
+    locales: &[String],
+) -> Option<(u8, u8)> {
+    if x.n.is_empty() {
+        return None;
+    }
+    let key = logical_key(ctx, dir, board, locales).to_lowercase();
+    let stem = key.rsplit('/').next().unwrap_or(&key);
+    if x.raw == strip_width(board) {
+        return Some((0, 0));
+    }
+    if x.n == stem {
+        return Some((1, u8::from(!x.legacy_prefix)));
+    }
+    let trailing = format!("-{stem}");
+    if x.n.ends_with(&trailing) {
+        let beginning = x.n[..x.n.len() - trailing.len()]
+            .split('-')
+            .next()
+            .unwrap_or_default();
+        let beginning = norm_locale(beginning);
+        let declared = build_locale_spellings(locales)
+            .iter()
+            .any(|(spelling, _)| *spelling == beginning);
+        return Some(if declared { (2, 0) } else { (3, 0) });
+    }
+    if stem.ends_with(&format!("-{}", x.n)) {
+        return Some((2, 0));
+    }
+    None
+}
+
+fn capture_overlay_rank(
+    ctx: &BuildCache,
+    dir: &Path,
+    x: &CaptureIdx,
+    board: &Path,
+    locales: &[String],
+) -> Option<(u8, u8)> {
+    match capture_match_rank(ctx, dir, x, board, locales) {
+        Some((3, _)) | None => None,
+        rank => rank,
+    }
 }
 
 fn capture_matches(
@@ -3958,17 +4120,14 @@ fn capture_matches(
     board: &Path,
     locales: &[String],
 ) -> Vec<CaptureIdx> {
-    let key = logical_key(ctx, dir, board, locales).to_lowercase();
-    let stem = key.rsplit('/').next().unwrap_or(&key);
-    idx.iter()
-        .filter(|x| {
-            !x.n.is_empty()
-                && (x.n == stem
-                    || x.n.ends_with(&format!("-{stem}"))
-                    || stem.ends_with(&format!("-{}", x.n)))
+    let mut out: Vec<_> = idx
+        .iter()
+        .filter_map(|x| {
+            capture_match_rank(ctx, dir, x, board, locales).map(|rank| (rank, x.clone()))
         })
-        .cloned()
-        .collect()
+        .collect();
+    out.sort_by_key(|(rank, _)| *rank);
+    out.into_iter().map(|(_, x)| x).collect()
 }
 
 fn beside_index(ctx: &BuildCache, s: &Spec, dir: &Path) -> HashMap<String, Vec<(PathBuf, String)>> {
@@ -4293,10 +4452,18 @@ fn render_section_rows(
                 .unwrap_or_default();
             let capture_locale = |x: &CaptureIdx| x.loc.clone().unwrap_or_else(|| dflt.clone());
             let mut overlays = HashMap::<String, PathBuf>::new();
-            for x in &caps {
-                overlays
-                    .entry(capture_locale(x))
-                    .or_insert_with(|| x.f.clone());
+            for b in &sorted {
+                let mut ranked: Vec<_> = caps
+                    .iter()
+                    .filter(|x| capture_locale(x) == b.locale)
+                    .filter_map(|x| {
+                        capture_overlay_rank(ctx, dir, x, &b.file, &locales).map(|rank| (rank, x))
+                    })
+                    .collect();
+                ranked.sort_by_key(|(rank, _)| *rank);
+                if let Some((_, x)) = ranked.first() {
+                    overlays.insert(b.locale.clone(), x.f.clone());
+                }
             }
             let overlay_files: HashSet<PathBuf> = sorted
                 .iter()
@@ -6425,6 +6592,142 @@ parts:
         let (language, board) = probe("no-results", &no);
         assert!(language.is_none());
         assert_eq!(board, "no-results");
+    }
+
+    #[test]
+    fn language_folders_above_the_yaml_count_without_crossing_languages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        let root = project.join("product/appbook");
+        html_board(&root.join("boards/home.html"));
+        write(&project.join("design/de/home-390.jpg"), "de");
+        let spec: Spec = serde_norway::from_str(
+            "market:\n  locales: [en, de]\nparts:\n  mobile:\n    shots: ../../design\n    sections:\n      - section: Main\n        boards: boards/*.html\n",
+        )
+        .unwrap();
+        let ctx = BuildCache::new();
+        let names = Names::new(&ctx, &spec, &root);
+        let files = scan_files(&root, Some(&Value::String("../../design".into())), true);
+        assert_eq!(files.len(), 1);
+        let caps = Captures::new(&ctx, files.clone(), &names);
+        assert_eq!(caps.of(&ctx, &root.join("boards/home.html"), 390), None);
+
+        write(&project.join("design/en/home-390.jpg"), "en");
+        let files = scan_files(&root, Some(&Value::String("../../design".into())), true);
+        let caps = Captures::new(&ctx, files, &names);
+        let english = root.join("../../design/en/home-390.jpg");
+        assert_eq!(
+            caps.of(&ctx, &root.join("boards/home.html"), 390),
+            Some(english.as_path())
+        );
+        assert_eq!(
+            logical_key(
+                &ctx,
+                &root,
+                &project.join("design/de/home-390.jpg"),
+                &["en".into(), "de".into()]
+            ),
+            "../../design/home-390"
+        );
+
+        write(&project.join("site/en/index-1280.jpg"), "en");
+        write(&project.join("site/de/index-1280.jpg"), "de");
+        let landing: Spec = serde_norway::from_str(
+            "market:\n  locales: [en, de]\nparts:\n  landing:\n    shots: ../../site/*/*.jpg\n",
+        )
+        .unwrap();
+        let d = design_book_with_cache(&landing, &root, &BuildCache::new());
+        assert_eq!(d.matches("data-key=\"../../site/index#1280\"").count(), 2);
+        assert!(!d.contains("data-key=\"../../site/en/index#1280\""));
+        assert!(!d.contains("data-key=\"../../site/de/index#1280\""));
+    }
+
+    #[test]
+    fn an_exact_now_capture_overlay_wins_over_an_undeclared_loose_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        html_board(&root.join("boards/home.html"));
+        write(&root.join("now/home-390.jpg"), "exact");
+        write(&root.join("now/fr-home-390.jpg"), "loose");
+        let spec: Spec = serde_norway::from_str(
+            "market:\n  locales: [en, de]\nparts:\n  mobile:\n    now: now\n    sections:\n      - section: Main\n        boards: boards/*.html\n",
+        )
+        .unwrap();
+        let d = design_book_with_cache(&spec, root, &BuildCache::new());
+        let start = d.find("<a class=\"cap\" href=\"").expect("an overlay");
+        let tag = &d[start..start + 180];
+        assert!(tag.contains("/home-390.jpg"), "{tag}");
+        assert!(!tag.contains("fr-home-390.jpg"), "{tag}");
+        assert!(d.contains("fr-home-390.jpg"));
+    }
+
+    #[test]
+    fn exact_capture_names_and_extensions_rank_before_rebuilt_spellings() {
+        let build_caps = |root: &Path, source: &str| {
+            let spec: Spec = serde_norway::from_str(source).unwrap();
+            let ctx = BuildCache::new();
+            let names = Names::new(&ctx, &spec, root);
+            let files = scan_files(root, Some(&Value::String("shots".into())), true);
+            let caps = Captures::new(&ctx, files, &names);
+            (ctx, caps)
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        html_board(&root.join("boards/home.html"));
+        write(&root.join("shots/home-390.png"), "png");
+        write(&root.join("shots/home-390.webp"), "webp");
+        write(&root.join("shots/home-390.jpg"), "jpg");
+        let (ctx, caps) = build_caps(
+            root,
+            "parts:\n  mobile:\n    shots: shots\n    sections:\n      - section: Main\n        boards: boards/*.html\n",
+        );
+        let jpg = root.join("shots/home-390.jpg");
+        assert_eq!(
+            caps.of(&ctx, &root.join("boards/home.html"), 390),
+            Some(jpg.as_path())
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        html_board(&root.join("boards/home.html"));
+        html_board(&root.join("boards/home-de.html"));
+        write(&root.join("shots/de-home-390.jpg"), "legacy");
+        write(&root.join("shots/home-de-390.jpg"), "exact");
+        let (ctx, caps) = build_caps(
+            root,
+            "market:\n  locales: [en, de]\nparts:\n  mobile:\n    shots: shots\n    sections:\n      - section: Main\n        boards: boards/*.html\n",
+        );
+        let exact = root.join("shots/home-de-390.jpg");
+        assert_eq!(
+            caps.of(&ctx, &root.join("boards/home-de.html"), 390),
+            Some(exact.as_path())
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        html_board(&root.join("boards/home.html"));
+        html_board(&root.join("boards/home-de.html"));
+        write(&root.join("shots/de/home-390.jpg"), "logical");
+        write(&root.join("shots/de/home-de-390.jpg"), "exact");
+        let (ctx, caps) = build_caps(
+            root,
+            "market:\n  locales: [en, de]\nparts:\n  mobile:\n    shots: shots\n    sections:\n      - section: Main\n        boards: boards/*.html\n",
+        );
+        let exact = root.join("shots/de/home-de-390.jpg");
+        assert_eq!(
+            caps.of(&ctx, &root.join("boards/home-de.html"), 390),
+            Some(exact.as_path())
+        );
+
+        write(&root.join("shots/a/plain-390.jpg"), "a");
+        write(&root.join("shots/b/plain-390.jpg"), "b");
+        html_board(&root.join("boards/plain.html"));
+        let (ctx, caps) = build_caps(
+            root,
+            "market:\n  locales: [en, de]\nparts:\n  mobile:\n    shots: shots\n    sections:\n      - section: Main\n        boards: boards/*.html\n",
+        );
+        assert_eq!(caps.of(&ctx, &root.join("boards/plain.html"), 390), None);
     }
 
     #[test]
