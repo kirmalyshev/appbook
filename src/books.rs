@@ -4049,8 +4049,8 @@ fn capture_probe_detail(
     }
 }
 
-/// A board capture's exact board name wins; the legacy prefix reads as a locale only when it
-/// leaves the name of a real board and does not take one itself.
+/// `shots:` only: a board capture's exact board name wins; the legacy prefix reads as a locale
+/// only when it leaves the name of a real board and does not take one itself.
 fn capture_probe_for_boards(file: &Path, names: &Names) -> (PathBuf, String) {
     let found = capture_probe_for_boards_detail(file, names);
     (found.probe, found.name)
@@ -4170,6 +4170,9 @@ fn capture_match(x: &CaptureIdx, board: &BoardCaptureKey) -> Option<((u8, u8), O
     if ends_with_hyphen_part(&board.stem, &x.name) {
         return Some(((2, 0), x.loc.clone()));
     }
+    if x.stem != x.name && ends_with_hyphen_part(&board.stem, &x.stem) {
+        return Some(((2, 0), x.loc.clone()));
+    }
     if let Some((locale, _)) = x
         .prefixes
         .iter()
@@ -4177,8 +4180,8 @@ fn capture_match(x: &CaptureIdx, board: &BoardCaptureKey) -> Option<((u8, u8), O
     {
         return Some(((2, 1), Some(locale.clone())));
     }
-    if ends_with_hyphen_part(&x.name, &board.stem) {
-        let beginning = norm_locale(&x.name[..x.name.len() - board.stem.len() - 1]);
+    if ends_with_hyphen_part(&x.stem, &board.stem) {
+        let beginning = norm_locale(&x.stem[..x.stem.len() - board.stem.len() - 1]);
         let beginning = beginning.split('-').next().unwrap_or_default();
         if let Some((_, locale)) = board
             .spellings
@@ -4529,25 +4532,6 @@ fn render_section_rows(
     let capture_language =
         |language: &Option<String>| language.clone().unwrap_or_else(|| dflt.clone());
     let mut match_cache = Vec::<(BoardCaptureKey, Rc<Vec<CaptureMatch>>)>::new();
-    let mut best_overlay = HashMap::<PathBuf, (u8, u8)>::new();
-    for row in rows.values() {
-        for b in &row.boards {
-            let board_key = board_capture_key(ctx, dir, &b.file, &locales);
-            let matches = cached_capture_matches(&mut match_cache, now, board_key);
-            for x in matches.iter() {
-                if x.rank.0 < 3 && capture_language(&x.language) == b.locale {
-                    best_overlay
-                        .entry(x.capture.f.clone())
-                        .and_modify(|best| {
-                            if x.rank < *best {
-                                *best = x.rank;
-                            }
-                        })
-                        .or_insert(x.rank);
-                }
-            }
-        }
-    }
     entries
         .into_iter()
         .map(|(key, row)| {
@@ -4579,11 +4563,7 @@ fn render_section_rows(
             for (b, matches) in &matched {
                 let mut ranked: Vec<_> = matches
                     .iter()
-                    .filter(|x| {
-                        x.rank.0 < 3
-                            && capture_locale(x) == b.locale
-                            && best_overlay.get(&x.capture.f) == Some(&x.rank)
-                    })
+                    .filter(|x| x.rank.0 < 3 && capture_locale(x) == b.locale)
                     .map(|x| (x.rank, &x.capture))
                     .collect();
                 ranked.sort_by_key(|(rank, _)| *rank);
@@ -4636,12 +4616,10 @@ fn render_section_rows(
                     over.as_deref(),
                 ));
                 if bi == 0 {
-                    for x in caps.iter().filter(|x| {
-                        !overlay_files.contains(&x.capture.f)
-                            && best_overlay
-                                .get(&x.capture.f)
-                                .is_none_or(|best| x.rank <= *best)
-                    }) {
+                    for x in caps
+                        .iter()
+                        .filter(|x| !overlay_files.contains(&x.capture.f))
+                    {
                         let loc = capture_locale(x);
                         fs.push_str(&shot_fig(
                             ctx,
@@ -5169,7 +5147,9 @@ fn web_map_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, web: &Mappin
                             target_match_key
                                 .as_ref()
                                 .and_then(|key| capture_match(x, key))
-                                .and_then(|(_, language)| language)
+                                .and_then(|(rank, language)| {
+                                    (rank == (1, 1)).then_some(language).flatten()
+                                })
                                 .or_else(|| x.loc.clone())
                                 .unwrap_or_else(|| dflt.clone())
                         };
@@ -6571,6 +6551,35 @@ mod tests {
                 board: "app-home.html",
                 expected: Some(((2, 1), Some("de"))),
             },
+            // Suffixed captures use the stem in tail ranks.
+            Case {
+                locales: &["en", "de"],
+                boards: &["01-home.html", "01-home-de.html"],
+                capture: "home-de-390.jpg",
+                board: "01-home-de.html",
+                expected: Some(((2, 0), Some("de"))),
+            },
+            Case {
+                locales: &["en", "de"],
+                boards: &["01-home.html", "de/01-home.html"],
+                capture: "home-de-390.jpg",
+                board: "de/01-home.html",
+                expected: Some(((2, 0), Some("de"))),
+            },
+            Case {
+                locales: &["en", "de"],
+                boards: &["home.html", "de/home.html"],
+                capture: "de-new-home-de-390.jpg",
+                board: "de/home.html",
+                expected: Some(((3, 0), Some("de"))),
+            },
+            Case {
+                locales: &["en", "de"],
+                boards: &["home.html", "de/home.html"],
+                capture: "new-home-de-390.jpg",
+                board: "de/home.html",
+                expected: Some(((4, 0), Some("de"))),
+            },
             // Loose capture tails, including normalised underscore spellings.
             Case {
                 locales: &["en", "de"],
@@ -7353,6 +7362,36 @@ parts:
     }
 
     #[test]
+    fn a_named_web_map_file_keeps_its_own_language_when_the_target_fit_is_loose() {
+        for (target, capture) in [
+            ("search-results.html", "no-results-390.jpg"),
+            ("search.html", "no-results-search-390.jpg"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            html_board(&root.join("boards").join(target));
+            write(&root.join("now").join(capture), "capture");
+            write(
+                &root.join("map.json"),
+                &format!(
+                    r#"[{{"now":"{capture}","target":"boards/{target}","screen":"home","state":"exact","width":390}}]"#
+                ),
+            );
+            let spec: Spec = serde_norway::from_str(
+                "market:\n  locales: [en, no]\nparts:\n  web:\n    map: map.json\n    base: .\n    now: now\n    sections:\n      - section: Home\n        screens: [home]\n",
+            )
+            .unwrap();
+            let d = design_book_with_cache(&spec, root, &BuildCache::new());
+            let overlay = format!("class=\"cap\" href=\"../now/{capture}\"");
+            assert_eq!(
+                d.matches(overlay.as_str()).count(),
+                1,
+                "{capture} did not overlay boards/{target}"
+            );
+        }
+    }
+
+    #[test]
     fn a_prefixed_shot_belongs_to_the_exact_language_variant_not_an_unrelated_tail() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -7403,7 +7442,7 @@ parts:
                 .count(),
             1
         );
-        assert!(!d.contains("boards/switch-de-home#capture-"));
+        assert!(d.contains("boards/switch-de-home#capture-"));
     }
 
     #[test]
@@ -7488,6 +7527,25 @@ parts:
             d.matches("class=\"cap\" href=\"../now/de-home-390.jpg\"")
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn a_now_capture_overlays_every_rendered_board_it_fits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        html_board(&root.join("boards/home.html"));
+        html_board(&root.join("boards/01-home.html"));
+        write(&root.join("now/home-390.jpg"), "capture");
+        let spec: Spec = serde_norway::from_str(
+            "parts:\n  mobile:\n    now: now\n    sections:\n      - section: Main\n        boards: boards/*.html\n",
+        )
+        .unwrap();
+        let d = design_book_with_cache(&spec, root, &BuildCache::new());
+        assert_eq!(
+            d.matches("class=\"cap\" href=\"../now/home-390.jpg\"")
+                .count(),
+            2
         );
     }
 
