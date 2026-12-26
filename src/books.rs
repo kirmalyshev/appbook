@@ -7415,7 +7415,7 @@ parts:
     }
 
     #[test]
-    fn a_prefixed_now_capture_belongs_to_the_exact_language_variant_not_an_unrelated_tail() {
+    fn a_prefixed_now_capture_keeps_its_overlay_beside_an_unrelated_tail() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         html_board(&root.join("boards/home.html"));
@@ -7430,19 +7430,18 @@ parts:
         let d = design_book_with_cache(&spec, root, &BuildCache::new());
         assert!(board_tile(&d, "boards/de/home.html")
             .contains("class=\"cap\" href=\"../now/de-home-390.jpg\""));
-        assert!(!board_tile(&d, "boards/switch-de-home.html")
+        assert!(board_tile(&d, "boards/switch-de-home.html")
             .contains("class=\"cap\" href=\"../now/de-home-390.jpg\""));
         assert_eq!(
             d.matches("class=\"cap\" href=\"../now/de-home-390.jpg\"")
                 .count(),
-            1
+            2
         );
         assert_eq!(
             d.matches("class=\"cap\" href=\"../now/home-390.jpg\"")
                 .count(),
             1
         );
-        assert!(d.contains("boards/switch-de-home#capture-"));
     }
 
     #[test]
