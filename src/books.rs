@@ -4066,11 +4066,10 @@ fn capture_probe_detail(
     }
     let prefixed: Vec<_> = spellings
         .iter()
-        .filter_map(|(raw, locale)| {
-            starts_with_norm_locale_prefix(language_stem, raw).then(|| {
-                let rest = language_stem[raw.len() + 1..].to_string();
-                (raw.clone(), locale.clone(), rest)
-            })
+        .filter(|&(raw, _)| starts_with_norm_locale_prefix(language_stem, raw))
+        .map(|(raw, locale)| {
+            let rest = language_stem[raw.len() + 1..].to_string();
+            (raw.clone(), locale.clone(), rest)
         })
         .collect();
     if let Some((raw, _, rest)) = prefixed
