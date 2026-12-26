@@ -4062,6 +4062,7 @@ fn capture_index(
         .collect()
 }
 
+#[derive(PartialEq)]
 struct BoardCaptureKey {
     stem: String,
     stripped: String,
@@ -4451,13 +4452,21 @@ fn render_section_rows(
             let mut fs = String::new();
             let mut sorted = row.boards.clone();
             sorted.sort_by(|a, b| a.locale.cmp(&b.locale));
-            let matched: Vec<_> = sorted
-                .iter()
-                .map(|b| {
-                    let board_key = board_capture_key(ctx, dir, &b.file, &locales);
-                    (b, capture_matches(now, &board_key))
-                })
-                .collect();
+            let mut match_cache = Vec::<(BoardCaptureKey, Rc<Vec<CaptureMatch>>)>::new();
+            let mut matched = Vec::new();
+            for b in &sorted {
+                let board_key = board_capture_key(ctx, dir, &b.file, &locales);
+                let matches = if let Some((_, matches)) =
+                    match_cache.iter().find(|(key, _)| key == &board_key)
+                {
+                    matches.clone()
+                } else {
+                    let matches = Rc::new(capture_matches(now, &board_key));
+                    match_cache.push((board_key, matches.clone()));
+                    matches
+                };
+                matched.push((b, matches));
+            }
             let caps = matched
                 .first()
                 .map(|(_, matches)| matches.as_slice())
