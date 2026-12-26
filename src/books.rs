@@ -4996,14 +4996,21 @@ fn web_map_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, web: &Mappin
         &names,
     ));
     let now_files = ctx.scan_files(dir, web.get(yaml_key("now")), true);
-    let mut now_by_name: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    let locales: Vec<String> = string_list(get(s, "market.locales"));
+    let dflt = first_locale(s);
+    let mut now_by_name: HashMap<String, Vec<(PathBuf, String)>> = HashMap::new();
     for f in &now_files {
         let name = f
             .file_name()
             .and_then(|x| x.to_str())
             .unwrap_or_default()
             .to_lowercase();
-        now_by_name.entry(name).or_default().push(f.clone());
+        let locale = capture_language_for_boards(ctx, dir, f, &locales, &names)
+            .unwrap_or_else(|| dflt.clone());
+        now_by_name
+            .entry(name)
+            .or_default()
+            .push((f.clone(), locale));
     }
     let configured: Vec<Mapping> = web
         .get(yaml_key("sections"))
@@ -5053,8 +5060,6 @@ fn web_map_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, web: &Mappin
         sections.push(m);
     }
     let beside = ctx.beside(s, dir);
-    let locales: Vec<String> = string_list(get(s, "market.locales"));
-    let dflt = first_locale(s);
     let body = sections
         .iter()
         .map(|sc| {
@@ -5093,15 +5098,11 @@ fn web_map_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, web: &Mappin
                     } else {
                         let name = now.rsplit('/').next().unwrap_or(now).to_lowercase();
                         let jpg = name.replace(".png", ".jpg");
-                        let empty: &[PathBuf] = &[];
+                        let empty: &[(PathBuf, String)] = &[];
                         let exact = now_by_name.get(&name).map(Vec::as_slice).unwrap_or(empty);
                         let jpg_form = now_by_name.get(&jpg).map(Vec::as_slice).unwrap_or(empty);
                         if target_exists {
-                            let matching_language = |f: &&PathBuf| {
-                                capture_language_for_boards(ctx, dir, f, &locales, &names)
-                                    .unwrap_or_else(|| dflt.clone())
-                                    == target_locale
-                            };
+                            let matching_language = |f: &&(PathBuf, String)| f.1 == target_locale;
                             exact
                                 .iter()
                                 .find(|f| matching_language(f))
@@ -5113,8 +5114,9 @@ fn web_map_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, web: &Mappin
                     };
                     let nf_locale = nf
                         .as_ref()
-                        .and_then(|f| capture_language_for_boards(ctx, dir, f, &locales, &names))
+                        .map(|x| x.1.clone())
                         .unwrap_or_else(|| dflt.clone());
+                    let nf = nf.as_ref().map(|x| x.0.clone());
                     let own_now = if target_exists && nf_locale == target_locale {
                         nf.as_deref()
                     } else {
