@@ -4180,8 +4180,11 @@ fn capture_match(x: &CaptureIdx, board: &BoardCaptureKey) -> Option<((u8, u8), O
     {
         return Some(((2, 1), Some(locale.clone())));
     }
-    if ends_with_hyphen_part(&x.stem, &board.stem) {
-        let beginning = norm_locale(&x.stem[..x.stem.len() - board.stem.len() - 1]);
+    let loose = |name: &str| {
+        if !ends_with_hyphen_part(name, &board.stem) {
+            return None;
+        }
+        let beginning = norm_locale(&name[..name.len() - board.stem.len() - 1]);
         let beginning = beginning.split('-').next().unwrap_or_default();
         if let Some((_, locale)) = board
             .spellings
@@ -4190,9 +4193,34 @@ fn capture_match(x: &CaptureIdx, board: &BoardCaptureKey) -> Option<((u8, u8), O
         {
             return Some(((3, 0), x.loc.clone().or_else(|| Some(locale.clone()))));
         }
-        return Some(((4, 0), x.loc.clone()));
+        Some(((4, 0), x.loc.clone()))
+    };
+    if let Some(found) =
+        loose(&x.stem).or_else(|| (x.stem != x.name).then(|| loose(&x.name)).flatten())
+    {
+        return Some(found);
     }
     None
+}
+
+fn named_file_fits(x: &CaptureIdx, target_key: &BoardCaptureKey, target_locale: &str) -> bool {
+    let dflt = target_key
+        .spellings
+        .first()
+        .map(|(_, locale)| locale.as_str())
+        .unwrap_or("en");
+    if let Some(locale) = &x.loc {
+        return locale == target_locale;
+    }
+    if let Some((rank, language)) = capture_match(x, target_key) {
+        if rank == (1, 1) {
+            return language.as_deref() == Some(target_locale);
+        }
+        if rank == (2, 1) || rank == (3, 0) {
+            return language.as_deref() == Some(target_locale) || target_locale == dflt;
+        }
+    }
+    target_locale == dflt
 }
 
 struct CaptureMatch {
@@ -5143,25 +5171,22 @@ fn web_map_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, web: &Mappin
                             .as_ref()
                             .filter(|_| target_exists)
                             .map(|t| board_capture_key(ctx, dir, t, &locales));
-                        let language_of = |x: &CaptureIdx| {
+                        let fits = |x: &CaptureIdx| {
                             target_match_key
                                 .as_ref()
-                                .and_then(|key| capture_match(x, key))
-                                .and_then(|(rank, language)| {
-                                    (rank == (1, 1)).then_some(language).flatten()
-                                })
-                                .or_else(|| x.loc.clone())
-                                .unwrap_or_else(|| dflt.clone())
+                                .is_some_and(|key| named_file_fits(x, key, &target_locale))
                         };
-                        let pair = |x: &CaptureIdx| (x.f.clone(), language_of(x));
                         if target_exists {
                             exact
                                 .iter()
-                                .find(|x| language_of(x) == target_locale)
-                                .or_else(|| jpg_form.iter().find(|x| language_of(x) == target_locale))
-                                .map(pair)
+                                .find(|x| fits(x))
+                                .or_else(|| jpg_form.iter().find(|x| fits(x)))
+                                .map(|x| (x.f.clone(), target_locale.clone()))
                         } else {
-                            exact.first().or_else(|| jpg_form.first()).map(pair)
+                            let language_of = |x: &CaptureIdx| {
+                                x.loc.clone().unwrap_or_else(|| dflt.clone())
+                            };
+                            exact.first().or_else(|| jpg_form.first()).map(|x| (x.f.clone(), language_of(x)))
                         }
                     };
                     let nf_locale = nf
@@ -6580,6 +6605,13 @@ mod tests {
                 board: "de/home.html",
                 expected: Some(((4, 0), Some("de"))),
             },
+            Case {
+                locales: &["en", "no"],
+                boards: &["no.html"],
+                capture: "say-no-390.jpg",
+                board: "no.html",
+                expected: Some(((4, 0), Some("no"))),
+            },
             // Loose capture tails, including normalised underscore spellings.
             Case {
                 locales: &["en", "de"],
@@ -7357,6 +7389,38 @@ parts:
                 d.matches(overlay.as_str()).count(),
                 1,
                 "{capture} did not overlay boards/{target}"
+            );
+        }
+    }
+
+    #[test]
+    fn web_map_named_files_keep_their_target_language_beside_the_default_row() {
+        for (german_target, english_target, capture) in [
+            ("de/01-home.html", "01-home.html", "de-home-390.jpg"),
+            ("01-home-de.html", "01-home.html", "de-home-390.jpg"),
+            ("de/home.html", "home.html", "de-new-home-390.jpg"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            html_board(&root.join("boards").join(german_target));
+            html_board(&root.join("boards").join(english_target));
+            write(&root.join("now").join(capture), "capture");
+            write(
+                &root.join("map.json"),
+                &format!(
+                    r#"[{{"now":"{capture}","target":"boards/{english_target}","screen":"home","state":"english","width":390}},{{"now":"{capture}","target":"boards/{german_target}","screen":"home","state":"german","width":390}}]"#
+                ),
+            );
+            let spec: Spec = serde_norway::from_str(
+                "market:\n  locales: [en, de]\nparts:\n  web:\n    map: map.json\n    base: .\n    now: now\n    sections:\n      - section: Home\n        screens: [home]\n",
+            )
+            .unwrap();
+            let d = design_book_with_cache(&spec, root, &BuildCache::new());
+            let overlay = format!("class=\"cap\" href=\"../now/{capture}\"");
+            assert_eq!(
+                d.matches(overlay.as_str()).count(),
+                2,
+                "{capture} did not overlay both boards for {german_target}"
             );
         }
     }
