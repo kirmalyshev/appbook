@@ -7,7 +7,7 @@ use regex::Regex;
 use serde_norway::{Mapping, Value};
 use sha2::{Digest, Sha256};
 use std::borrow::{Borrow, Cow};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -338,7 +338,7 @@ struct BuildCache {
     is_file_cache: RefCell<HashMap<ExactPath, bool>>,
     file_mtime_cache: RefCell<HashMap<ExactPath, u128>>,
     board_sources_cache: RefCell<HashMap<ExactPath, PathList>>,
-    capture_age_cache: RefCell<HashMap<(ExactPath, ExactPath), Option<CaptureAge>>>,
+    stale_marks: Cell<usize>,
     names_cache: RefCell<Option<Rc<Names>>>,
     beside_cache: RefCell<Option<Rc<BesideMap>>>,
     stats: RefCell<BuildStats>,
@@ -363,7 +363,7 @@ impl BuildCache {
             is_file_cache: RefCell::new(HashMap::new()),
             file_mtime_cache: RefCell::new(HashMap::new()),
             board_sources_cache: RefCell::new(HashMap::new()),
-            capture_age_cache: RefCell::new(HashMap::new()),
+            stale_marks: Cell::new(0),
             names_cache: RefCell::new(None),
             beside_cache: RefCell::new(None),
             stats: RefCell::new(BuildStats::default()),
@@ -421,39 +421,28 @@ impl BuildCache {
     }
 
     fn capture_age(&self, board: &Path, capture: &Path) -> Option<CaptureAge> {
-        let key = (ExactPath::from_path(board), ExactPath::from_path(capture));
-        if self.remember {
-            if let Some(hit) = self.capture_age_cache.borrow().get(&key) {
-                return *hit;
-            }
-        }
         let capture_ms = self.file_mtime_ms(capture);
-        let age = if capture_ms == 0 {
-            None
-        } else {
-            let board_ms = self
-                .board_source_files(board)
-                .iter()
-                .map(|f| self.file_mtime_ms(f))
-                .max()
-                .unwrap_or(0);
-            capture_is_older(board_ms, capture_ms).then_some(CaptureAge {
-                board_ms,
-                capture_ms,
-            })
-        };
-        if self.remember {
-            self.capture_age_cache.borrow_mut().insert(key, age);
+        if capture_ms == 0 {
+            return None;
         }
-        age
+        let board_ms = self
+            .board_source_files(board)
+            .iter()
+            .map(|f| self.file_mtime_ms(f))
+            .max()
+            .unwrap_or(0);
+        capture_is_older(board_ms, capture_ms).then_some(CaptureAge {
+            board_ms,
+            capture_ms,
+        })
+    }
+
+    fn note_stale_mark(&self) {
+        self.stale_marks.set(self.stale_marks.get() + 1);
     }
 
     fn stale_count(&self) -> usize {
-        self.capture_age_cache
-            .borrow()
-            .values()
-            .filter(|x| x.is_some())
-            .count()
+        self.stale_marks.get()
     }
 
     fn canonicalish_dir(&self, path: &Path) -> (PathBuf, bool) {
@@ -4123,7 +4112,10 @@ fn frame_fig(
         caption.map(e).unwrap_or_else(|| name.clone())
     };
     let older = if overlay.is_none() {
-        ctx.capture_age(file, &rf).map(older_than_board_mark)
+        ctx.capture_age(file, &rf).map(|age| {
+            ctx.note_stale_mark();
+            older_than_board_mark(age)
+        })
     } else {
         None
     }
