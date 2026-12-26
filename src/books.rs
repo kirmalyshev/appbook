@@ -3655,7 +3655,7 @@ impl Captures {
     fn new(ctx: &BuildCache, files: Vec<PathBuf>, names: &Rc<Names>) -> Self {
         let mut by_name = CaptureMap::new();
         for f in files {
-            let (probe, logical) = capture_probe_for_boards(&f, &names.locales, &**names);
+            let (probe, logical) = capture_probe_for_boards(&f, &names.locales, names);
             let name = if let Some(w) = file_width(&f) {
                 format!("{logical}-{w}.jpg")
             } else {
@@ -3891,12 +3891,6 @@ fn capture_probe_rule(
     } else {
         (file.to_path_buf(), stripped)
     }
-}
-
-/// A capture in the shape the shared path-language rule reads: its legacy `<locale>-<board>`
-/// spelling becomes the canonical `<board>-<locale>` suffix for detection only.
-fn capture_probe(file: &Path, locales: &[String]) -> (PathBuf, String) {
-    capture_probe_rule(file, locales, |_, _| true)
 }
 
 /// A board capture's exact board name wins; the legacy prefix reads as a locale only when it
@@ -4205,15 +4199,15 @@ fn section_boards(
         };
         let now = if let Some(sc_now) = sc.get(yaml_key("now")) {
             let now_files = ctx.scan_files(dir, Some(sc_now), true);
-            Rc::new(capture_index(ctx, dir, &now_files, &locales, &**names))
+            Rc::new(capture_index(ctx, dir, &now_files, &locales, names))
         } else if !ctx.remember {
             let now_files = ctx.scan_files(dir, book.get(yaml_key("now")), true);
-            Rc::new(capture_index(ctx, dir, &now_files, &locales, &**names))
+            Rc::new(capture_index(ctx, dir, &now_files, &locales, names))
         } else {
             default_now
                 .get_or_insert_with(|| {
                     let now_files = ctx.scan_files(dir, book.get(yaml_key("now")), true);
-                    Rc::new(capture_index(ctx, dir, &now_files, &locales, &**names))
+                    Rc::new(capture_index(ctx, dir, &now_files, &locales, names))
                 })
                 .clone()
         };
@@ -4656,9 +4650,8 @@ fn landing_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, landing: &Ma
             .captures(f.file_name().and_then(|x| x.to_str()).unwrap_or_default())
             .and_then(|c| c.get(1).unwrap().as_str().parse::<u32>().ok())
             .unwrap_or(1280);
-        let (probe, _) = capture_probe(&f, &locales);
-        let locale = path_locale(ctx, dir, &probe, &locales).unwrap_or_else(|| dflt.clone());
-        let logical = capture_logical_key(ctx, dir, &probe, &locales);
+        let locale = path_locale(ctx, dir, &f, &locales).unwrap_or_else(|| dflt.clone());
+        let logical = capture_logical_key(ctx, dir, &f, &locales);
         let generated = logical.starts_with("book/shots/landing/");
         let label = if generated {
             logical
@@ -4852,7 +4845,7 @@ fn web_map_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, web: &Mappin
                             candidates
                                 .into_iter()
                                 .find(|f| {
-                                    capture_language_for_boards(ctx, dir, f, &locales, &*names)
+                                    capture_language_for_boards(ctx, dir, f, &locales, &names)
                                         .unwrap_or_else(|| dflt.clone())
                                         == target_locale
                                 })
@@ -4863,7 +4856,7 @@ fn web_map_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, web: &Mappin
                     };
                     let nf_locale = nf
                         .as_ref()
-                        .and_then(|f| capture_language_for_boards(ctx, dir, f, &locales, &*names))
+                        .and_then(|f| capture_language_for_boards(ctx, dir, f, &locales, &names))
                         .unwrap_or_else(|| dflt.clone());
                     let own_now = if target_exists && nf_locale == target_locale {
                         nf.as_deref()
@@ -6163,11 +6156,6 @@ parts:
 
     #[test]
     fn capture_names_may_use_suffix_or_legacy_prefix_without_crossing_languages() {
-        let zh = vec!["en".to_string(), "zh-Hans".to_string()];
-        assert_eq!(
-            capture_probe(Path::new("zh-hans-paywall-390.jpg"), &zh).1,
-            "paywall"
-        );
         for capture_name in ["paywall-de-390.jpg", "de-paywall-390.jpg"] {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path();
@@ -6319,14 +6307,16 @@ parts:
     }
 
     #[test]
-    fn landing_captures_use_the_same_legacy_locale_prefix_rule() {
+    fn landing_captures_use_suffix_and_folder_but_no_locale_prefix() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
+        write(&root.join("landing/works-1280.jpg"), "en");
+        write(&root.join("landing/it-works-1280.jpg"), "not italian");
         write(&root.join("landing/home-1280.jpg"), "en");
-        write(&root.join("landing/de-home-1280.jpg"), "de");
+        write(&root.join("landing/home-it-1280.jpg"), "it");
         let spec: Spec = serde_norway::from_str(
             "market:
-  locales: [en, de]
+  locales: [en, it]
 parts:
   landing:
     shots: landing/*.jpg
@@ -6334,8 +6324,10 @@ parts:
         )
         .unwrap();
         let d = design_book_with_cache(&spec, root, &BuildCache::new());
+        assert_eq!(d.matches("data-key=\"landing/works#1280\"").count(), 1);
+        assert_eq!(d.matches("data-key=\"landing/it-works#1280\"").count(), 1);
         assert_eq!(d.matches("data-key=\"landing/home#1280\"").count(), 2);
-        assert!(d.contains("data-l=\"de\" data-k=\"live\""));
+        assert_eq!(d.matches("data-l=\"it\" data-k=\"live\"").count(), 1);
     }
 
     #[test]
