@@ -2535,6 +2535,7 @@ mod tests {
         let root = tmp.path().join("site");
         fs::create_dir_all(&root).unwrap();
         let rel = "odd names/100% ä=.html";
+        fs::create_dir_all(root.join("odd names")).unwrap();
         fs::write(root.join(rel), "odd").unwrap();
         let server = SiteServer::start(&root).unwrap();
         let url = server.page_url(rel);
