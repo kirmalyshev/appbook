@@ -1,9 +1,9 @@
 use crate::books::{
     board_source_files, boards, book_dir, capture_error_path, capture_is_older, desktop_images,
-    file_mtime_ms, Board,
+    file_mtime_ms, site_landing_inventory, site_shot_path, Board, SiteInventory,
 };
 use crate::detect::HttpGet;
-use crate::spec::{get, http_url, opt_string, slug, string_list, Spec};
+use crate::spec::{get, http_url, slug, string_list, Spec};
 use base64::Engine;
 use serde_json::json;
 use std::collections::HashMap;
@@ -1836,156 +1836,16 @@ pub fn landing_captures(landing: &serde_norway::Mapping, out: &Path) -> Vec<Land
         .collect()
 }
 
-#[derive(Clone, Debug)]
-struct SitePage {
-    rel: String,
-    input_ms: u128,
-}
-
-#[derive(Default)]
-struct SiteInventory {
-    root: Option<PathBuf>,
-    pages: Vec<SitePage>,
-    problems: Vec<String>,
-}
-
-fn newest_non_html_in(dir: &Path) -> u128 {
-    let mut newest = 0;
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        if kind.is_dir() {
-            newest = newest.max(newest_non_html_in(&path));
-            continue;
-        }
-        if path
-            .extension()
-            .and_then(|x| x.to_str())
-            .map(|x| x.eq_ignore_ascii_case("html"))
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        let meta = if kind.is_symlink() {
-            fs::metadata(&path).ok()
-        } else {
-            entry.metadata().ok()
-        };
-        if meta.as_ref().is_some_and(|x| x.is_file()) {
-            newest = newest.max(file_mtime_ms(&path));
-        }
-    }
-    newest
-}
-
-fn slash_path(path: &Path) -> String {
-    path.components()
-        .map(|x| x.as_os_str().to_string_lossy().to_string())
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
-fn site_shot_stem(rel: &str) -> String {
-    if let Some(prefix) = rel.strip_suffix("/index.html") {
-        prefix.trim_matches('/').to_string()
-    } else {
-        rel.to_string()
-    }
-}
-
-fn site_landing_inventory(landing: &serde_norway::Mapping, dir: &Path) -> SiteInventory {
-    let mut out = SiteInventory::default();
-    let Some(raw) = opt_string(landing.get(crate::spec::yaml_key("site"))) else {
-        return out;
-    };
-    if raw.trim().is_empty() {
-        out.problems
-            .push("parts.landing.site: folder not found: (empty)".into());
-        return out;
-    }
-    let root = dir.join(&raw);
-    if !root.is_dir() {
-        out.problems
-            .push(format!("parts.landing.site: folder not found: {raw}"));
-        return out;
-    }
-    let Ok(root) = fs::canonicalize(&root) else {
-        out.problems
-            .push(format!("parts.landing.site: folder cannot be read: {raw}"));
-        return out;
-    };
-    let pages_value = landing.get(crate::spec::yaml_key("pages"));
-    let requested = string_list(pages_value);
-    let patterns = if !pages_value.is_some_and(|x| !x.is_null()) {
-        vec!["*.html".to_string(), "**/*.html".to_string()]
-    } else {
-        requested
-    };
-    let shared_ms = newest_non_html_in(&root);
-    for pattern in patterns {
-        let pattern = pattern.trim();
-        if pattern.is_empty() {
-            continue;
-        }
-        let escaped_root = glob::Pattern::escape(&root.to_string_lossy());
-        let glob_pattern = format!("{escaped_root}/{pattern}");
-        let matches = glob::glob(&glob_pattern)
-            .map(|xs| xs.flatten().collect::<Vec<_>>())
-            .unwrap_or_default();
-        for file in matches {
-            if !file.is_file()
-                || !file
-                    .extension()
-                    .and_then(|x| x.to_str())
-                    .map(|x| x.eq_ignore_ascii_case("html"))
-                    .unwrap_or(false)
-            {
-                continue;
-            }
-            let Ok(canonical) = fs::canonicalize(&file) else {
-                continue;
-            };
-            let Ok(rel_path) = canonical.strip_prefix(&root) else {
-                continue;
-            };
-            let rel = slash_path(rel_path);
-            if rel.is_empty() || out.pages.iter().any(|x| x.rel == rel) {
-                continue;
-            }
-            out.pages.push(SitePage {
-                input_ms: file_mtime_ms(&canonical).max(shared_ms),
-                rel,
-            });
-        }
-    }
-    out.pages.sort_by(|a, b| a.rel.cmp(&b.rel));
-    if out.pages.is_empty() {
-        out.problems
-            .push(format!("parts.landing.pages: no matching page in {raw}"));
-    }
-    out.root = Some(root);
-    out
-}
-
 fn site_captures(inventory: &SiteInventory, out: &Path) -> Vec<LandingCapture> {
     let mut captures = Vec::new();
     for page in &inventory.pages {
-        let stem = site_shot_stem(&page.rel);
         for (w, h) in [(390, 844), (1280, 800)] {
             captures.push(LandingCapture {
                 w,
                 h,
                 url: String::new(),
                 page: page.rel.clone(),
-                shot: out
-                    .join("shots")
-                    .join("site")
-                    .join(format!("{stem}-{w}.jpg")),
+                shot: site_shot_path(out, &page.rel, w),
                 competitor: None,
                 site_rel: Some(page.rel.clone()),
                 strict_input_ms: Some(page.input_ms),

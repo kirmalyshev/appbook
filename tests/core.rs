@@ -450,6 +450,14 @@ fn ids_and_part_answers_parse() {
         .and_then(|v| v.as_str()),
         Some("landing/*.jpg")
     );
+    assert_eq!(
+        appbook::spec::get(
+            &parse_part("parts.landing", "site=dist/client").unwrap(),
+            "site"
+        )
+        .and_then(|v| v.as_str()),
+        Some("dist/client")
+    );
     let desktop = parse_part(
         "parts.desktop",
         "Editor=desktop/editor.html; Settings=desktop/settings.html",

@@ -141,6 +141,7 @@ parts:
     STATES: states.html
   landing:
     shots: landing/*.jpg
+    site: landing-site
     assets: [assets/icon.svg, assets/favicon.png, assets/og.png]
   mobile:
     sections:

@@ -32,7 +32,7 @@ pub const QUESTIONS: &[Question] = &[
     Question { key: "direction.colours", ask: "Colours as hex, background first, accent last (e.g. #FFFFFF #171717 #404040)", kind: Some("colours") },
     Question { key: "direction.type", ask: "Typeface (e.g. Montserrat)", kind: None },
     Question { key: "direction.avoid", ask: "What to avoid (e.g. gradients; stock photos; gamification)", kind: Some("list") },
-    Question { key: "parts.landing", ask: "Landing part: a shots glob or landing URLs, separated by ; (- skips the part)", kind: None },
+    Question { key: "parts.landing", ask: "Landing part: a shots glob, site=<folder>, or landing URLs, separated by ; (- skips the part)", kind: None },
     Question { key: "parts.mobile", ask: "Mobile app part: sections as Section=board glob, separated by ; (- skips the part)", kind: None },
     Question { key: "parts.web", ask: "Web application part: sections as Section=board glob, or map=<web-map.json> (- skips the part)", kind: None },
     Question { key: "parts.desktop", ask: "Desktop app part: sections as Section=board or image glob/URL, separated by ; (- skips the part)", kind: None },
@@ -280,6 +280,12 @@ pub fn parse_part(key: &str, raw: &str) -> Option<Value> {
     }
     let part = key.split('.').nth(1)?;
     if part == "landing" {
+        if v.get(..5).is_some_and(|x| x.eq_ignore_ascii_case("site=")) {
+            let folder = v[5..].trim();
+            return (!folder.is_empty()).then(|| {
+                Value::Mapping(small_map(&[("site", Value::String(folder.to_string()))]))
+            });
+        }
         let urls: Vec<&str> = v
             .split([';', '\n'])
             .map(str::trim)
