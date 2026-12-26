@@ -955,6 +955,7 @@ fn jump_links_clear_only_hiding_filter_keep_hash_and_back() {
             &page,
             r#"(() => {
           const y = Math.min(700, document.documentElement.scrollHeight - innerHeight);
+          window.dispatchEvent(new WheelEvent("wheel"));
           scrollTo(0, y);
           return scrollY;
         })()"#,
@@ -1160,7 +1161,7 @@ fn jump_links_clear_only_hiding_filter_keep_hash_and_back() {
     let fresh = br.open_book(dir.path(), "design.html");
     assert_eq!(br.eval(&fresh, "location.hash"), json!(""));
     let start_y = br
-        .eval(&fresh, r#"(() => { scrollTo(0, 300); return scrollY; })()"#)
+        .eval(&fresh, r#"(() => { window.dispatchEvent(new WheelEvent("wheel")); scrollTo(0, 300); return scrollY; })()"#)
         .as_f64()
         .unwrap();
     let informed = br.eval(
@@ -1228,6 +1229,7 @@ fn jump_links_clear_only_hiding_filter_keep_hash_and_back() {
     let moved = br.eval(
         &fresh,
         r#"(() => {
+      window.dispatchEvent(new WheelEvent("wheel"));
       const before = scrollY;
       scrollTo(0, before + 150);
       return { before, after: scrollY };
@@ -1336,7 +1338,10 @@ fn back_inside_one_part_does_not_keep_scrolling_to_the_old_target() {
     let page = br.open_book(dir.path(), "design.html");
     br.set_viewport(&page, 1000, 700, false);
 
-    br.eval(&page, "scrollTo(0, 20); true");
+    br.eval(
+        &page,
+        r#"(() => { window.dispatchEvent(new WheelEvent("wheel")); scrollTo(0, 20); return true; })()"#,
+    );
     br.eval(
         &page,
         r##"(() => {
