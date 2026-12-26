@@ -232,6 +232,7 @@ fn interview_complete_asks_saves_and_rerun() {
             first[9].clone(),
             "Rival: Their prices you have seen (separate with ;)".to_string(),
             "Another competitor? Name (blank: no)".to_string(),
+            "App Store cards? none, or header=x.png; Rival search=y.png".to_string(),
         ]
     );
 }
