@@ -6163,20 +6163,22 @@ const DESIGN_SCRIPT: &str = r##"
   document.addEventListener("click", e => {
     const a = e.target.closest('a[href^="#"]');
     if (!a) return;
-    const raw = decodeTarget(a.hash.slice(1));
-    if (!raw || raw.includes("=")) return;
+    const coded = a.hash.slice(1);
+    if (!coded || coded.includes("=")) return;
+    const raw = decodeTarget(coded);
     e.preventDefault();
-    const y = scrollY; if (jump(raw, false)) writeHash(raw, true, y);
+    const y = scrollY; if (jump(raw, true)) writeHash(raw, true, y);
   });
   const fromHash = () => {
     const h = location.hash.slice(1);
     let target = null;
-    if (!h) { pick("loc", defLoc); pick("type", "all"); pick("part", document.querySelector('input[name="part"]:checked')?.value ?? "mobile"); }
+    if (!h) { pick("loc", defLoc); pick("type", "all"); pick("part", document.querySelector('input[name="part"][checked]')?.value ?? "mobile"); }
     else if (h.includes("=")) { const p = new URLSearchParams(h); p.forEach((v, n) => pick(n, v)); target = p.get("to"); }
     else target = decodeTarget(h);
     apply();
-    if (target && jump(target, true)) writeHash(target, false);
-    else if (!target && typeof history.state?.y === "number") scrollTo(0, history.state.y);
+    const y = typeof history.state?.y === "number" ? history.state.y : null;
+    if (target && y == null && jump(target, true)) writeHash(target, false);
+    else if (y != null) scrollTo(0, y);
   };
   document.querySelector(".fb").addEventListener("change", () => {
     apply();

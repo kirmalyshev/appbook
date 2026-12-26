@@ -657,6 +657,11 @@ fn jump_links_clear_only_hiding_filter_keep_hash_and_back() {
         dir.path().join("store-frames/de-DE/03-de-only.jpg"),
     )
     .unwrap();
+    fs::copy(
+        dir.path().join("boards/home.html"),
+        dir.path().join("boards/home-x=y.html"),
+    )
+    .unwrap();
     let s = load(&dir.path().join("appbook.yaml"));
     build(&s, dir.path());
     let mut br = Browser::launch();
@@ -955,6 +960,140 @@ fn jump_links_clear_only_hiding_filter_keep_hash_and_back() {
     assert_eq!(legacy_facts["part"], json!("mobile"));
     assert_eq!(legacy_facts["visible"], json!(true));
     assert_eq!(legacy_facts["to"], json!("m-home"));
+
+    let fresh = br.open_book(dir.path(), "design.html");
+    assert_eq!(br.eval(&fresh, "location.hash"), json!(""));
+    let start_y = br
+        .eval(&fresh, r#"(() => { scrollTo(0, 300); return scrollY; })()"#)
+        .as_f64()
+        .unwrap();
+    let informed = br.eval(
+        &fresh,
+        r#"(() => {
+      const a = document.querySelector(".pm .informed a");
+      if (!a) throw new Error("no informed link");
+      a.click();
+      return {
+        target: decodeURIComponent(a.hash.slice(1)),
+        part: document.querySelector('input[name="part"]:checked').value,
+      };
+    })()"#,
+    );
+    assert_eq!(informed["part"], json!("reference"));
+    let ref_target = informed["target"].as_str().unwrap().to_string();
+    br.eval(&fresh, "history.back(); true");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let back = br.eval(
+            &fresh,
+            r#"(() => ({
+          part: document.querySelector('input[name="part"]:checked')?.value,
+          hash: location.hash,
+          y: scrollY,
+        }))()"#,
+        );
+        if back["part"] == json!("mobile")
+            && back["hash"].as_str().unwrap_or("x").is_empty()
+            && (back["y"].as_f64().unwrap_or(-1000.0) - start_y).abs() <= 4.0
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Back from a fresh book did not restore the original part, hash and scroll: {back}"
+        );
+        sleep(Duration::from_millis(30));
+    }
+
+    br.eval(&fresh, "history.forward(); true");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let forward = br.eval(
+            &fresh,
+            &format!(
+                r#"(() => {{
+              const t = [...document.querySelectorAll("[data-key]")].find((a) => a.dataset.key === {ref_target:?});
+              return {{
+                part: document.querySelector('input[name="part"]:checked')?.value,
+                visible: t?.checkVisibility(),
+              }};
+            }})()"#
+            ),
+        );
+        if forward["part"] == json!("reference") && forward["visible"] == json!(true) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Forward did not reopen the reference target within 5s: {forward}"
+        );
+        sleep(Duration::from_millis(30));
+    }
+    let moved = br.eval(
+        &fresh,
+        r#"(() => {
+      const before = scrollY;
+      scrollTo(0, before + 150);
+      return { before, after: scrollY };
+    })()"#,
+    );
+    assert!(
+        moved["after"].as_f64().unwrap_or(0.0) - moved["before"].as_f64().unwrap_or(0.0) >= 100.0,
+        "reference page could not scroll on by 150: {moved}"
+    );
+    let stored_y = moved["after"].as_f64().unwrap();
+    br.eval(
+        &fresh,
+        &format!(
+            r#"(() => {{
+          const f = [...document.querySelectorAll("[data-key]")].find((a) => a.dataset.key === {ref_target:?} && a.checkVisibility());
+          const a = f && [...f.querySelectorAll(".usedin a")].find((x) => x.checkVisibility());
+          if (!a) throw new Error("no used-in link");
+          a.click();
+          return true;
+        }})()"#
+        ),
+    );
+    br.eval(&fresh, "history.back(); true");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let back = br.eval(
+            &fresh,
+            r#"(() => ({
+          part: document.querySelector('input[name="part"]:checked')?.value,
+          y: scrollY,
+          to: new URLSearchParams(location.hash.slice(1)).get("to"),
+        }))()"#,
+        );
+        if back["part"] == json!("reference")
+            && back["to"].as_str().is_some_and(|x| x == ref_target)
+            && (back["y"].as_f64().unwrap_or(-1000.0) - stored_y).abs() <= 4.0
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Back did not prefer the stored scroll place over the target: got {back}, want y {stored_y}"
+        );
+        sleep(Duration::from_millis(30));
+    }
+
+    br.eval(
+        &fresh,
+        r##"(() => { const a = document.createElement("a"); a.href = "#boards%2Fhome-x%3Dy"; a.textContent = "equals"; document.querySelector(".fb").after(a); a.click(); })()"##,
+    );
+    let equals = br.eval(
+        &fresh,
+        r#"(() => {
+      const t = [...document.querySelectorAll("[data-key]")].find((a) => a.dataset.key === "boards/home-x=y");
+      return {
+        part: document.querySelector('input[name="part"]:checked')?.value,
+        visible: t?.checkVisibility(),
+      };
+    })()"#,
+    );
+    assert_eq!(equals["part"], json!("mobile"));
+    assert_eq!(equals["visible"], json!(true));
 }
 
 #[test]
