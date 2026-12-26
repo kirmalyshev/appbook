@@ -3670,7 +3670,13 @@ struct CaptureEntry {
 }
 
 fn capture_name_rank(capture: &Path, board: &Path) -> usize {
-    usize::from(strip_width(capture) != norm_stem(board))
+    let capture = strip_width(capture);
+    let file_name = board
+        .file_name()
+        .and_then(|x| x.to_str())
+        .unwrap_or_default()
+        .to_lowercase();
+    usize::from(capture != norm_stem(board) && capture != file_name)
 }
 
 fn capture_extension_rank(file: &Path) -> usize {
@@ -6795,26 +6801,28 @@ parts:
             None
         );
 
-        let exact_case = |suffix_board: &str| {
+        let exact_case = |suffix_board: &str, capture_name: &str| {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path();
             html_board(&root.join(format!("boards/{suffix_board}")));
             html_board(&root.join("boards/de/home.html"));
-            write(&root.join("shots/home-de-390.jpg"), "capture");
+            write(&root.join(format!("shots/{capture_name}")), "capture");
             let spec: Spec = serde_norway::from_str(source).unwrap();
             let ctx = BuildCache::new();
             let names = Names::new(&ctx, &spec, root);
             let files = scan_files(root, Some(&Value::String("shots".into())), true);
             let caps = Captures::new(&ctx, files, &names);
-            let capture = root.join("shots/home-de-390.jpg");
+            let capture = root.join(format!("shots/{capture_name}"));
             assert_eq!(
                 caps.of(&ctx, &root.join(format!("boards/{suffix_board}")), 390),
                 Some(capture.as_path())
             );
             assert_eq!(caps.of(&ctx, &root.join("boards/de/home.html"), 390), None);
         };
-        exact_case("app/home-de.html");
-        exact_case("mobile/app/home-de.html");
+        for capture_name in ["home-de-390.jpg", "home-de.html-390.jpg"] {
+            exact_case("app/home-de.html", capture_name);
+            exact_case("mobile/app/home-de.html", capture_name);
+        }
     }
 
     #[test]
