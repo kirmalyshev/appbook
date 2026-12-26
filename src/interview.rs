@@ -104,10 +104,9 @@ fn split_card_key(key: &str) -> Option<(String, String)> {
     None
 }
 
-fn parse_store_cards_answer(
-    s: &Spec,
-    raw: &str,
-) -> Option<Vec<(Option<usize>, String, Option<String>)>> {
+type StoreCardAnswer = (Option<usize>, String, Option<String>);
+
+fn parse_store_cards_answer(s: &Spec, raw: &str) -> Option<Vec<StoreCardAnswer>> {
     let mut out = Vec::new();
     for item in raw
         .split([';', '\n'])
