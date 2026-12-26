@@ -4,7 +4,7 @@
 // with English fallback inside one logical tile. The CDP harness below is self-contained:
 // it launches appbook::thumbs::ensure_chromium with remote debugging and evaluates JS over a
 // websocket (tungstenite), reading DOM facts back as JSON (serde_json).
-use appbook::books::build;
+use appbook::books::{build, build_report, capture_is_older, Board};
 use appbook::spec::{countries, get, load, not_on_store, set, value_string, Spec};
 use serde_json::{json, Value as J};
 use serde_norway::Value;
@@ -15,7 +15,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tempfile::TempDir;
 use tungstenite::{connect, stream::MaybeTlsStream, Message, WebSocket};
 
@@ -646,6 +646,130 @@ fn design_parts_kinds_locales_tagged_figures_and_collapse() {
         facts["collapse"]
     );
     assert_eq!(facts["expanders"], json!(12));
+}
+
+fn set_mtime(path: &Path, secs: u64) {
+    let f = fs::OpenOptions::new().write(true).open(path).unwrap();
+    f.set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+        .unwrap();
+}
+
+fn figure_with_key<'a>(html: &'a str, key: &str) -> &'a str {
+    let marker = format!("data-key=\"{key}\"");
+    let at = html
+        .find(&marker)
+        .unwrap_or_else(|| panic!("no figure for {key}"));
+    let start = html[..at].rfind("<figure").unwrap_or(0);
+    let end = html[at..]
+        .find("</figure>")
+        .map(|x| at + x + "</figure>".len())
+        .unwrap_or(html.len());
+    &html[start..end]
+}
+
+#[test]
+fn freshness_marks_stale_board_captures_and_uses_the_shared_threshold() {
+    let _guard = test_lock();
+    let dir = mk();
+    let root = dir.path();
+    let yaml_path = root.join("appbook.yaml");
+    let original = fs::read_to_string(&yaml_path).unwrap();
+    let with_captures = original.replace(
+        "  mobile:
+    sections:",
+        "  mobile:
+    shots: custom/*.jpg
+    now: live/*.jpg
+    sections:",
+    );
+    assert_ne!(with_captures, original);
+    fs::write(&yaml_path, with_captures).unwrap();
+
+    let base = 1_700_000_000;
+    let shots = root.join("book/shots/boards");
+    fs::create_dir_all(&shots).unwrap();
+    fs::create_dir_all(root.join("custom")).unwrap();
+    fs::create_dir_all(root.join("live")).unwrap();
+    for file in [
+        shots.join("home-390.jpg"),
+        shots.join("onboarding-1-welcome-390.jpg"),
+        shots.join("home-fresh-390.jpg"),
+        root.join("custom/onboarding-2-goal-390.jpg"),
+        root.join("live/onboarding-1-welcome-390.jpg"),
+    ] {
+        fs::write(&file, "jpg").unwrap();
+        set_mtime(&file, base);
+    }
+    let fresh_board = root.join("boards/home-fresh.html");
+    let home_html = fs::read_to_string(root.join("boards/home.html")).unwrap();
+    fs::write(
+        &fresh_board,
+        home_html
+            .replace(r#"<link rel="stylesheet" href="board.css">"#, "")
+            .replace("<title>Today", "<title>Fresh"),
+    )
+    .unwrap();
+
+    set_mtime(root.join("boards/home.html").as_path(), base + 10);
+    set_mtime(root.join("boards/board.css").as_path(), base + 3_600);
+    set_mtime(
+        root.join("boards/onboarding-1-welcome.html").as_path(),
+        base + 3_600,
+    );
+    set_mtime(
+        root.join("boards/onboarding-2-goal.html").as_path(),
+        base + 3_600,
+    );
+    set_mtime(&fresh_board, base + 119);
+
+    let spec = load(&yaml_path);
+    let report = build_report(&spec, root);
+    let html = fs::read_to_string(report.out.join("design.html")).unwrap();
+    assert_eq!(report.older_than_board, 2);
+    assert_eq!(html.matches("Older than its board").count(), 2);
+
+    let home = figure_with_key(&html, "boards/home");
+    assert!(home.contains("Older than its board"), "{home}");
+    assert!(
+        home.contains("Board files: 2023-11-14 23:13:20 UTC · capture: 2023-11-14 22:13:20 UTC"),
+        "{home}"
+    );
+    let custom = figure_with_key(&html, "boards/onboarding-2-goal");
+    assert!(custom.contains("Older than its board"), "{custom}");
+    let fresh = figure_with_key(&html, "boards/home-fresh");
+    assert!(!fresh.contains("Older than its board"), "{fresh}");
+    let live = figure_with_key(&html, "boards/onboarding-1-welcome");
+    assert!(live.contains("class=\"cap\""), "{live}");
+    assert!(!live.contains("Older than its board"), "{live}");
+
+    let base_ms = base as u128 * 1_000;
+    assert!(!capture_is_older(base_ms + 119_000, base_ms));
+    assert!(capture_is_older(base_ms + 120_000, base_ms));
+    let board = Board {
+        section: "Home".into(),
+        file: fresh_board.clone(),
+        href: "../boards/home-fresh.html".into(),
+        shot: "shots/boards/home-fresh-390.jpg".into(),
+        w: 390,
+        h: 844,
+        locale: None,
+    };
+    assert!(!appbook::thumbs::stale(&board, &report.out));
+
+    let cli = Command::new(env!("CARGO_BIN_EXE_appbook"))
+        .args(["build", yaml_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(cli.status.success(), "build failed: {cli:?}");
+    let stdout = String::from_utf8_lossy(&cli.stdout);
+    assert_eq!(
+        stdout.matches("2 pictures older than their board").count(),
+        1,
+        "{stdout}"
+    );
+
+    set_mtime(&fresh_board, base + 120);
+    assert!(appbook::thumbs::stale(&board, &report.out));
 }
 
 #[test]

@@ -1,4 +1,6 @@
-use appbook::books::{build, store_card_warnings, thin_competitor_warning};
+use appbook::books::{
+    build_report, older_than_board_line, store_card_warnings, thin_competitor_warning,
+};
 use appbook::detect::{detect_now, ReqwestGet};
 use appbook::discover::{discover as discover_candidates, format_candidate};
 use appbook::interview::interview;
@@ -298,7 +300,8 @@ fn main() {
             let t = Instant::now();
             let mut quiet = |_: &str| {};
             detect_now(&spec, &dir, &http, &mut quiet);
-            let out = build(&spec, &dir);
+            let report = build_report(&spec, &dir);
+            println!("{}", older_than_board_line(report.older_than_board));
             if let Some(warning) = thin_competitor_warning(&spec, &dir) {
                 eprintln!("{warning}");
             }
@@ -307,8 +310,8 @@ fn main() {
             }
             println!(
                 "{}/compare.html\n{}/design.html\n({} ms)",
-                out.display(),
-                out.display(),
+                report.out.display(),
+                report.out.display(),
                 t.elapsed().as_millis()
             );
         }

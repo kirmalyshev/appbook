@@ -1,4 +1,6 @@
-use crate::books::{build, store_card_warnings, thin_competitor_warning};
+use crate::books::{
+    build_report, older_than_board_line, store_card_warnings, thin_competitor_warning,
+};
 use crate::detect::{detect_now, HttpGet, ReqwestGet};
 use crate::interview::interview;
 use crate::spec::{load, missing, save};
@@ -64,7 +66,8 @@ pub fn run_with_interview(
     log(&format!("  ({} ms)", t.elapsed().as_millis()));
     let t = Instant::now();
     log("building the books");
-    let out = build(&spec, dir);
+    let report = build_report(&spec, dir);
+    log(&older_than_board_line(report.older_than_board));
     if let Some(warning) = thin_competitor_warning(&spec, dir) {
         log(&warning);
     }
@@ -79,8 +82,8 @@ pub fn run_with_interview(
             failed.join("\n")
         ));
     }
-    log(&format!("{}/compare.html", out.display()));
-    log(&format!("{}/design.html", out.display()));
+    log(&format!("{}/compare.html", report.out.display()));
+    log(&format!("{}/design.html", report.out.display()));
     failed
 }
 

@@ -15,6 +15,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::LazyLock;
+use std::time::UNIX_EPOCH;
 use url::Url;
 
 static SIZE_SUFFIX_RE: LazyLock<Regex> =
@@ -44,6 +45,8 @@ static FLAT_EXT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\*\.(jpe?g|png|webp)$").unwrap());
 static HEX_COLOR_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^#[0-9a-fA-F]{3,8}$").unwrap());
+static CSS_LINK_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"<link[^>]+href=["']?([^"'\s>?#]+\.css)"#).unwrap());
 static DATA_L_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"data-l="([^"]+)""#).unwrap());
 
 trait JoinSep: Iterator<Item = String> + Sized {
@@ -84,6 +87,39 @@ pub struct Review {
     pub body: String,
     pub date: String,
     pub version: String,
+}
+
+pub const BOARD_CAPTURE_GRACE_MS: u128 = 120_000;
+
+pub fn file_mtime_ms(p: &Path) -> u128 {
+    p.metadata()
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|x| x.duration_since(UNIX_EPOCH).ok())
+        .map(|x| x.as_millis())
+        .unwrap_or(0)
+}
+
+/// The files whose newest write decides whether a board capture is current: the board and the
+/// stylesheets it links directly.
+pub fn board_source_files(board: &Path) -> Vec<PathBuf> {
+    let html = fs::read_to_string(board).unwrap_or_default();
+    let mut deps = vec![board.to_path_buf()];
+    for cap in CSS_LINK_RE.captures_iter(&html) {
+        deps.push(
+            board
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(cap.get(1).unwrap().as_str()),
+        );
+    }
+    deps
+}
+
+/// Whether an existing capture is older than the newest board input. Under two minutes is no
+/// difference: one fresh checkout writes the board and the capture together.
+pub fn capture_is_older(board_ms: u128, capture_ms: u128) -> bool {
+    capture_ms != 0 && board_ms >= capture_ms.saturating_add(BOARD_CAPTURE_GRACE_MS)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -265,6 +301,12 @@ type CaptureRankKey = (
 );
 type LocaleSpellings = Vec<(String, String)>;
 
+#[derive(Clone, Copy)]
+struct CaptureAge {
+    board_ms: u128,
+    capture_ms: u128,
+}
+
 fn last_part_has_wildcard(raw: &str) -> bool {
     let trimmed = raw.trim_end_matches(['/', '\\']);
     let last = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
@@ -288,6 +330,9 @@ struct BuildCache {
     board_says_cache: RefCell<HashMap<(ExactPath, String), BoardSays>>,
     locale_spellings_cache: RefCell<HashMap<Vec<String>, Rc<LocaleSpellings>>>,
     is_file_cache: RefCell<HashMap<ExactPath, bool>>,
+    file_mtime_cache: RefCell<HashMap<ExactPath, u128>>,
+    board_sources_cache: RefCell<HashMap<ExactPath, PathList>>,
+    capture_age_cache: RefCell<HashMap<(ExactPath, ExactPath), Option<CaptureAge>>>,
     names_cache: RefCell<Option<Rc<Names>>>,
     beside_cache: RefCell<Option<Rc<BesideMap>>>,
     stats: RefCell<BuildStats>,
@@ -310,6 +355,9 @@ impl BuildCache {
             board_says_cache: RefCell::new(HashMap::new()),
             locale_spellings_cache: RefCell::new(HashMap::new()),
             is_file_cache: RefCell::new(HashMap::new()),
+            file_mtime_cache: RefCell::new(HashMap::new()),
+            board_sources_cache: RefCell::new(HashMap::new()),
+            capture_age_cache: RefCell::new(HashMap::new()),
             names_cache: RefCell::new(None),
             beside_cache: RefCell::new(None),
             stats: RefCell::new(BuildStats::default()),
@@ -334,6 +382,72 @@ impl BuildCache {
     #[cfg(test)]
     fn uncached() -> Self {
         Self::with_remember(false)
+    }
+
+    fn file_mtime_ms(&self, path: &Path) -> u128 {
+        if self.remember {
+            if let Some(hit) = self.file_mtime_cache.borrow().get(path.as_os_str()) {
+                return *hit;
+            }
+        }
+        let value = file_mtime_ms(path);
+        if self.remember {
+            self.file_mtime_cache
+                .borrow_mut()
+                .insert(ExactPath::from_path(path), value);
+        }
+        value
+    }
+
+    fn board_source_files(&self, board: &Path) -> PathList {
+        if self.remember {
+            if let Some(hit) = self.board_sources_cache.borrow().get(board.as_os_str()) {
+                return hit.clone();
+            }
+        }
+        let files = Rc::new(board_source_files(board));
+        if self.remember {
+            self.board_sources_cache
+                .borrow_mut()
+                .insert(ExactPath::from_path(board), files.clone());
+        }
+        files
+    }
+
+    fn capture_age(&self, board: &Path, capture: &Path) -> Option<CaptureAge> {
+        let key = (ExactPath::from_path(board), ExactPath::from_path(capture));
+        if self.remember {
+            if let Some(hit) = self.capture_age_cache.borrow().get(&key) {
+                return *hit;
+            }
+        }
+        let capture_ms = self.file_mtime_ms(capture);
+        let age = if capture_ms == 0 {
+            None
+        } else {
+            let board_ms = self
+                .board_source_files(board)
+                .iter()
+                .map(|f| self.file_mtime_ms(f))
+                .max()
+                .unwrap_or(0);
+            capture_is_older(board_ms, capture_ms).then_some(CaptureAge {
+                board_ms,
+                capture_ms,
+            })
+        };
+        if self.remember {
+            self.capture_age_cache.borrow_mut().insert(key, age);
+        }
+        age
+    }
+
+    fn stale_count(&self) -> usize {
+        self.capture_age_cache
+            .borrow()
+            .values()
+            .filter(|x| x.is_some())
+            .count()
     }
 
     fn canonicalish_dir(&self, path: &Path) -> (PathBuf, bool) {
@@ -3868,6 +3982,44 @@ impl Captures {
     }
 }
 
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    (y + if m <= 2 { 1 } else { 0 }, m, d)
+}
+
+fn epoch_ms_text(ms: u128) -> String {
+    let secs = (ms / 1000).min(i64::MAX as u128) as i64;
+    let days = secs.div_euclid(86_400);
+    let day_secs = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
+        day_secs / 3_600,
+        (day_secs / 60) % 60,
+        day_secs % 60
+    )
+}
+
+fn older_than_board_mark(age: CaptureAge) -> String {
+    let title = format!(
+        "Board files: {} · capture: {}",
+        epoch_ms_text(age.board_ms),
+        epoch_ms_text(age.capture_ms)
+    );
+    format!(
+        " <span class=\"old\" title=\"{}\">Older than its board</span>",
+        e(title)
+    )
+}
+
 fn render_for(
     ctx: &BuildCache,
     file: &Path,
@@ -3941,8 +4093,14 @@ fn frame_fig(
     } else {
         caption.map(e).unwrap_or_else(|| name.clone())
     };
+    let older = if overlay.is_none() {
+        ctx.capture_age(file, &rf).map(older_than_board_mark)
+    } else {
+        None
+    }
+    .unwrap_or_default();
     let inner = format!(
-        "<div class=\"tn\"><span class=\"nc\" aria-hidden=\"true\">{name}<br>not rendered yet: appbook thumbs</span><img src=\"{}\" width=\"{rw}\" height=\"{rh}\" loading=\"lazy\" alt=\"{name}\"{img_cls} onerror=\"this.remove()\"><a href=\"{}\" target=\"_blank\" aria-label=\"Open {name}\"></a>{over}</div><figcaption>{cap}</figcaption>",
+        "<div class=\"tn\"><span class=\"nc\" aria-hidden=\"true\">{name}<br>not rendered yet: appbook thumbs</span><img src=\"{}\" width=\"{rw}\" height=\"{rh}\" loading=\"lazy\" alt=\"{name}\"{img_cls} onerror=\"this.remove()\"><a href=\"{}\" target=\"_blank\" aria-label=\"Open {name}\"></a>{over}</div><figcaption>{cap}{older}</figcaption>",
         e(src),
         e(ctx.rel_media(out, file))
     );
@@ -6197,7 +6355,7 @@ input[type=radio]{position:absolute;opacity:0}.fb{position:sticky;top:0;z-index:
 .fb .f{display:flex;flex-wrap:wrap;gap:6px;align-items:center}.fb .f>span{width:100px;font-size:12px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}.fb label{padding:6px 14px;border-radius:10px;font-weight:600;font-size:13px;color:var(--muted);cursor:pointer;border:1px solid var(--hair)}.fb label:has(:checked){background:var(--ink);color:var(--bg);border-color:var(--ink)}.fb label:has(:focus-visible){outline:2px solid var(--accent)}
 .pane{display:none}body:has([name=part][value=landing]:checked) .pl,body:has([name=part][value=mobile]:checked) .pm,body:has([name=part][value=web]:checked) .pw,body:has([name=part][value=desktop]:checked) .pd,body:has([name=part][value=store]:checked) .pa,body:has([name=part][value=reference]:checked) .pr{display:block}.wrap [hidden]{display:none!important}h2.g,h3.rs,h4.sub,.row{scroll-margin-top:160px}
 .nav{display:flex;flex-wrap:wrap;gap:6px 16px;margin:14px 0 4px;font-size:13px;font-weight:600}.nav a{color:var(--accent);text-decoration:none}h2.g{font-size:22px;margin:40px 0 4px;padding-top:8px;border-top:1px solid var(--hair)}.grp{display:flex;flex-wrap:wrap;gap:28px 24px;align-items:flex-start;margin-top:16px}.grp .row{margin:0;max-width:100%}.row{margin-top:22px}.row h3{font-size:14px;margin:0;line-height:1.3}.row p{margin:4px 0 0;color:var(--muted);font-size:12px;line-height:1.4;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}.grp .row>:is(h3,p){width:0;min-width:100%}
-.fs{display:flex;gap:16px;flex-wrap:wrap;margin-top:12px;align-items:flex-start}figure{margin:0;position:relative}[data-k]{position:relative}.fl{display:none;unicode-bidi:isolate;position:absolute;z-index:4;top:5px;left:5px;padding:2px 6px;border-radius:6px;background:var(--ink);color:var(--bg);font:700 10px/1.2 system-ui,sans-serif;letter-spacing:.04em}.en-fallback>.fl{display:block}
+.fs{display:flex;gap:16px;flex-wrap:wrap;margin-top:12px;align-items:flex-start}figure{margin:0;position:relative}[data-k]{position:relative}.fl{display:none;unicode-bidi:isolate;position:absolute;z-index:4;top:5px;left:5px;padding:2px 6px;border-radius:6px;background:var(--ink);color:var(--bg);font:700 10px/1.2 system-ui,sans-serif;letter-spacing:.04em}.en-fallback>.fl{display:block}.old{display:inline-block;margin-left:6px;padding:1px 5px;border:1px solid var(--hair);border-radius:5px;background:var(--surface);color:var(--muted);font-size:9px;font-weight:700;line-height:1.3;vertical-align:1px}
 .b .tn{position:relative;width:calc(390px*var(--s));height:calc(844px*var(--s));overflow:hidden;border-radius:14px;border:1px solid var(--hair);background:#fff}.tn img{display:block;max-width:none;position:relative}.tn:has(> img) .nc{visibility:hidden}.tn .nc{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:10px;font-size:12px;color:var(--muted);background:var(--surface)}.b .tn img{transform:scale(var(--s));transform-origin:0 0}.b .tn a{position:absolute;inset:0}.tn a.cap{position:absolute;inset:0;z-index:1;background:#fff}.tn a.cap img{width:100%;height:100%;object-fit:cover;object-position:top;transform:none;margin:0;left:0}.tn a.cap.fit img{object-fit:contain;background:var(--surface)}figure.c:not(:has(a.cap)) figcaption b::after{content:" · board"}.b .tn:hover{outline:2px solid var(--accent)}
 .tl{margin-top:4px;font-size:11px;line-height:1.4;color:var(--muted);max-width:min(448px,42vw)}.b .tl{max-width:calc(390px*var(--s))}h3.rs{font-size:17px;margin:26px 0 0}h4.sub,.row h4{font-size:13px;margin:16px 0 0;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}.pr .s.n .sh{width:150px;max-height:325px}.pr .s.w .sh{width:340px;max-height:260px}.pr .s.w figcaption{max-width:340px}.lv .tn{position:relative;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.lv,.lv .tn{max-width:100%}.lv .tn img[width]{width:100%;height:auto}.lv .tn a{position:absolute;inset:0}.lv figcaption a{color:var(--accent)}figcaption{margin-top:6px;font-size:12px;color:var(--muted);max-width:calc(390px*var(--s))}.xref{margin:4px 0 0;color:var(--muted);font-size:12px;line-height:1.4;overflow-wrap:anywhere}.row>p.xref{display:block;-webkit-line-clamp:unset;overflow:visible}.xref a{color:var(--accent);text-decoration:none}
 .s .sh{border-radius:12px;border:1px solid var(--hair);overflow:hidden;background:#fff}.s.n .sh{width:200px;max-height:440px;overflow-y:auto}.s.w .sh{width:min(560px,100%);max-height:380px;overflow-y:auto}.s img{display:block;width:100%}.s figcaption{max-width:min(560px,100%)}.s.n figcaption{max-width:200px}.s .xref{max-width:min(560px,100%)}.s.n .xref{max-width:200px}.s span{color:var(--muted)}
@@ -6610,12 +6768,36 @@ pub fn design_book(s: &Spec, dir: &Path) -> String {
     design_book_with_cache(s, dir, &ctx)
 }
 
-pub fn build(s: &Spec, dir: &Path) -> PathBuf {
+pub struct BuildReport {
+    pub out: PathBuf,
+    pub older_than_board: usize,
+}
+
+pub fn older_than_board_line(count: usize) -> String {
+    if count == 1 {
+        "1 picture older than its board".into()
+    } else {
+        format!("{count} pictures older than their board")
+    }
+}
+
+pub fn build_report(s: &Spec, dir: &Path) -> BuildReport {
     let out = book_dir(dir);
     let _ = fs::create_dir_all(&out);
     let _ = fs::write(out.join("compare.html"), compare_book(s, dir));
-    let _ = fs::write(out.join("design.html"), design_book(s, dir));
-    out
+    let ctx = BuildCache::new();
+    let _ = fs::write(
+        out.join("design.html"),
+        design_book_with_cache(s, dir, &ctx),
+    );
+    BuildReport {
+        out,
+        older_than_board: ctx.stale_count(),
+    }
+}
+
+pub fn build(s: &Spec, dir: &Path) -> PathBuf {
+    build_report(s, dir).out
 }
 
 #[cfg(test)]

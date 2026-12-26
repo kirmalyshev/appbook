@@ -1,4 +1,7 @@
-use crate::books::{boards, book_dir, capture_error_path, desktop_images, Board};
+use crate::books::{
+    board_source_files, boards, book_dir, capture_error_path, capture_is_older, desktop_images,
+    file_mtime_ms, Board,
+};
 use crate::detect::HttpGet;
 use crate::spec::{get, http_url, slug, string_list, Spec};
 use base64::Engine;
@@ -11,12 +14,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
-use std::sync::LazyLock;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tungstenite::{client, Message, WebSocket};
-
-static CSS_LINK_RE: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r#"<link[^>]+href=["']?([^"'\s>?#]+\.css)"#).unwrap());
 
 const CHROME_VERSION: &str = "156.0.8078.4";
 const MAX_DEVICE_HEIGHT: u32 = 16384;
@@ -31,31 +30,17 @@ fn duration_env_ms(name: &str, default_ms: u64) -> Duration {
         .unwrap_or_else(|| Duration::from_millis(default_ms))
 }
 
-fn mtime_ms(p: &Path) -> u128 {
-    p.metadata()
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|x| x.duration_since(UNIX_EPOCH).ok())
-        .map(|x| x.as_millis())
-        .unwrap_or(0)
-}
-
 pub fn stale(b: &Board, out: &Path) -> bool {
-    let shot = mtime_ms(&out.join(&b.shot));
+    let shot = file_mtime_ms(&out.join(&b.shot));
     if shot == 0 {
         return true;
     }
-    let html = fs::read_to_string(&b.file).unwrap_or_default();
-    let mut deps = vec![b.file.clone()];
-    for cap in CSS_LINK_RE.captures_iter(&html) {
-        deps.push(
-            b.file
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join(cap.get(1).unwrap().as_str()),
-        );
-    }
-    deps.iter().any(|f| mtime_ms(f) > shot)
+    let board = board_source_files(&b.file)
+        .iter()
+        .map(|f| file_mtime_ms(f))
+        .max()
+        .unwrap_or(0);
+    capture_is_older(board, shot)
 }
 
 fn chrome_platform() -> (&'static str, &'static str) {
