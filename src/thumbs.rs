@@ -509,12 +509,14 @@ mod browser_signals {
     use signal_hook::iterator::Signals;
     use std::collections::HashMap;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{LazyLock, Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
     static ACTIVE: LazyLock<Mutex<HashMap<u32, PathBuf>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
     static WATCHER: OnceLock<Result<(), String>> = OnceLock::new();
+    static SHUTDOWN_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
     pub fn install() -> Result<(), String> {
         match WATCHER.get_or_init(|| {
@@ -527,11 +529,26 @@ mod browser_signals {
                     cleanup_and_exit(signal);
                 }
             });
+            // The watcher is the only thread that may receive these signals: blocked
+            // elsewhere, they cannot interrupt a capture's IO with EINTR, so the
+            // watcher is never raced by an error exit of its own making. The mask is
+            // inherited by every thread spawned from now on.
+            let mut set = nix::sys::signal::SigSet::empty();
+            set.add(nix::sys::signal::Signal::SIGHUP);
+            set.add(nix::sys::signal::Signal::SIGINT);
+            set.add(nix::sys::signal::Signal::SIGTERM);
+            if let Err(e) = set.thread_block() {
+                return Err(format!("could not mask browser shutdown signals: {e}"));
+            }
             Ok(())
         }) {
             Ok(()) => Ok(()),
             Err(e) => Err(e.clone()),
         }
+    }
+
+    pub fn shutdown_in_progress() -> bool {
+        SHUTDOWN_IN_PROGRESS.load(Ordering::Acquire)
     }
 
     pub fn register(pid: u32, root: &std::path::Path) -> Result<(), String> {
@@ -577,6 +594,7 @@ mod browser_signals {
     }
 
     fn cleanup_and_exit(signal: i32) -> ! {
+        SHUTDOWN_IN_PROGRESS.store(true, Ordering::Release);
         let entries = match ACTIVE.lock() {
             Ok(active) => active.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
@@ -588,6 +606,19 @@ mod browser_signals {
         std::process::exit(128 + signal);
     }
 }
+
+/// During signal shutdown the watcher stops the browser group, removes the temp
+/// trees and exits 128+signal. A capture error unblocks the main thread first, so
+/// without this funnel its own exit would win the race and cut the cleanup short.
+#[cfg(unix)]
+pub fn park_if_browser_shutdown() {
+    while browser_signals::shutdown_in_progress() {
+        std::thread::park();
+    }
+}
+
+#[cfg(not(unix))]
+pub fn park_if_browser_shutdown() {}
 
 fn finish_chrome_stop(pid: u32, root: &Path) {
     remove_chrome_tree(root);
