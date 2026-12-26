@@ -465,9 +465,11 @@ fn built_site_pages_capture_through_loopback_and_strict_inputs() {
     assert_eq!(collect(&lines, &s, dir, &http), Vec::<String>::new());
     assert_eq!(lines.borrow()[0], "2 of 2 captures to render");
     for w in [390, 1280] {
-        assert!(dir.join(format!("book/shots/site/home-{w}.jpg")).exists());
+        assert!(dir
+            .join(format!("book/shots/site/index.html-{w}.jpg"))
+            .exists());
     }
-    let bytes = fs::read(dir.join("book/shots/site/home-1280.jpg")).unwrap();
+    let bytes = fs::read(dir.join("book/shots/site/index.html-1280.jpg")).unwrap();
     let (_, height) = jpeg_size(&bytes);
     assert!(
         height > 800,
@@ -506,6 +508,61 @@ fn built_site_pages_capture_through_loopback_and_strict_inputs() {
 }
 
 #[test]
+fn a_failed_site_page_does_not_hold_the_fullpage_stamp() {
+    let _guard = test_lock();
+    let t = tmp();
+    let dir = t.path();
+    fs::create_dir_all(dir.join("site")).unwrap();
+    fs::write(
+        dir.join("site/index.html"),
+        "<script>document.documentElement.remove()</script>",
+    )
+    .unwrap();
+    let (port, hits) = serve(|_| {
+        (
+            200,
+            "text/html",
+            b"<!doctype html><title>Live</title><main>live</main>".to_vec(),
+        )
+    });
+    let live = format!("http://127.0.0.1:{port}/live");
+    let s = yaml(&format!(
+        "parts:\n  landing:\n    url: {live}\n    site: site\n"
+    ));
+    let http = Mock(|_| HttpResponse {
+        status: 404,
+        body: vec![],
+    });
+    let lines = RefCell::new(vec![]);
+    let failed = collect(&lines, &s, dir, &http);
+    assert_eq!(failed.len(), 2, "{failed:?}");
+    assert!(
+        dir.join("book/shots/landing/.fullpage-v2").exists(),
+        "the site failure held the public-capture stamp"
+    );
+    let first_hits = hits.load(Ordering::SeqCst);
+    assert!(first_hits > 0, "the public page was never captured");
+
+    fs::write(dir.join("site/index.html"), "<p>fixed</p>").unwrap();
+    let later = SystemTime::now() + Duration::from_secs(3600);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join("site/index.html"))
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+    let before = lines.borrow().len();
+    let failed = collect(&lines, &s, dir, &http);
+    assert_eq!(failed, Vec::<String>::new());
+    assert_eq!(lines.borrow()[before], "2 of 4 captures to render");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        first_hits,
+        "public pages were rendered over the network again"
+    );
+}
+
+#[test]
 fn built_site_default_pages_have_distinct_capture_names_and_stay_fresh() {
     let _guard = test_lock();
     let t = tmp();
@@ -519,7 +576,12 @@ fn built_site_default_pages_have_distinct_capture_names_and_stay_fresh() {
     ] {
         fs::write(dir.join("site").join(file), "<p>page</p>").unwrap();
     }
-    for stem in ["home", "pricing.html", "pricing", "pricing/table.html"] {
+    for stem in [
+        "index.html",
+        "pricing.html",
+        "pricing",
+        "pricing/table.html",
+    ] {
         for w in [390, 1280] {
             let shot = dir.join(format!("book/shots/site/{stem}-{w}.jpg"));
             fs::create_dir_all(shot.parent().unwrap()).unwrap();

@@ -1891,15 +1891,11 @@ fn slash_path(path: &Path) -> String {
 }
 
 fn site_shot_stem(rel: &str) -> String {
-    let without_index = if rel == "index.html" {
-        ""
-    } else if let Some(prefix) = rel.strip_suffix("/index.html") {
-        prefix
+    if let Some(prefix) = rel.strip_suffix("/index.html") {
+        prefix.trim_matches('/').to_string()
     } else {
-        rel
-    };
-    let stem = without_index.trim_matches('/');
-    if stem.is_empty() { "home" } else { stem }.to_string()
+        rel.to_string()
+    }
 }
 
 fn site_landing_inventory(landing: &serde_norway::Mapping, dir: &Path) -> SiteInventory {
@@ -1936,7 +1932,8 @@ fn site_landing_inventory(landing: &serde_norway::Mapping, dir: &Path) -> SiteIn
         if pattern.is_empty() {
             continue;
         }
-        let glob_pattern = root.join(pattern).to_string_lossy().to_string();
+        let escaped_root = glob::Pattern::escape(&root.to_string_lossy());
+        let glob_pattern = format!("{escaped_root}/{pattern}");
         let matches = glob::glob(&glob_pattern)
             .map(|xs| xs.flatten().collect::<Vec<_>>())
             .unwrap_or_default();
@@ -2288,7 +2285,7 @@ fn thumbs_inner(
             return failed;
         }
     };
-    let mut landing_failed = Vec::<String>::new();
+    let mut landing_stamp_failed = false;
     let mut reference_logged = std::collections::HashSet::new();
     for x in &pages {
         let mut errs = Vec::new();
@@ -2329,8 +2326,8 @@ fn thumbs_inner(
                     log(&line);
                 }
             } else {
-                if !landing_failed.iter().any(|x| x == &line) {
-                    landing_failed.push(line.clone());
+                if x.strict_input_ms.is_none() {
+                    landing_stamp_failed = true;
                 }
                 if !failed.iter().any(|x| x == &line) {
                     failed.push(line);
@@ -2340,7 +2337,7 @@ fn thumbs_inner(
             let _ = fs::remove_file(capture_error_path(&x.shot));
         }
     }
-    if !wanted.is_empty() && landing_failed.is_empty() {
+    if !wanted.is_empty() && !landing_stamp_failed {
         park_if_browser_shutdown();
         if let Some(parent) = stamp.parent() {
             let _ = fs::create_dir_all(parent);
@@ -2494,13 +2491,71 @@ mod tests {
         let captures = site_captures(&inventory, &tmp.path().join("book"));
         assert!(captures
             .iter()
-            .any(|x| x.shot.ends_with("shots/site/home-390.jpg")));
+            .any(|x| x.shot.ends_with("shots/site/index.html-390.jpg")));
         assert!(captures
             .iter()
             .any(|x| x.shot.ends_with("shots/site/pricing-1280.jpg")));
         assert!(captures
             .iter()
             .any(|x| x.shot.ends_with("shots/site/pricing/table.html-390.jpg")));
+    }
+
+    #[test]
+    fn site_pages_with_index_names_have_distinct_shots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("site");
+        fs::create_dir_all(root.join("home")).unwrap();
+        fs::write(root.join("index.html"), "root").unwrap();
+        fs::write(root.join("home/index.html"), "folder").unwrap();
+        fs::write(root.join("home.html"), "file").unwrap();
+        let landing: serde_norway::Value = serde_norway::from_str("site: site\n").unwrap();
+        let inventory = site_landing_inventory(landing.as_mapping().unwrap(), tmp.path());
+        let captures = site_captures(&inventory, &tmp.path().join("book"));
+        for w in [390, 1280] {
+            let mut shots = captures
+                .iter()
+                .filter(|x| x.w == w)
+                .map(|x| x.shot.clone())
+                .collect::<Vec<_>>();
+            shots.sort();
+            shots.dedup();
+            assert_eq!(shots.len(), 3, "width {w}: {shots:?}");
+            for stem in ["index.html", "home", "home.html"] {
+                assert!(
+                    shots
+                        .iter()
+                        .any(|x| x.ends_with(format!("shots/site/{stem}-{w}.jpg"))),
+                    "missing {stem}-{w}.jpg in {shots:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn site_inventory_escapes_glob_characters_in_the_folder_name() {
+        for folder in ["[client] site", "a*b"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join(folder);
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join("index.html"), "home").unwrap();
+            let landing: serde_norway::Value =
+                serde_norway::from_str(&format!("site: '{folder}'\n")).unwrap();
+            let inventory = site_landing_inventory(landing.as_mapping().unwrap(), tmp.path());
+            assert!(
+                inventory.problems.is_empty(),
+                "{folder}: {:?}",
+                inventory.problems
+            );
+            assert_eq!(
+                inventory
+                    .pages
+                    .iter()
+                    .map(|x| x.rel.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["index.html"],
+                "{folder}"
+            );
+        }
     }
 
     #[test]
