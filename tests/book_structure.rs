@@ -807,6 +807,44 @@ fn freshness_marks_stale_board_captures_and_uses_the_shared_threshold() {
 }
 
 #[test]
+fn freshness_count_counts_each_capture_path_once() {
+    let _guard = test_lock();
+    let dir = mk();
+    let root = dir.path();
+    let map_path = root.join("web-map.json");
+    let map = fs::read_to_string(&map_path).unwrap();
+    let mut rows: serde_json::Value = serde_json::from_str(&map).unwrap();
+    let row = rows
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|row| row["now"].is_null())
+        .expect("web-map fallback row not found");
+    row["now"] = json!("missing-now.png");
+    fs::write(&map_path, serde_json::to_string_pretty(&rows).unwrap()).unwrap();
+
+    let base = 1_700_000_000;
+    let capture = root.join("book/shots/boards/web-home-1280.jpg");
+    fs::create_dir_all(capture.parent().unwrap()).unwrap();
+    fs::write(&capture, "jpg").unwrap();
+    set_mtime(&capture, base);
+    set_mtime(root.join("boards/web-home.html").as_path(), base + 3_600);
+
+    let spec = load(&root.join("appbook.yaml"));
+    let report = build_report(&spec, root);
+    let html = fs::read_to_string(report.out.join("design.html")).unwrap();
+    assert_eq!(
+        html.matches("Older than its board").count(),
+        3,
+        "the same old capture is shown as first target, fallback Now, and fallback target"
+    );
+    assert_eq!(
+        report.older_than_board, 1,
+        "the count line counts distinct capture paths, not tiles"
+    );
+}
+
+#[test]
 fn jump_links_clear_only_hiding_filter_keep_hash_and_back() {
     let _guard = test_lock();
     let dir = mk();
@@ -1252,6 +1290,105 @@ fn jump_links_clear_only_hiding_filter_keep_hash_and_back() {
     );
     assert_eq!(equals["part"], json!("mobile"));
     assert_eq!(equals["visible"], json!(true));
+}
+
+#[test]
+fn jump_targets_clear_the_sticky_filter_bar() {
+    let _guard = test_lock();
+    let dir = mk();
+    let s = load(&dir.path().join("appbook.yaml"));
+    build(&s, dir.path());
+    let mut br = Browser::launch();
+
+    for width in [1440, 1000, 390] {
+        let page = br.open_book(dir.path(), "design.html");
+        br.set_viewport(&page, width, 800, false);
+        let facts = br.eval(
+            &page,
+            r##"(() => {
+              const a = document.querySelector('.pm .informed a');
+              if (!a) throw new Error('no informed link');
+              const key = decodeURIComponent(a.hash.slice(1));
+              a.click();
+              const t = [...document.querySelectorAll('[data-key]')].find((x) => x.dataset.key === key && x.checkVisibility());
+              if (!t) throw new Error('no visible jump target ' + key);
+              const bar = document.querySelector('.fb').getBoundingClientRect();
+              const tile = t.getBoundingClientRect();
+              return { key, top: tile.top, barBottom: bar.bottom, width: innerWidth };
+            })()"##,
+        );
+        assert_eq!(facts["width"].as_u64().unwrap_or(0), width as u64);
+        assert!(
+            facts["top"].as_f64().unwrap_or(-1000.0) + 0.5
+                >= facts["barBottom"].as_f64().unwrap_or(1000.0),
+            "jump target top must clear the filter bar at {width}px: {facts}"
+        );
+    }
+}
+
+#[test]
+fn back_inside_one_part_does_not_keep_scrolling_to_the_old_target() {
+    let _guard = test_lock();
+    let dir = mk();
+    let s = load(&dir.path().join("appbook.yaml"));
+    build(&s, dir.path());
+    let mut br = Browser::launch();
+    let page = br.open_book(dir.path(), "design.html");
+    br.set_viewport(&page, 1000, 700, false);
+
+    br.eval(&page, "scrollTo(0, 20); true");
+    br.eval(
+        &page,
+        r##"(() => {
+          const a = document.querySelector('.pm .nav a[href="#m-home"]');
+          if (!a) throw new Error('no same-part section link');
+          a.click();
+          return true;
+        })()"##,
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let y = br.eval(&page, "scrollY").as_f64().unwrap_or(0.0);
+        if y > 500.0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "same-part jump did not scroll down: y {y}"
+        );
+        sleep(Duration::from_millis(30));
+    }
+
+    br.eval(&page, "history.back(); true");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let y = br.eval(&page, "scrollY").as_f64().unwrap_or(-1000.0);
+        if (y - 20.0).abs() <= 4.0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Back did not restore y 20 within 5s: y {y}"
+        );
+        sleep(Duration::from_millis(30));
+    }
+
+    br.eval(
+        &page,
+        r#"(() => {
+          const img = new Image();
+          img.alt = 'late picture';
+          document.body.append(img);
+          img.src = '../assets/favicon.png';
+          img.dispatchEvent(new Event('load'));
+          return img.isConnected;
+        })"#,
+    );
+    let y = br.eval(&page, "scrollY").as_f64().unwrap_or(-1000.0);
+    assert!(
+        (y - 20.0).abs() <= 4.0,
+        "a late picture after Back moved the reader to the old target: y {y}"
+    );
 }
 
 #[test]

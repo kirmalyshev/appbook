@@ -7,7 +7,7 @@ use regex::Regex;
 use serde_norway::{Mapping, Value};
 use sha2::{Digest, Sha256};
 use std::borrow::{Borrow, Cow};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -339,7 +339,7 @@ struct BuildCache {
     is_file_cache: RefCell<HashMap<ExactPath, bool>>,
     file_mtime_cache: RefCell<HashMap<ExactPath, u128>>,
     board_sources_cache: RefCell<HashMap<ExactPath, PathList>>,
-    stale_marks: Cell<usize>,
+    stale_marks: RefCell<HashSet<PathBuf>>,
     names_cache: RefCell<Option<Rc<Names>>>,
     beside_cache: RefCell<Option<Rc<BesideMap>>>,
     stats: RefCell<BuildStats>,
@@ -364,7 +364,7 @@ impl BuildCache {
             is_file_cache: RefCell::new(HashMap::new()),
             file_mtime_cache: RefCell::new(HashMap::new()),
             board_sources_cache: RefCell::new(HashMap::new()),
-            stale_marks: Cell::new(0),
+            stale_marks: RefCell::new(HashSet::new()),
             names_cache: RefCell::new(None),
             beside_cache: RefCell::new(None),
             stats: RefCell::new(BuildStats::default()),
@@ -438,12 +438,12 @@ impl BuildCache {
         })
     }
 
-    fn note_stale_mark(&self) {
-        self.stale_marks.set(self.stale_marks.get() + 1);
+    fn note_stale_mark(&self, capture: &Path) {
+        self.stale_marks.borrow_mut().insert(capture.to_path_buf());
     }
 
     fn stale_count(&self) -> usize {
-        self.stale_marks.get()
+        self.stale_marks.borrow().len()
     }
 
     fn canonicalish_dir(&self, path: &Path) -> (PathBuf, bool) {
@@ -4115,7 +4115,7 @@ fn frame_fig(
     let older = if overlay.is_none() {
         let grace_ms = if generated { 0 } else { BOARD_CAPTURE_GRACE_MS };
         ctx.capture_age(file, &rf, grace_ms).map(|age| {
-            ctx.note_stale_mark();
+            ctx.note_stale_mark(&rf);
             older_than_board_mark(age)
         })
     } else {
@@ -6351,6 +6351,7 @@ const DESIGN_SCRIPT: &str = r##"
     const y = scrollY; if (jump(raw, true)) writeHash(raw, true, y);
   });
   const fromHash = () => {
+    keepTarget = null;
     const h = location.hash.slice(1);
     let target = null;
     if (!h) { pick("loc", defLoc); pick("type", "all"); pick("part", document.querySelector('input[name="part"][checked]')?.value ?? "mobile"); }
@@ -6376,7 +6377,7 @@ const DESIGN_CSS_BASE: &str = r##"
 .wrap{max-width:1240px;margin:0 auto;padding:28px 16px 80px}h1{font-size:30px;letter-spacing:-.02em;margin:0}.lede{color:var(--muted);max-width:70ch;margin:10px 0 0}.links{display:flex;gap:10px;flex-wrap:wrap;margin-top:16px}.links a{background:var(--surface);border:1px solid var(--hair);border-radius:10px;padding:8px 14px;color:var(--ink);text-decoration:none;font-weight:600;font-size:14px}.brand{display:flex;gap:18px;align-items:center;margin-top:22px;flex-wrap:wrap}.brand figure{margin:0;text-align:center;font-size:12px;color:var(--muted)}.brand img{width:88px;height:88px;border-radius:20px;display:block;box-shadow:0 2px 10px rgba(0,0,0,.15);object-fit:contain}.brand img.mono{background:#E8EDE9}
 input[type=radio]{position:absolute;opacity:0}.fb{position:sticky;top:0;z-index:5;background:var(--bg);display:grid;gap:8px;margin:30px 0 0;padding:12px 0;border-bottom:1px solid var(--hair)}@media (max-width:700px){.fb{position:static}}
 .fb .f{display:flex;flex-wrap:wrap;gap:6px;align-items:center}.fb .f>span{width:100px;font-size:12px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}.fb label{padding:6px 14px;border-radius:10px;font-weight:600;font-size:13px;color:var(--muted);cursor:pointer;border:1px solid var(--hair)}.fb label:has(:checked){background:var(--ink);color:var(--bg);border-color:var(--ink)}.fb label:has(:focus-visible){outline:2px solid var(--accent)}
-.pane{display:none}body:has([name=part][value=landing]:checked) .pl,body:has([name=part][value=mobile]:checked) .pm,body:has([name=part][value=web]:checked) .pw,body:has([name=part][value=desktop]:checked) .pd,body:has([name=part][value=store]:checked) .pa,body:has([name=part][value=reference]:checked) .pr{display:block}.wrap [hidden]{display:none!important}h2.g,h3.rs,h4.sub,.row{scroll-margin-top:160px}
+.pane{display:none}body:has([name=part][value=landing]:checked) .pl,body:has([name=part][value=mobile]:checked) .pm,body:has([name=part][value=web]:checked) .pw,body:has([name=part][value=desktop]:checked) .pd,body:has([name=part][value=store]:checked) .pa,body:has([name=part][value=reference]:checked) .pr{display:block}.wrap [hidden]{display:none!important}h2.g,h3.rs,h4.sub,.row,[data-key]{scroll-margin-top:160px}
 .nav{display:flex;flex-wrap:wrap;gap:6px 16px;margin:14px 0 4px;font-size:13px;font-weight:600}.nav a{color:var(--accent);text-decoration:none}h2.g{font-size:22px;margin:40px 0 4px;padding-top:8px;border-top:1px solid var(--hair)}.grp{display:flex;flex-wrap:wrap;gap:28px 24px;align-items:flex-start;margin-top:16px}.grp .row{margin:0;max-width:100%}.row{margin-top:22px}.row h3{font-size:14px;margin:0;line-height:1.3}.row p{margin:4px 0 0;color:var(--muted);font-size:12px;line-height:1.4;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}.grp .row>:is(h3,p){width:0;min-width:100%}
 .fs{display:flex;gap:16px;flex-wrap:wrap;margin-top:12px;align-items:flex-start}figure{margin:0;position:relative}[data-k]{position:relative}.fl{display:none;unicode-bidi:isolate;position:absolute;z-index:4;top:5px;left:5px;padding:2px 6px;border-radius:6px;background:var(--ink);color:var(--bg);font:700 10px/1.2 system-ui,sans-serif;letter-spacing:.04em}.en-fallback>.fl{display:block}.old{display:inline-block;margin-left:6px;padding:1px 5px;border:1px solid var(--hair);border-radius:5px;background:var(--surface);color:var(--muted);font-size:9px;font-weight:700;line-height:1.3;vertical-align:1px}
 .b .tn{position:relative;width:calc(390px*var(--s));height:calc(844px*var(--s));overflow:hidden;border-radius:14px;border:1px solid var(--hair);background:#fff}.tn img{display:block;max-width:none;position:relative}.tn:has(> img) .nc{visibility:hidden}.tn .nc{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:10px;font-size:12px;color:var(--muted);background:var(--surface)}.b .tn img{transform:scale(var(--s));transform-origin:0 0}.b .tn a{position:absolute;inset:0}.tn a.cap{position:absolute;inset:0;z-index:1;background:#fff}.tn a.cap img{width:100%;height:100%;object-fit:cover;object-position:top;transform:none;margin:0;left:0}.tn a.cap.fit img{object-fit:contain;background:var(--surface)}figure.c:not(:has(a.cap)) figcaption b::after{content:" · board"}.b .tn:hover{outline:2px solid var(--accent)}

@@ -145,13 +145,13 @@ fn interview_store_cards_question_records_pairs_none_and_stays_optional() {
         .iter()
         .any(|key| key == "app.store.cards" || key.contains("store_cards")));
     let answers = RefCell::new(vec![
-        "header=cards/own.png; Rival search=cards/rival.png",
+        "header=cards/own.png; Rival search=cards/rival.png; Rival header=none; Rival phone=-",
         "none",
     ]);
     let asked = RefCell::new(Vec::<String>::new());
     {
         let mut ask = |q: &str| {
-            if q.contains("App Store cards?") {
+            if q.starts_with("App Store header or search-card pictures?") {
                 asked.borrow_mut().push(q.to_string());
                 Some(answers.borrow_mut().remove(0).to_string())
             } else {
@@ -161,6 +161,10 @@ fn interview_store_cards_question_records_pairs_none_and_stays_optional() {
         interview(&mut s, &mut ask, |_| {}, None);
     }
     assert_eq!(asked.borrow().len(), 1);
+    assert_eq!(
+        asked.borrow()[0],
+        "App Store header or search-card pictures? none, or header=x.png; Rival search=y.png"
+    );
     assert_eq!(
         appbook::spec::get(&s, "app.store.cards.0.kind").and_then(|v| v.as_str()),
         Some("header")
@@ -177,11 +181,23 @@ fn interview_store_cards_question_records_pairs_none_and_stays_optional() {
         appbook::spec::get(&s, "competitors.0.store_cards.0.file").and_then(|v| v.as_str()),
         Some("cards/rival.png")
     );
+    assert_eq!(
+        appbook::spec::get(&s, "competitors.0.store_cards.1.kind").and_then(|v| v.as_str()),
+        Some("header")
+    );
+    assert!(
+        appbook::spec::get(&s, "competitors.0.store_cards.1.file").is_some_and(Value::is_null),
+        "none after = is a null file, not a file named none"
+    );
+    assert!(
+        appbook::spec::get(&s, "competitors.0.store_cards.2.file").is_some_and(Value::is_null),
+        "- after = is a null file too"
+    );
     assert!(appbook::spec::get(&s, "competitors.1.store_cards").is_none());
 
     {
         let mut ask = |q: &str| {
-            if q.contains("App Store cards?") {
+            if q.starts_with("App Store header or search-card pictures?") {
                 asked.borrow_mut().push(q.to_string());
                 Some(answers.borrow_mut().remove(0).to_string())
             } else {
@@ -196,22 +212,17 @@ fn interview_store_cards_question_records_pairs_none_and_stays_optional() {
         Some("cards/own.png"),
         "none fills only owners without an answer"
     );
-    for (i, kind) in [(0, "header"), (1, "search")] {
-        assert_eq!(
-            appbook::spec::get(&s, &format!("competitors.1.store_cards.{i}.kind"))
-                .and_then(|v| v.as_str()),
-            Some(kind)
-        );
-        assert!(
-            appbook::spec::get(&s, &format!("competitors.1.store_cards.{i}.file"))
-                .is_some_and(Value::is_null),
-            "none records a looked-empty {kind} card, not an uncollected empty list"
-        );
-    }
+    assert!(
+        appbook::spec::get(&s, "competitors.1.store_cards")
+            .and_then(Value::as_sequence)
+            .unwrap()
+            .is_empty(),
+        "whole-answer none records an empty list, not claims about the store"
+    );
 
     {
         let mut ask = |q: &str| {
-            if q.contains("App Store cards?") {
+            if q.starts_with("App Store header or search-card pictures?") {
                 asked.borrow_mut().push(q.to_string());
             }
             Some(String::new())

@@ -51,7 +51,8 @@ fn put<F: FnMut(&Spec)>(
     }
 }
 
-const STORE_CARDS_ASK: &str = "App Store cards? none, or header=x.png; Rival search=y.png";
+const STORE_CARDS_ASK: &str =
+    "App Store header or search-card pictures? none, or header=x.png; Rival search=y.png";
 
 fn store_card_kind(kind: &str) -> bool {
     matches!(kind, "header" | "search" | "phone")
@@ -103,7 +104,10 @@ fn split_card_key(key: &str) -> Option<(String, String)> {
     None
 }
 
-fn parse_store_cards_answer(s: &Spec, raw: &str) -> Option<Vec<(Option<usize>, String, String)>> {
+fn parse_store_cards_answer(
+    s: &Spec,
+    raw: &str,
+) -> Option<Vec<(Option<usize>, String, Option<String>)>> {
     let mut out = Vec::new();
     for item in raw
         .split([';', '\n'])
@@ -119,26 +123,19 @@ fn parse_store_cards_answer(s: &Spec, raw: &str) -> Option<Vec<(Option<usize>, S
         if file.is_empty() {
             return None;
         }
-        out.push((card_owner(s, &owner)?, kind, file.to_string()));
+        let file = if file == "-" || file.eq_ignore_ascii_case("none") {
+            None
+        } else {
+            Some(file.to_string())
+        };
+        out.push((card_owner(s, &owner)?, kind, file));
     }
     Some(out)
 }
 
 fn write_missing_store_card_answers(s: &mut Spec) {
-    let write_none = |s: &mut Spec, key: &str| {
-        for kind in ["header", "search"] {
-            push_mapping(
-                s,
-                key,
-                &[
-                    ("kind", Value::String(kind.to_string())),
-                    ("file", Value::Null),
-                ],
-            );
-        }
-    };
     if !answered(get(s, "app.store.cards")) {
-        write_none(s, "app.store.cards");
+        set(s, "app.store.cards", Value::Sequence(vec![]));
     }
     if let Some(count) = get(s, "competitors")
         .and_then(Value::as_sequence)
@@ -147,7 +144,7 @@ fn write_missing_store_card_answers(s: &mut Spec) {
         for i in 0..count {
             let key = format!("competitors.{i}.store_cards");
             if !answered(get(s, &key)) {
-                write_none(s, &key);
+                set(s, &key, Value::Sequence(vec![]));
             }
         }
     }
@@ -177,7 +174,10 @@ fn ask_store_cards<F: FnMut(&Spec)>(s: &mut Spec, ask: &mut Ask<'_>, save: &mut 
                 push_mapping(
                     s,
                     &key,
-                    &[("kind", Value::String(kind)), ("file", Value::String(file))],
+                    &[
+                        ("kind", Value::String(kind)),
+                        ("file", file.map(Value::String).unwrap_or(Value::Null)),
+                    ],
                 );
             }
             save(s);
