@@ -236,6 +236,9 @@ type PathList = Rc<Vec<PathBuf>>;
 type StoreKey = (PathBuf, String, String);
 type BoardSays = (Option<String>, Option<String>);
 type BesideMap = HashMap<String, Vec<(PathBuf, String)>>;
+type BoardEntry = (Vec<String>, PathBuf, u32, Option<String>, String);
+type CaptureEntry = (Vec<String>, PathBuf);
+type CaptureMap = HashMap<Option<String>, HashMap<String, Vec<CaptureEntry>>>;
 
 fn last_part_has_wildcard(raw: &str) -> bool {
     let trimmed = raw.trim_end_matches(['/', '\\']);
@@ -3550,7 +3553,7 @@ fn fig(cls: &str, l: &str, k: &str, kinds: &[&str], key: &str, inner: String) ->
 struct Names {
     dir: PathBuf,
     locales: Vec<String>,
-    boards: HashMap<String, Vec<(Vec<String>, PathBuf, u32)>>,
+    boards: HashMap<String, Vec<BoardEntry>>,
 }
 
 impl Names {
@@ -3562,8 +3565,15 @@ impl Names {
         };
         for b in boards_with_ctx(ctx, s, dir) {
             let at = names.folders(ctx, &b.file);
+            let language = names.language(ctx, &b.file);
+            let logical = logical_key(ctx, dir, &b.file, &names.locales);
+            let logical_stem = logical
+                .rsplit('/')
+                .next()
+                .unwrap_or(&logical)
+                .to_lowercase();
             let known = names.boards.entry(norm_stem(&b.file)).or_default();
-            known.push((at, b.file, b.w));
+            known.push((at, b.file, b.w, language, logical_stem));
         }
         Rc::new(names)
     }
@@ -3588,20 +3598,8 @@ impl Names {
     }
 
     /// How well a capture's folders fit a board's, the better the greater: the board's folders found in the capture's path
-    /// in the same order, the nearest counting most, then how few are not found. Another language never fits.
-    fn fit(
-        &self,
-        ctx: &BuildCache,
-        board: &Path,
-        at: &[String],
-        capture_file: &Path,
-        capture: &[String],
-    ) -> Option<(Vec<bool>, Reverse<usize>)> {
-        let capture_language = capture_language(ctx, &self.dir, capture_file, &self.locales)
-            .or_else(|| self.locales.first().cloned());
-        if self.language(ctx, board) != capture_language {
-            return None;
-        }
+    /// in the same order, the nearest counting most, then how few are not found.
+    fn fit(at: &[String], capture: &[String]) -> Option<(Vec<bool>, Reverse<usize>)> {
         let mut left = capture;
         let mut found: Vec<bool> = at
             .iter()
@@ -3620,16 +3618,16 @@ impl Names {
     }
 }
 
-/// The captures a person already has, by file name. `<board>-<width>.jpg` is the capture of that board and of no other
-/// (`home-dark-390.jpg` is not `home`), and its folders settle which of several is meant.
+/// The captures a person already has, by language and file name. `<board>-<width>.jpg` is the capture of that board and
+/// of no other (`home-dark-390.jpg` is not `home`), its language is its own, and its folders settle which of several is meant.
 struct Captures {
-    by_name: HashMap<String, Vec<(Vec<String>, PathBuf)>>,
+    by_name: CaptureMap,
     names: Rc<Names>,
 }
 
 impl Captures {
     fn new(ctx: &BuildCache, files: Vec<PathBuf>, names: &Rc<Names>) -> Self {
-        let mut by_name = HashMap::<String, Vec<_>>::new();
+        let mut by_name = CaptureMap::new();
         for f in files {
             let name = if let Some(w) = file_width(&f) {
                 let logical = capture_probe(&f, &names.locales).1;
@@ -3640,7 +3638,13 @@ impl Captures {
                     .to_string_lossy()
                     .to_string()
             };
-            let entry = by_name.entry(name.to_lowercase()).or_default();
+            let language = capture_language(ctx, &names.dir, &f, &names.locales)
+                .or_else(|| names.locales.first().cloned());
+            let entry = by_name
+                .entry(language.clone())
+                .or_default()
+                .entry(name.to_lowercase())
+                .or_default();
             entry.push((names.folders(ctx, &f), f));
         }
         Captures {
@@ -3654,35 +3658,49 @@ impl Captures {
     fn of(&self, ctx: &BuildCache, board: &Path, w: u32) -> Option<&Path> {
         let base = board.file_name()?.to_string_lossy().to_lowercase();
         let stem = norm_stem(board);
-        let logical = logical_key(ctx, &self.names.dir, board, &self.names.locales);
-        let logical_stem = logical
-            .rsplit('/')
-            .next()
-            .unwrap_or(&logical)
-            .to_lowercase();
-        let at = self.names.folders(ctx, board);
-        let rivals: Vec<_> = self
-            .names
-            .boards
-            .get(&stem)
+        let entries = self.names.boards.get(&stem);
+        let own = entries.and_then(|entries| entries.iter().find(|entry| entry.1 == board));
+        let fallback = if own.is_none() {
+            let at = self.names.folders(ctx, board);
+            let language = self.names.language(ctx, board);
+            let logical = logical_key(ctx, &self.names.dir, board, &self.names.locales);
+            let logical_stem = logical
+                .rsplit('/')
+                .next()
+                .unwrap_or(&logical)
+                .to_lowercase();
+            Some((at, language, logical_stem))
+        } else {
+            None
+        };
+        let (at, language, logical_stem) = if let Some(own) = own {
+            (&own.0, &own.3, &own.4)
+        } else {
+            let fallback = fallback.as_ref()?;
+            (&fallback.0, &fallback.1, &fallback.2)
+        };
+        let rivals: Vec<_> = entries
             .into_iter()
             .flatten()
-            .filter(|(folders, _, width)| *folders != at && *width == w)
+            .filter(|entry| entry.0 != *at && entry.2 == w && entry.3 == *language)
             .collect();
-        let mut spellings = vec![base, stem, logical_stem];
+        let mut spellings = vec![base, stem, logical_stem.clone()];
         spellings.dedup();
         let mut found: Vec<_> = spellings
             .iter()
             .enumerate()
             .flat_map(|(spelling, name)| {
-                let named = self.by_name.get(&format!("{name}-{w}.jpg"));
+                let named = self
+                    .by_name
+                    .get(language)
+                    .and_then(|by_name| by_name.get(&format!("{name}-{w}.jpg")));
                 named.into_iter().flatten().map(move |c| (spelling, c))
             })
             .filter_map(|(spelling, (folders, file))| {
-                let fit = self.names.fit(ctx, board, &at, file, folders)?;
+                let fit = Names::fit(at, folders)?;
                 let theirs = rivals
                     .iter()
-                    .filter_map(|(at, b, _)| self.names.fit(ctx, b, at, file, folders))
+                    .filter_map(|entry| Names::fit(&entry.0, folders))
                     .max();
                 (theirs.as_ref() < Some(&fit))
                     .then_some(((Reverse(fit), folders.len(), spelling), file))
