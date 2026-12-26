@@ -4062,70 +4062,77 @@ fn capture_index(
         .collect()
 }
 
-fn capture_match_rank(
+struct BoardCaptureKey {
+    stem: String,
+    stripped: String,
+    spellings: Rc<LocaleSpellings>,
+}
+
+fn board_capture_key(
     ctx: &BuildCache,
     dir: &Path,
-    x: &CaptureIdx,
     board: &Path,
     locales: &[String],
-) -> Option<(u8, u8)> {
+) -> BoardCaptureKey {
+    let key = logical_key(ctx, dir, board, locales).to_lowercase();
+    BoardCaptureKey {
+        stem: key.rsplit('/').next().unwrap_or(&key).to_string(),
+        stripped: strip_width(board),
+        spellings: ctx.locale_spellings(locales),
+    }
+}
+
+fn ends_with_hyphen_part(value: &str, suffix: &str) -> bool {
+    value.len() > suffix.len()
+        && value.ends_with(suffix)
+        && value.as_bytes()[value.len() - suffix.len() - 1] == b'-'
+}
+
+fn capture_match_rank(x: &CaptureIdx, board: &BoardCaptureKey) -> Option<(u8, u8)> {
     if x.n.is_empty() {
         return None;
     }
-    let key = logical_key(ctx, dir, board, locales).to_lowercase();
-    let stem = key.rsplit('/').next().unwrap_or(&key);
-    if x.raw == strip_width(board) {
+    if x.raw == board.stripped {
         return Some((0, 0));
     }
-    if x.n == stem {
+    if x.n == board.stem {
         return Some((1, u8::from(!x.legacy_prefix)));
     }
-    let trailing = format!("-{stem}");
-    if x.n.ends_with(&trailing) {
-        let beginning = x.n[..x.n.len() - trailing.len()]
+    if ends_with_hyphen_part(&x.n, &board.stem) {
+        let beginning = x.n[..x.n.len() - board.stem.len() - 1]
             .split('-')
             .next()
             .unwrap_or_default();
         let beginning = norm_locale(beginning);
-        let declared = build_locale_spellings(locales)
+        let declared = board
+            .spellings
             .iter()
             .any(|(spelling, _)| *spelling == beginning);
         return Some(if declared { (2, 0) } else { (3, 0) });
     }
-    if stem.ends_with(&format!("-{}", x.n)) {
+    if ends_with_hyphen_part(&board.stem, &x.n) {
         return Some((2, 0));
     }
     None
 }
 
-fn capture_overlay_rank(
-    ctx: &BuildCache,
-    dir: &Path,
-    x: &CaptureIdx,
-    board: &Path,
-    locales: &[String],
-) -> Option<(u8, u8)> {
-    match capture_match_rank(ctx, dir, x, board, locales) {
-        Some((3, _)) | None => None,
-        rank => rank,
-    }
+struct CaptureMatch {
+    rank: (u8, u8),
+    capture: CaptureIdx,
 }
 
-fn capture_matches(
-    ctx: &BuildCache,
-    dir: &Path,
-    idx: &[CaptureIdx],
-    board: &Path,
-    locales: &[String],
-) -> Vec<CaptureIdx> {
+fn capture_matches(idx: &[CaptureIdx], board: &BoardCaptureKey) -> Vec<CaptureMatch> {
     let mut out: Vec<_> = idx
         .iter()
         .filter_map(|x| {
-            capture_match_rank(ctx, dir, x, board, locales).map(|rank| (rank, x.clone()))
+            capture_match_rank(x, board).map(|rank| CaptureMatch {
+                rank,
+                capture: x.clone(),
+            })
         })
         .collect();
-    out.sort_by_key(|(rank, _)| *rank);
-    out.into_iter().map(|(_, x)| x).collect()
+    out.sort_by_key(|x| x.rank);
+    out
 }
 
 fn beside_index(ctx: &BuildCache, s: &Spec, dir: &Path) -> HashMap<String, Vec<(PathBuf, String)>> {
@@ -4444,19 +4451,24 @@ fn render_section_rows(
             let mut fs = String::new();
             let mut sorted = row.boards.clone();
             sorted.sort_by(|a, b| a.locale.cmp(&b.locale));
-            let caps = sorted
+            let matched: Vec<_> = sorted
+                .iter()
+                .map(|b| {
+                    let board_key = board_capture_key(ctx, dir, &b.file, &locales);
+                    (b, capture_matches(now, &board_key))
+                })
+                .collect();
+            let caps = matched
                 .first()
-                .map(|b| capture_matches(ctx, dir, now, &b.file, &locales))
-                .unwrap_or_default();
+                .map(|(_, matches)| matches.as_slice())
+                .unwrap_or(&[]);
             let capture_locale = |x: &CaptureIdx| x.loc.clone().unwrap_or_else(|| dflt.clone());
             let mut overlays = HashMap::<String, PathBuf>::new();
-            for b in &sorted {
-                let mut ranked: Vec<_> = caps
+            for (b, matches) in &matched {
+                let mut ranked: Vec<_> = matches
                     .iter()
-                    .filter(|x| capture_locale(x) == b.locale)
-                    .filter_map(|x| {
-                        capture_overlay_rank(ctx, dir, x, &b.file, &locales).map(|rank| (rank, x))
-                    })
+                    .filter(|x| capture_locale(&x.capture) == b.locale && x.rank.0 != 3)
+                    .map(|x| (x.rank, &x.capture))
                     .collect();
                 ranked.sort_by_key(|(rank, _)| *rank);
                 if let Some((_, x)) = ranked.first() {
@@ -4508,16 +4520,19 @@ fn render_section_rows(
                     over.as_deref(),
                 ));
                 if bi == 0 {
-                    for x in caps.iter().filter(|x| !overlay_files.contains(&x.f)) {
-                        let loc = capture_locale(x);
+                    for x in caps
+                        .iter()
+                        .filter(|x| !overlay_files.contains(&x.capture.f))
+                    {
+                        let loc = capture_locale(&x.capture);
                         fs.push_str(&shot_fig(
                             ctx,
                             out,
-                            &x.f,
+                            &x.capture.f,
                             Some(&loc),
                             "live",
                             None,
-                            &format!("{key}#capture-{}", x.f.display()),
+                            &format!("{key}#capture-{}", x.capture.f.display()),
                             false,
                             Some(&format!(
                                 "{} · {}",
