@@ -982,13 +982,13 @@ fn path_locale(ctx: &BuildCache, dir: &Path, file: &Path, locales: &[String]) ->
         .or_else(|| locales.first().cloned())
 }
 
-fn logical_key_width(
+fn logical_key_width_and_language(
     ctx: &BuildCache,
     dir: &Path,
     file: &Path,
     locales: &[String],
     keep_width: bool,
-) -> String {
+) -> (String, PathLanguage) {
     let mut key = ctx.rel(dir, file).replace('\\', "/");
     if let Some(pos) = key.rfind('.') {
         key.truncate(pos);
@@ -1012,7 +1012,17 @@ fn logical_key_width(
             key = parts.join("/");
         }
     }
-    key
+    (key, language)
+}
+
+fn logical_key_width(
+    ctx: &BuildCache,
+    dir: &Path,
+    file: &Path,
+    locales: &[String],
+    keep_width: bool,
+) -> String {
+    logical_key_width_and_language(ctx, dir, file, locales, keep_width).0
 }
 
 fn logical_key(ctx: &BuildCache, dir: &Path, file: &Path, locales: &[String]) -> String {
@@ -5088,11 +5098,14 @@ fn web_map_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, web: &Mappin
                     let narrow = width <= 500;
                     let target = m.get("target").and_then(|x| x.as_str()).map(|x| base.join(x));
                     let target_exists = target.as_ref().map(|x| x.exists()).unwrap_or(false);
-                    let target_locale = target
+                    let target_key = target
                         .as_ref()
-                        .map(|t| path_locale(ctx, dir, t, &locales).unwrap_or_else(|| dflt.clone()))
+                        .map(|t| logical_key_width_and_language(ctx, dir, t, &locales, true));
+                    let target_locale = target_key
+                        .as_ref()
+                        .and_then(|x| x.1.locale.clone())
                         .unwrap_or_else(|| dflt.clone());
-                    let key_base = target.as_ref().map(|t| logical_key(ctx, dir, t, &locales)).unwrap_or_else(|| if now.is_empty() { "missing".into() } else { now.to_string() });
+                    let key_base = target_key.map(|(key, _)| key).unwrap_or_else(|| if now.is_empty() { "missing".into() } else { now.to_string() });
                     let nf = if now.is_empty() {
                         None
                     } else {
