@@ -4203,12 +4203,12 @@ fn capture_match(x: &CaptureIdx, board: &BoardCaptureKey) -> Option<((u8, u8), O
     None
 }
 
-fn named_file_fits(x: &CaptureIdx, target_key: &BoardCaptureKey, target_locale: &str) -> bool {
-    let dflt = target_key
-        .spellings
-        .first()
-        .map(|(_, locale)| locale.as_str())
-        .unwrap_or("en");
+fn named_file_fits(
+    x: &CaptureIdx,
+    target_key: &BoardCaptureKey,
+    target_locale: &str,
+    dflt: &str,
+) -> bool {
     if let Some(locale) = &x.loc {
         return locale == target_locale;
     }
@@ -5171,7 +5171,7 @@ fn web_map_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, web: &Mappin
                         let fits = |x: &CaptureIdx| {
                             target_match_key
                                 .as_ref()
-                                .is_some_and(|key| named_file_fits(x, key, &target_locale))
+                                .is_some_and(|key| named_file_fits(x, key, &target_locale, &dflt))
                         };
                         if target_exists {
                             exact
@@ -7388,6 +7388,28 @@ parts:
                 "{capture} did not overlay boards/{target}"
             );
         }
+    }
+
+    #[test]
+    fn web_map_named_file_uses_the_default_locale_not_the_longest_spelling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        html_board(&root.join("boards/home.html"));
+        write(&root.join("now/no-cards-390.jpg"), "capture");
+        write(
+            &root.join("map.json"),
+            r#"[{"now":"no-cards-390.jpg","target":"boards/home.html","screen":"home","state":"home","width":390}]"#,
+        );
+        let spec: Spec = serde_norway::from_str(
+            "market:\n  locales: [en, de-DE]\nparts:\n  web:\n    map: map.json\n    base: .\n    now: now\n    sections:\n      - section: Home\n        screens: [home]\n",
+        )
+        .unwrap();
+        let d = design_book_with_cache(&spec, root, &BuildCache::new());
+        assert_eq!(
+            d.matches("class=\"cap\" href=\"../now/no-cards-390.jpg\"")
+                .count(),
+            1
+        );
     }
 
     #[test]
