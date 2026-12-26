@@ -799,6 +799,14 @@ fn park_if_browser_shutdown() {
     }
 }
 
+fn capture_attempt(capture: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    let result = capture();
+    if result.is_err() {
+        park_if_browser_shutdown();
+    }
+    result
+}
+
 fn finish_chrome_stop(root: &Path) {
     remove_chrome_tree(root);
     browser_signals::deregister(root);
@@ -1883,7 +1891,7 @@ fn thumbs_inner(
         let mut errs = Vec::new();
         let mut gave_up = false;
         for _ in 0..3 {
-            match capture_landing(&mut browser, x, log) {
+            match capture_attempt(|| capture_landing(&mut browser, x, log)) {
                 Ok(()) => break,
                 Err(e) => {
                     let retryable = !e.contains("timed out waiting for Chromium")
@@ -1930,6 +1938,7 @@ fn thumbs_inner(
         }
     }
     if !wanted.is_empty() && landing_failed.is_empty() {
+        park_if_browser_shutdown();
         if let Some(parent) = stamp.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -1938,7 +1947,7 @@ fn thumbs_inner(
     for b in &todo {
         let mut errs = Vec::new();
         for _ in 0..3 {
-            match capture_board(&mut browser, b, &out) {
+            match capture_attempt(|| capture_board(&mut browser, b, &out)) {
                 Ok(()) => break,
                 Err(e) => errs.push(e),
             }

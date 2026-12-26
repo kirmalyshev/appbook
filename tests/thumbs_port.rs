@@ -1,7 +1,7 @@
 //! Port of the thumbs-specific tests from the old Bun suite.
 //! These launch real Chromium through appbook::thumbs::thumbs; a mutex serializes the browser/env cases.
 
-use appbook::books::{boards, design_book, desktop_images};
+use appbook::books::{boards, capture_error_path, design_book, desktop_images};
 use appbook::detect::{HttpGet, HttpResponse, ReqwestGet};
 use appbook::spec::Spec;
 use appbook::thumbs::{ensure_chromium, pinned_chrome_path, reference_captures, stale, thumbs};
@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(unix)]
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 #[cfg(unix)]
 use std::time::Instant;
@@ -794,7 +796,9 @@ fn fake_cdp_result(method: &str, params: &serde_json::Value) -> serde_json::Valu
 }
 
 #[cfg(unix)]
-fn fake_cdp_server() -> u16 {
+type CaptureGate = (Sender<()>, Receiver<()>);
+
+fn fake_cdp_server_with_capture_gate(capture_gate: Option<CaptureGate>) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -828,6 +832,13 @@ fn fake_cdp_server() -> u16 {
                 .get("method")
                 .and_then(|x| x.as_str())
                 .unwrap_or_default();
+            if method == "Page.captureScreenshot" {
+                if let Some((started, release)) = &capture_gate {
+                    let _ = started.send(());
+                    let _ = release.recv_timeout(Duration::from_secs(5));
+                    break;
+                }
+            }
             let result = fake_cdp_result(
                 method,
                 request.get("params").unwrap_or(&serde_json::Value::Null),
@@ -848,6 +859,11 @@ fn fake_cdp_server() -> u16 {
         }
     });
     port
+}
+
+#[cfg(unix)]
+fn fake_cdp_server() -> u16 {
+    fake_cdp_server_with_capture_gate(None)
 }
 
 #[cfg(unix)]
@@ -1217,6 +1233,82 @@ fn sighup_ignored_at_start_does_not_end_the_run() {
         err.contains("timed out"),
         "the ignored SIGHUP must let the start reach its own timeout: {err}"
     );
+    assert_eq!(own_browser_temp_entries(tmpdir), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn sigint_during_capture_records_no_false_failure() {
+    let _guard = test_lock();
+    let (tmpdir, _tmp) = own_tmpdir();
+    let tmpdir = tmpdir.path();
+    let before = own_browser_temp_entries(tmpdir);
+    let project = tmp();
+    let dir = project.path();
+    let yaml_text = "competitors:\n  - name: Comp\n    url: http://fake.test/\n";
+    let yaml_path = dir.join("appbook.yaml");
+    fs::write(&yaml_path, yaml_text).unwrap();
+    let s = yaml(yaml_text);
+    let out = dir.join("book");
+    let captures = reference_captures(&s, &out);
+    let shot = captures
+        .iter()
+        .find(|x| x.w == 390)
+        .expect("the reference capture list has a phone shot")
+        .shot
+        .clone();
+    fs::create_dir_all(shot.parent().unwrap()).unwrap();
+    fs::write(&shot, b"old-jpeg").unwrap();
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let port = fake_cdp_server_with_capture_gate(Some((started_tx, release_rx)));
+    let term_seen = dir.join("term-seen");
+    let fake = dir.join("capture-chrome");
+    write_fake_browser(
+        &fake,
+        &format!(
+            "#!/bin/sh\necho 'DevTools listening on ws://127.0.0.1:{port}/devtools/browser/fake' >&2\ntrap 'echo term > {}' TERM\nwhile :; do sleep 1; done\n",
+            term_seen.display()
+        ),
+    );
+    let mut child = spawn_appbook_thumbs(&yaml_path, &fake, tmpdir, "30000", "300", false);
+    assert!(
+        wait_for_condition(Duration::from_secs(10), || {
+            own_browser_temp_entries(tmpdir) != before
+        }),
+        "browser temp tree did not appear"
+    );
+    started_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the capture did not reach Page.captureScreenshot");
+
+    let group = nix::unistd::Pid::from_raw(child.child.id() as i32);
+    nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGINT)
+        .expect("SIGINT must reach the appbook process group");
+    assert!(
+        wait_for_condition(Duration::from_secs(2), || term_seen.exists()),
+        "the shutdown watcher did not reach the browser group"
+    );
+    let _ = release_tx.send(());
+    let (status, stdout, err) = wait_appbook(&mut child, Duration::from_secs(4));
+
+    assert_eq!(
+        status.code(),
+        Some(130),
+        "appbook stdout:\n{stdout}\nappbook stderr:\n{err}"
+    );
+    assert_eq!(fs::read(&shot).unwrap(), b"old-jpeg");
+    assert!(
+        !capture_error_path(&shot).exists(),
+        "shutdown recorded a false capture error at {}",
+        capture_error_path(&shot).display()
+    );
+    assert!(!out
+        .join("shots")
+        .join("landing")
+        .join(".fullpage-v2")
+        .exists());
     assert_eq!(own_browser_temp_entries(tmpdir), before);
 }
 
