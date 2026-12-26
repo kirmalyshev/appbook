@@ -102,10 +102,9 @@ pub fn file_mtime_ms(p: &Path) -> u128 {
 
 /// The files whose newest write decides whether a board capture is current: the board and the
 /// stylesheets it links directly.
-pub fn board_source_files(board: &Path) -> Vec<PathBuf> {
-    let html = fs::read_to_string(board).unwrap_or_default();
+fn board_source_files_from_html(board: &Path, html: &str) -> Vec<PathBuf> {
     let mut deps = vec![board.to_path_buf()];
-    for cap in CSS_LINK_RE.captures_iter(&html) {
+    for cap in CSS_LINK_RE.captures_iter(html) {
         deps.push(
             board
                 .parent()
@@ -114,6 +113,10 @@ pub fn board_source_files(board: &Path) -> Vec<PathBuf> {
         );
     }
     deps
+}
+
+pub fn board_source_files(board: &Path) -> Vec<PathBuf> {
+    board_source_files_from_html(board, &fs::read_to_string(board).unwrap_or_default())
 }
 
 /// Whether an existing capture is older than the newest board input. Under two minutes is no
@@ -770,7 +773,18 @@ impl BuildCache {
             return hit.clone();
         }
         self.stats.borrow_mut().board_reads += 1;
-        let res = board_says(file, app);
+        let html = fs::read_to_string(file).unwrap_or_default();
+        if !self
+            .board_sources_cache
+            .borrow()
+            .contains_key(file.as_os_str())
+        {
+            self.board_sources_cache.borrow_mut().insert(
+                ExactPath::from_path(file),
+                Rc::new(board_source_files_from_html(file, &html)),
+            );
+        }
+        let res = board_says_html(&html, app);
         self.board_says_cache.borrow_mut().insert(key, res.clone());
         res
     }
@@ -3635,7 +3649,10 @@ fn without_app_name(title: &str, app: &str) -> Option<String> {
 /// head is asked, which ends at the first tag that cannot stand in it: `<body>` may be missing, and an icon in the page
 /// has a `<title>` too.
 fn board_says(file: &Path, app: &str) -> (Option<String>, Option<String>) {
-    let html = fs::read_to_string(file).unwrap_or_default();
+    board_says_html(&fs::read_to_string(file).unwrap_or_default(), app)
+}
+
+fn board_says_html(html: &str, app: &str) -> (Option<String>, Option<String>) {
     let attr = |tag: &str, re: &Regex| {
         let found = re.captures(tag)?;
         let value = found.iter().skip(1).flatten().next()?;
