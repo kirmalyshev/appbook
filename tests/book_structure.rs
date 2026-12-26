@@ -698,20 +698,17 @@ fn design_store_frames_in_locale_grids_and_reference_groups_by_area() {
     refFigures: document.querySelectorAll('.pr figure[data-k="ref"]').length,
   }))()"#,
     );
-    assert_eq!(facts["storeIds"], json!(["as-play", "as-en", "as-de"]));
-    assert_eq!(
-        facts["navTexts"],
-        json!(["Google Play", "English (en-US)", "Deutsch (de-DE)"])
-    );
+    assert_eq!(facts["storeIds"], json!(["as-en", "as-de"]));
+    assert_eq!(facts["navTexts"], json!(["English", "Deutsch"]));
     let tiles = facts["storeTiles"].as_array().unwrap();
     assert_eq!(
         tiles.iter().filter(|l| l.as_str() == Some("en")).count(),
-        2,
+        8,
         "en store tiles"
     );
     assert_eq!(
         tiles.iter().filter(|l| l.as_str() == Some("de")).count(),
-        2,
+        8,
         "de store tiles"
     );
     assert_eq!(
@@ -731,12 +728,33 @@ fn design_store_frames_in_locale_grids_and_reference_groups_by_area() {
     assert_eq!(facts["refFigures"], json!(14));
 
     br.pick(&page, "part", "store");
+    br.pick(&page, "loc", "all");
+    let visible_shared = br.eval(
+        &page,
+        r#"document.querySelectorAll('.pa [data-shared]:not([hidden])').length"#,
+    );
+    assert_eq!(
+        visible_shared,
+        json!(1),
+        "shared store asset duplicated under All"
+    );
     br.pick(&page, "loc", "de");
     let visible_nav = br.eval(
         &page,
         r#"(() => Array.from(document.querySelectorAll(".pa .nav a")).filter((a) => !a.hidden).map((a) => a.textContent))()"#,
     );
-    assert_eq!(visible_nav, json!(["Google Play", "Deutsch (de-DE)"]));
+    assert_eq!(visible_nav, json!(["Deutsch"]));
+    let visible_store = br.eval(
+        &page,
+        r#"(() => ({
+      headings: Array.from(document.querySelectorAll(".pa h2.g")).filter((h) => h.checkVisibility()).map((h) => h.textContent),
+      locales: [...new Set(Array.from(document.querySelectorAll('.pa [data-k="store"]')).filter((a) => !a.hidden).map((a) => a.dataset.l))],
+      compareButtons: Array.from(document.querySelectorAll(".pa .cmpb")).filter((b) => b.checkVisibility()).length,
+    }))()"#,
+    );
+    assert_eq!(visible_store["headings"], json!(["Deutsch"]));
+    assert_eq!(visible_store["locales"], json!(["de"]));
+    assert_eq!(visible_store["compareButtons"], json!(1));
 }
 
 #[test]
@@ -1900,7 +1918,7 @@ fn compare_side_panel_review_fixes_anchor_order_focus_fallback_and_top_padding()
         "drag resize must write the new width (1000 - 500 = 500): {narrow_state}"
     );
 
-    // 3. Browser check for Store locale fallback title ("Store · Svenska (sv) · beside US" and "Store · Deutsch (de-CH) · beside DE")
+    // 3. Browser check for Store locale fallback title ("Store · Svenska · beside US" and "Store · Deutsch (CH) · beside DE")
     let dir2 = mk();
     for loc in ["sv", "de-CH"] {
         let loc_dir = dir2.path().join("store-frames").join(loc);
@@ -1925,8 +1943,8 @@ fn compare_side_panel_review_fixes_anchor_order_focus_fallback_and_top_padding()
     assert_eq!(
         fb_titles,
         json!([
-            "Store · Svenska (sv) · beside US",
-            "Store · Deutsch (de-CH) · beside DE"
+            "Store · Svenska · beside US",
+            "Store · Deutsch (CH) · beside DE"
         ])
     );
 }

@@ -849,38 +849,140 @@ fn strip_width(f: &Path) -> String {
     SIZE_SUFFIX_RE.replace(&norm_stem(f), "").to_string()
 }
 
-fn ends_with_locale(stem: &str, l: &str) -> bool {
-    if l.is_ascii() {
-        let Some(pos) = stem.len().checked_sub(l.len() + 1) else {
-            return false;
-        };
-        stem.as_bytes()[pos] == b'-' && stem[pos + 1..].eq_ignore_ascii_case(l)
+fn norm_locale(tag: &str) -> String {
+    tag.replace('_', "-").to_ascii_lowercase()
+}
+
+fn locale_base(tag: &str) -> &str {
+    tag.split('-').next().unwrap_or(tag)
+}
+
+/// The declared locale a token names. Exact spelling wins; otherwise a bare language and
+/// its regional form name one another (`de` is `de-DE`, and `de-DE` is `de`).
+fn match_locale_token(token: &str, locales: &[String]) -> Option<String> {
+    let token = norm_locale(token);
+    locales
+        .iter()
+        .find(|l| norm_locale(l) == token)
+        .cloned()
+        .or_else(|| {
+            locales
+                .iter()
+                .find(|l| locale_base(&norm_locale(l)) == locale_base(&token))
+                .cloned()
+        })
+}
+
+fn locale_piece(piece: &str, first: bool) -> bool {
+    if first {
+        (piece.len() == 2 || piece.len() == 3) && piece.bytes().all(|b| b.is_ascii_alphabetic())
     } else {
-        stem.ends_with(&format!("-{}", l.to_lowercase()))
+        (piece.len() == 2 && piece.bytes().all(|b| b.is_ascii_alphabetic()))
+            || (piece.len() == 3 && piece.bytes().all(|b| b.is_ascii_digit()))
+            || (piece.len() == 4 && piece.bytes().all(|b| b.is_ascii_alphabetic()))
     }
 }
 
-fn locale_variant(file: &Path, locales: &[String]) -> Option<String> {
-    let stem = norm_stem(file);
-    let mut ls: Vec<&String> = locales.iter().collect();
-    ls.sort_by_key(|x| std::cmp::Reverse(x.len()));
-    for l in ls {
-        if ends_with_locale(&stem, l) {
-            return Some(l.clone());
+/// The locale-looking ending of a file stem, when it is a suffix of a longer name.
+fn trailing_locale_token(stem: &str) -> Option<String> {
+    let parts: Vec<&str> = stem.split(['-', '_']).filter(|p| !p.is_empty()).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    for len in (1..=3).rev() {
+        if parts.len() <= len {
+            continue;
+        }
+        let piece = &parts[parts.len() - len..];
+        if locale_piece(piece[0], true) && piece[1..].iter().all(|p| locale_piece(p, false)) {
+            return Some(piece.join("-"));
         }
     }
     None
 }
 
+fn locale_suffix(file: &Path, locales: &[String]) -> Option<(String, usize)> {
+    let stem = strip_width(file);
+    let token = trailing_locale_token(&stem)?;
+    let locale = match_locale_token(&token, locales)?;
+    Some((locale, token.len() + 1))
+}
+
+#[derive(Clone, Debug, Default)]
+struct PathLanguage {
+    locale: Option<String>,
+    suffix_len: usize,
+    folder: Option<usize>,
+}
+
+/// The one language rule for boards and captures inside a project: a locale suffix in the
+/// file name first, then the nearest folder naming a declared locale; nothing outside the
+/// project counts. `locale` is empty when no declared locale matched.
+fn path_language(ctx: &BuildCache, dir: &Path, file: &Path, locales: &[String]) -> PathLanguage {
+    if let Some((locale, suffix_len)) = locale_suffix(file, locales) {
+        return PathLanguage {
+            locale: Some(locale),
+            suffix_len,
+            folder: None,
+        };
+    }
+    let rel = ctx.rel(dir, file).replace('\\', "/");
+    if rel.split('/').any(|part| part == "..") {
+        return PathLanguage::default();
+    }
+    let parts: Vec<&str> = rel.split('/').collect();
+    for i in (0..parts.len().saturating_sub(1)).rev() {
+        if let Some(locale) = match_locale_token(parts[i], locales) {
+            return PathLanguage {
+                locale: Some(locale),
+                suffix_len: 0,
+                folder: Some(i),
+            };
+        }
+    }
+    PathLanguage::default()
+}
+
+fn path_locale(ctx: &BuildCache, dir: &Path, file: &Path, locales: &[String]) -> Option<String> {
+    path_language(ctx, dir, file, locales)
+        .locale
+        .or_else(|| locales.first().cloned())
+}
+
 fn logical_key(ctx: &BuildCache, dir: &Path, file: &Path, locales: &[String]) -> String {
-    let mut key = ctx.rel(dir, file);
+    let mut key = ctx.rel(dir, file).replace('\\', "/");
     if let Some(pos) = key.rfind('.') {
         key.truncate(pos);
     }
-    if let Some(loc) = locale_variant(file, locales) {
-        let suffix = format!("-{}", loc);
-        if key.to_lowercase().ends_with(&suffix.to_lowercase()) {
-            key.truncate(key.len().saturating_sub(suffix.len()));
+    let language = path_language(ctx, dir, file, locales);
+    if language.suffix_len > 0 {
+        key.truncate(key.len().saturating_sub(language.suffix_len));
+    } else if let Some(folder) = language.folder {
+        let mut parts: Vec<&str> = key.split('/').collect();
+        if folder + 1 < parts.len() {
+            parts.remove(folder);
+            key = parts.join("/");
+        }
+    }
+    key
+}
+
+/// The screen identity of a capture: its width is noise, while the shared language rule
+/// removes the same suffix or language folder as it does for a board.
+fn capture_logical_key(ctx: &BuildCache, dir: &Path, file: &Path, locales: &[String]) -> String {
+    let mut key = ctx.rel(dir, file).replace('\\', "/");
+    if let Some(pos) = key.rfind('.') {
+        key.truncate(pos);
+    }
+    key = SIZE_SUFFIX_RE.replace(&key, "").to_string();
+    let language = path_language(ctx, dir, file, locales);
+    if language.suffix_len > 0 {
+        key.truncate(key.len().saturating_sub(language.suffix_len));
+    } else if let Some(folder) = language.folder {
+        let mut parts: Vec<&str> = key.split('/').collect();
+        if folder + 1 < parts.len() {
+            parts.remove(folder);
+            key = parts.join("/");
         }
     }
     key
@@ -950,7 +1052,7 @@ fn boards_with_ctx(ctx: &BuildCache, s: &Spec, dir: &Path) -> Vec<Board> {
             }
         }
         stem = stem.replace("../", "_up/");
-        let loc = locale_variant(&file, locales).or_else(|| locales.first().cloned());
+        let loc = path_locale(ctx, dir, &file, locales);
         all.push(Board {
             section: section.into(),
             href: url(&ctx.relative_path(out, &file)),
@@ -2213,13 +2315,20 @@ fn resolve_store_sets(
             raw_sets.push((name, ad, by_cc));
         }
     } else if raw_sets.is_empty() {
-        if let Some(frames_pat) =
-            part_obj(s, "store").and_then(|m| opt_string(m.get(yaml_key("frames"))))
-        {
+        let frames_input = part_obj(s, "store").and_then(|m| m.get(yaml_key("frames")));
+        let frames_patterns = listify(frames_input);
+        if !frames_patterns.is_empty() {
             let mut by_cc = HashMap::new();
             let mut any = false;
             for cc in ccs {
-                let files = resolve_pattern_for_country(ctx, s, dir, &frames_pat, cc);
+                let mut files = Vec::new();
+                for frames_pat in &frames_patterns {
+                    for f in resolve_pattern_for_country(ctx, s, dir, frames_pat, cc) {
+                        if !files.contains(&f) {
+                            files.push(f);
+                        }
+                    }
+                }
                 if !files.is_empty() {
                     any = true;
                 }
@@ -3430,10 +3539,7 @@ impl Names {
     fn new(ctx: &BuildCache, s: &Spec, dir: &Path) -> Rc<Self> {
         let mut names = Names {
             dir: dir.to_path_buf(),
-            locales: string_list(get(s, "market.locales"))
-                .iter()
-                .map(|l| l.to_lowercase())
-                .collect(),
+            locales: string_list(get(s, "market.locales")),
             boards: HashMap::new(),
         };
         for b in boards_with_ctx(ctx, s, dir) {
@@ -3456,33 +3562,26 @@ impl Names {
         folders
     }
 
-    /// The declared locale a file stands under: the nearest folder named like one, `de` also for `de-DE`; else the default.
-    fn language(&self, folders: &[String]) -> Option<&String> {
-        let named = |f: &String| {
-            self.locales.iter().find(|l| *l == f).or_else(|| {
-                self.locales
-                    .iter()
-                    .find(|l| l.split('-').next() == Some(f.as_str()))
-            })
-        };
-        folders
-            .iter()
-            .rev()
-            .find_map(named)
-            .or(self.locales.first())
+    /// The declared language of a path by the one rule boards and captures share; an unmarked path is the default.
+    fn language(&self, ctx: &BuildCache, file: &Path) -> Option<String> {
+        path_language(ctx, &self.dir, file, &self.locales)
+            .locale
+            .or_else(|| self.locales.first().cloned())
     }
 
     /// How well a capture's folders fit a board's, the better the greater: the board's folders found in the capture's path
-    /// in the same order, the nearest counting most, then how few are not found.
+    /// in the same order, the nearest counting most, then how few are not found. Another language never fits.
     fn fit(
         &self,
+        ctx: &BuildCache,
         board: &Path,
         at: &[String],
+        capture_file: &Path,
         capture: &[String],
     ) -> Option<(Vec<bool>, Reverse<usize>)> {
-        let own = locale_variant(board, &self.locales);
-        let language = self.language(capture);
-        if language != self.language(at) && language != own.as_ref() {
+        let capture_language = capture_language(ctx, &self.dir, capture_file, &self.locales)
+            .or_else(|| self.locales.first().cloned());
+        if self.language(ctx, board) != capture_language {
             return None;
         }
         let mut left = capture;
@@ -3514,7 +3613,15 @@ impl Captures {
     fn new(ctx: &BuildCache, files: Vec<PathBuf>, names: &Rc<Names>) -> Self {
         let mut by_name = HashMap::<String, Vec<_>>::new();
         for f in files {
-            let name = f.file_name().unwrap_or_default().to_string_lossy();
+            let name = if let Some(w) = file_width(&f) {
+                let logical = capture_probe(&f, &names.locales).1;
+                format!("{logical}-{w}.jpg")
+            } else {
+                f.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string()
+            };
             let entry = by_name.entry(name.to_lowercase()).or_default();
             entry.push((names.folders(ctx, &f), f));
         }
@@ -3529,6 +3636,12 @@ impl Captures {
     fn of(&self, ctx: &BuildCache, board: &Path, w: u32) -> Option<&Path> {
         let base = board.file_name()?.to_string_lossy().to_lowercase();
         let stem = norm_stem(board);
+        let logical = logical_key(ctx, &self.names.dir, board, &self.names.locales);
+        let logical_stem = logical
+            .rsplit('/')
+            .next()
+            .unwrap_or(&logical)
+            .to_lowercase();
         let at = self.names.folders(ctx, board);
         let rivals: Vec<_> = self
             .names
@@ -3538,7 +3651,9 @@ impl Captures {
             .flatten()
             .filter(|(folders, _, width)| *folders != at && *width == w)
             .collect();
-        let mut found: Vec<_> = [&base, &stem]
+        let mut spellings = vec![base, stem, logical_stem];
+        spellings.dedup();
+        let mut found: Vec<_> = spellings
             .iter()
             .enumerate()
             .flat_map(|(spelling, name)| {
@@ -3546,10 +3661,10 @@ impl Captures {
                 named.into_iter().flatten().map(move |c| (spelling, c))
             })
             .filter_map(|(spelling, (folders, file))| {
-                let fit = self.names.fit(board, &at, folders)?;
+                let fit = self.names.fit(ctx, board, &at, file, folders)?;
                 let theirs = rivals
                     .iter()
-                    .filter_map(|(at, b, _)| self.names.fit(b, at, folders))
+                    .filter_map(|(at, b, _)| self.names.fit(ctx, b, at, file, folders))
                     .max();
                 (theirs.as_ref() < Some(&fit))
                     .then_some(((Reverse(fit), folders.len(), spelling), file))
@@ -3688,27 +3803,59 @@ struct CaptureIdx {
     loc: Option<String>,
 }
 
-fn capture_index(files: &[PathBuf], locales: &[String]) -> Vec<CaptureIdx> {
+/// A capture in the shape the shared path-language rule reads: its legacy `<locale>-<board>`
+/// spelling becomes the canonical `<board>-<locale>` suffix for detection only.
+fn capture_probe(file: &Path, locales: &[String]) -> (PathBuf, String) {
+    let stripped = strip_width(file);
+    if let Some((_, suffix_len)) = locale_suffix(file, locales) {
+        let mut name = stripped.clone();
+        name.truncate(name.len().saturating_sub(suffix_len));
+        return (file.to_path_buf(), name);
+    }
+    let prefixed = CAPTURE_LOCALE_RE.captures(&stripped).and_then(|c| {
+        let raw = c.get(1)?.as_str();
+        match_locale_token(raw, locales).map(|_| {
+            (
+                raw.to_string(),
+                c.get(2).map(|x| x.as_str().to_string()).unwrap_or_default(),
+            )
+        })
+    });
+    if let Some((raw, rest)) = prefixed {
+        let mut probe = file.to_path_buf();
+        let ext = file
+            .extension()
+            .and_then(|x| x.to_str())
+            .map(|x| format!(".{x}"))
+            .unwrap_or_default();
+        probe.set_file_name(format!("{rest}-{raw}{ext}"));
+        (probe, rest)
+    } else {
+        (file.to_path_buf(), stripped)
+    }
+}
+
+fn capture_language(
+    ctx: &BuildCache,
+    dir: &Path,
+    file: &Path,
+    locales: &[String],
+) -> Option<String> {
+    let (probe, _) = capture_probe(file, locales);
+    path_language(ctx, dir, &probe, locales).locale
+}
+
+fn capture_index(
+    ctx: &BuildCache,
+    dir: &Path,
+    files: &[PathBuf],
+    locales: &[String],
+) -> Vec<CaptureIdx> {
     files
         .iter()
         .map(|f| {
-            let stripped = strip_width(f);
-            let (raw, n) = CAPTURE_LOCALE_RE
-                .captures(&stripped)
-                .map(|c| {
-                    (
-                        Some(c.get(1).unwrap().as_str().to_string()),
-                        c.get(2).unwrap().as_str().to_string(),
-                    )
-                })
-                .unwrap_or((None, stripped));
-            let loc = raw.and_then(|r| {
-                locales
-                    .iter()
-                    .find(|l| l.eq_ignore_ascii_case(&r))
-                    .cloned()
-                    .or(Some(r))
-            });
+            let (_, n) = capture_probe(f, locales);
+            let loc = capture_language(ctx, dir, f, locales);
             CaptureIdx {
                 f: f.clone(),
                 n,
@@ -3718,8 +3865,15 @@ fn capture_index(files: &[PathBuf], locales: &[String]) -> Vec<CaptureIdx> {
         .collect()
 }
 
-fn capture_matches(idx: &[CaptureIdx], board: &Path) -> Vec<CaptureIdx> {
-    let stem = norm_stem(board);
+fn capture_matches(
+    ctx: &BuildCache,
+    dir: &Path,
+    idx: &[CaptureIdx],
+    board: &Path,
+    locales: &[String],
+) -> Vec<CaptureIdx> {
+    let key = logical_key(ctx, dir, board, locales).to_lowercase();
+    let stem = key.rsplit('/').next().unwrap_or(&key);
     idx.iter()
         .filter(|x| {
             !x.n.is_empty()
@@ -3916,7 +4070,7 @@ fn section_boards(
             if superseded.contains(&base) || superseded.contains(&key.to_lowercase()) {
                 continue;
             }
-            let loc = locale_variant(&f, &locales).unwrap_or_else(|| dflt.clone());
+            let loc = path_locale(ctx, dir, &f, &locales).unwrap_or_else(|| dflt.clone());
             let title = titleize(key.rsplit('/').next().unwrap_or(&key));
             rows.entry(key.clone())
                 .or_insert_with(|| RowPack {
@@ -3977,15 +4131,15 @@ fn section_boards(
         };
         let now = if let Some(sc_now) = sc.get(yaml_key("now")) {
             let now_files = ctx.scan_files(dir, Some(sc_now), true);
-            Rc::new(capture_index(&now_files, &locales))
+            Rc::new(capture_index(ctx, dir, &now_files, &locales))
         } else if !ctx.remember {
             let now_files = ctx.scan_files(dir, book.get(yaml_key("now")), true);
-            Rc::new(capture_index(&now_files, &locales))
+            Rc::new(capture_index(ctx, dir, &now_files, &locales))
         } else {
             default_now
                 .get_or_insert_with(|| {
                     let now_files = ctx.scan_files(dir, book.get(yaml_key("now")), true);
-                    Rc::new(capture_index(&now_files, &locales))
+                    Rc::new(capture_index(ctx, dir, &now_files, &locales))
                 })
                 .clone()
         };
@@ -4016,6 +4170,7 @@ fn render_section_rows(
     only_steps: bool,
 ) -> String {
     let dflt = first_locale(s);
+    let locales = string_list(get(s, "market.locales"));
     let at: HashMap<String, &StepPack> = steps
         .iter()
         .filter(|st| !st.key.is_empty())
@@ -4046,6 +4201,21 @@ fn render_section_rows(
             let mut fs = String::new();
             let mut sorted = row.boards.clone();
             sorted.sort_by(|a, b| a.locale.cmp(&b.locale));
+            let caps = sorted
+                .first()
+                .map(|b| capture_matches(ctx, dir, now, &b.file, &locales))
+                .unwrap_or_default();
+            let capture_locale = |x: &CaptureIdx| x.loc.clone().unwrap_or_else(|| dflt.clone());
+            let mut overlays = HashMap::<String, PathBuf>::new();
+            for x in &caps {
+                overlays
+                    .entry(capture_locale(x))
+                    .or_insert_with(|| x.f.clone());
+            }
+            let overlay_files: HashSet<PathBuf> = sorted
+                .iter()
+                .filter_map(|b| overlays.get(&b.locale).cloned())
+                .collect();
             for (bi, b) in sorted.iter().enumerate() {
                 let phone = opt_string(sc.get(yaml_key("size"))).unwrap_or_else(|| {
                     if prefix == "m" {
@@ -4055,12 +4225,7 @@ fn render_section_rows(
                     }
                 }) != "web";
                 let (w, h) = if phone { PHONE_SIZE } else { WEB_SIZE };
-                let caps = capture_matches(now, &b.file);
-                let over = caps
-                    .iter()
-                    .find(|x| x.loc.clone().unwrap_or_else(|| dflt.clone()) == dflt)
-                    .or_else(|| caps.first())
-                    .map(|x| x.f.clone());
+                let over = overlays.get(&b.locale).cloned();
                 let kinds: Vec<&str> = if over.is_some() {
                     vec!["live", "board"]
                 } else {
@@ -4092,8 +4257,8 @@ fn render_section_rows(
                     over.as_deref(),
                 ));
                 if bi == 0 {
-                    for x in caps.iter().filter(|x| Some(&x.f) != over.as_ref()) {
-                        let loc = x.loc.clone().unwrap_or_else(|| dflt.clone());
+                    for x in caps.iter().filter(|x| !overlay_files.contains(&x.f)) {
+                        let loc = capture_locale(x);
                         fs.push_str(&shot_fig(
                             ctx,
                             out,
@@ -4172,6 +4337,7 @@ fn board_rows(
         None
     };
     let dflt = first_locale(s);
+    let locales = string_list(get(s, "market.locales"));
     let beside = ctx.beside(s, dir);
     let secs = section_boards(ctx, s, dir, book, &names, flow_captures.as_ref());
     let media = if prefix == "d" {
@@ -4229,7 +4395,9 @@ fn board_rows(
                                 .filter(|f| f.exists())
                                 .map(|f| {
                                     let is_phone = prefix == "m";
-                                    frame_fig(ctx, &f, &titleize(f.file_stem().and_then(|x| x.to_str()).unwrap_or("")), if is_phone { 390 } else { 1280 }, if is_phone { 844 } else { 800 }, flow_captures.as_deref().unwrap(), dir, out, &dflt, &["board"], &logical_key(ctx, dir, &f, std::slice::from_ref(&dflt)), None, None, None)
+                                    let flow_locale = path_locale(ctx, dir, &f, &locales).unwrap_or_else(|| dflt.clone());
+                                    let key = logical_key(ctx, dir, &f, &locales);
+                                    frame_fig(ctx, &f, &titleize(f.file_stem().and_then(|x| x.to_str()).unwrap_or("")), if is_phone { 390 } else { 1280 }, if is_phone { 844 } else { 800 }, flow_captures.as_deref().unwrap(), dir, out, &flow_locale, &["board"], &key, None, None, None)
                                 })
                                 .join("<span class=\"arr\">→</span>");
                             format!(
@@ -4414,28 +4582,8 @@ fn landing_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, landing: &Ma
             .captures(f.file_name().and_then(|x| x.to_str()).unwrap_or_default())
             .and_then(|c| c.get(1).unwrap().as_str().parse::<u32>().ok())
             .unwrap_or(1280);
-        let relpath = ctx.rel(dir, &f).replace('\\', "/");
-        let mut parts: Vec<&str> = relpath.split('/').collect();
-        let at = parts
-            .iter()
-            .position(|x| locales.iter().any(|l| l.eq_ignore_ascii_case(x)));
-        let locale = at
-            .map(|i| {
-                locales
-                    .iter()
-                    .find(|l| l.eq_ignore_ascii_case(parts[i]))
-                    .cloned()
-                    .unwrap_or_else(|| parts[i].to_string())
-            })
-            .unwrap_or_else(|| dflt.clone());
-        if let Some(i) = at {
-            parts.remove(i);
-        }
-        let mut logical = parts.join("/");
-        if let Some(pos) = logical.rfind('.') {
-            logical.truncate(pos);
-        }
-        logical = SIZE_SUFFIX_RE.replace(&logical, "").to_string();
+        let locale = path_locale(ctx, dir, &f, &locales).unwrap_or_else(|| dflt.clone());
+        let logical = capture_logical_key(ctx, dir, &f, &locales);
         let generated = logical.starts_with("book/shots/landing/");
         let label = if generated {
             logical
@@ -4457,8 +4605,8 @@ fn landing_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, landing: &Ma
         g.files.push((f, w, locale));
     }
     let page_rows = groups
-        .values()
-        .map(|g| {
+        .iter()
+        .map(|(logical, g)| {
             let mut fsvec = g.files.clone();
             fsvec.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
             let fs = fsvec
@@ -4467,7 +4615,7 @@ fn landing_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, landing: &Ma
                     let wide = *w > 500;
                     let (bw, bh) = if wide { (448, 280) } else { (179, 388) };
                     let r = e(ctx.rel_media(out, f));
-                    let key = format!("{}#{}", strip_width(f), w);
+                    let key = format!("{}#{}", logical, w);
                     fig(
                         "lv",
                         loc,
@@ -4586,10 +4734,7 @@ fn web_map_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, web: &Mappin
         sections.push(m);
     }
     let beside = ctx.beside(s, dir);
-    let lower_locales: Vec<String> = string_list(get(s, "market.locales"))
-        .iter()
-        .map(|x| x.to_lowercase())
-        .collect();
+    let locales: Vec<String> = string_list(get(s, "market.locales"));
     let dflt = first_locale(s);
     let body = sections
         .iter()
@@ -4619,22 +4764,36 @@ fn web_map_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, web: &Mappin
                     let narrow = width <= 500;
                     let target = m.get("target").and_then(|x| x.as_str()).map(|x| base.join(x));
                     let target_exists = target.as_ref().map(|x| x.exists()).unwrap_or(false);
-                    let key_base = target.as_ref().map(|t| logical_key(ctx, &base, t, &lower_locales)).unwrap_or_else(|| if now.is_empty() { "missing".into() } else { now.to_string() });
+                    let target_locale = target
+                        .as_ref()
+                        .map(|t| path_locale(ctx, dir, t, &locales).unwrap_or_else(|| dflt.clone()))
+                        .unwrap_or_else(|| dflt.clone());
+                    let key_base = target.as_ref().map(|t| logical_key(ctx, dir, t, &locales)).unwrap_or_else(|| if now.is_empty() { "missing".into() } else { now.to_string() });
                     let nf = if now.is_empty() { None } else { now_by_name.get(&now.rsplit('/').next().unwrap_or(now).to_lowercase()).or_else(|| now_by_name.get(&now.rsplit('/').next().unwrap_or(now).replace(".png", ".jpg").to_lowercase())).cloned() };
+                    let nf_locale = nf
+                        .as_ref()
+                        .and_then(|f| capture_language(ctx, dir, f, &locales))
+                        .unwrap_or_else(|| dflt.clone());
+                    let own_now = if target_exists && nf_locale == target_locale {
+                        nf.as_deref()
+                    } else {
+                        None
+                    };
+                    let row_locale = if target_exists { target_locale.clone() } else { nf_locale.clone() };
                     let nowfig = if !now.is_empty() {
                         if target_exists {
-                            let html = frame_fig(ctx, target.as_ref().unwrap(), "Now", if narrow { 390 } else { 1280 }, if narrow { 844 } else { 800 }, &renders, dir, out, &dflt, &["live", "board"], &format!("{key_base}#{width}#now"), Some("Now"), None, nf.as_deref());
+                            let html = frame_fig(ctx, target.as_ref().unwrap(), "Now", if narrow { 390 } else { 1280 }, if narrow { 844 } else { 800 }, &renders, dir, out, &row_locale, &["live", "board"], &format!("{key_base}#{width}#now"), Some("Now"), None, own_now);
                             html.replacen("<figure class=\"", "<figure class=\"c ", 1)
                         } else if let Some(nf) = nf {
-                            shot_fig(ctx, out, &nf, Some(&dflt), "live", None, &format!("{key_base}#{width}#now"), !narrow, Some("Now"), Some(&format!("s {} pair", if narrow { "n" } else { "w" })))
+                            shot_fig(ctx, out, &nf, Some(&nf_locale), "live", None, &format!("{key_base}#{width}#now"), !narrow, Some("Now"), Some(&format!("s {} pair", if narrow { "n" } else { "w" })))
                         } else {
-                            fig(&format!("s {} pair", if narrow { "n" } else { "w" }), &dflt, "live", &["live"], &format!("{key_base}#{width}#now"), "<div class=\"sh none\">Not captured here</div><figcaption><b>Now</b></figcaption>".into())
+                            fig(&format!("s {} pair", if narrow { "n" } else { "w" }), &row_locale, "live", &["live"], &format!("{key_base}#{width}#now"), "<div class=\"sh none\">Not captured here</div><figcaption><b>Now</b></figcaption>".into())
                         }
                     } else {
-                        fig(&format!("s {} pair", if narrow { "n" } else { "w" }), &dflt, "live", &["live"], &format!("{key_base}#{width}#now"), "<div class=\"sh none\">Not on the web yet</div><figcaption><b>Now</b></figcaption>".into())
+                        fig(&format!("s {} pair", if narrow { "n" } else { "w" }), &row_locale, "live", &["live"], &format!("{key_base}#{width}#now"), "<div class=\"sh none\">Not on the web yet</div><figcaption><b>Now</b></figcaption>".into())
                     };
                     let targetfig = if target_exists {
-                        frame_fig(ctx, target.as_ref().unwrap(), "Target", if narrow { 390 } else { 1280 }, if narrow { 844 } else { 800 }, &renders, dir, out, &dflt, &["board"], &format!("{key_base}#{width}#target"), Some("Target"), None, None)
+                        frame_fig(ctx, target.as_ref().unwrap(), "Target", if narrow { 390 } else { 1280 }, if narrow { 844 } else { 800 }, &renders, dir, out, &row_locale, &["board"], &format!("{key_base}#{width}#target"), Some("Target"), None, None)
                     } else {
                         String::new()
                     };
@@ -4654,37 +4813,266 @@ fn web_map_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, web: &Mappin
     format!("<p class=\"note\">Each row: <b>Now</b>, the current build, then <b>Target</b>, the design board. A missing Now falls back to its board.</p>{}{}", nav_for("w", &sections.iter().map(|x| opt_string(x.get(yaml_key("section"))).unwrap_or_default()).collect::<Vec<_>>()), body)
 }
 
-fn locale_label(loc: &str) -> String {
-    let base = loc.split('-').next().unwrap_or(loc);
-    match base.to_lowercase().as_str() {
-        "en" => "English".into(),
-        "de" => "Deutsch".into(),
-        "es" => "Español".into(),
-        "fr" => "Français".into(),
-        "it" => "Italiano".into(),
-        "pt" => "Português".into(),
-        "nl" => "Nederlands".into(),
-        "sv" => "Svenska".into(),
-        "da" => "Dansk".into(),
-        "nb" | "nn" | "no" => "Norsk".into(),
-        "fi" => "Suomi".into(),
-        "cs" => "Čeština".into(),
-        "pl" => "Polski".into(),
-        "uk" => "Українська".into(),
-        "ru" => "Русский".into(),
-        "tr" => "Türkçe".into(),
-        "zh" => "中文".into(),
-        "ja" => "日本語".into(),
-        "ko" => "한국어".into(),
-        "vi" => "Tiếng Việt".into(),
-        "th" => "ไทย".into(),
-        "id" => "Bahasa Indonesia".into(),
-        other => {
-            let mut c = other.chars();
-            c.next()
-                .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
-                .unwrap_or_else(|| loc.to_string())
+fn native_language_name(base: &str) -> Option<&'static str> {
+    Some(match base {
+        "ar" => "العربية",
+        "bn" => "বাংলা",
+        "ca" => "Català",
+        "cs" => "Čeština",
+        "da" => "Dansk",
+        "de" => "Deutsch",
+        "el" => "Ελληνικά",
+        "en" => "English",
+        "es" => "Español",
+        "fi" => "Suomi",
+        "fr" => "Français",
+        "gu" => "ગુજરાતી",
+        "he" => "עברית",
+        "hi" => "हिन्दी",
+        "hr" => "Hrvatski",
+        "hu" => "Magyar",
+        "id" => "Bahasa Indonesia",
+        "it" => "Italiano",
+        "ja" => "日本語",
+        "kn" => "ಕನ್ನಡ",
+        "ko" => "한국어",
+        "ml" => "മലയാളം",
+        "mr" => "मराठी",
+        "ms" => "Bahasa Melayu",
+        "nb" | "nn" | "no" => "Norsk",
+        "nl" => "Nederlands",
+        "or" => "ଓଡ଼ିଆ",
+        "pa" => "ਪੰਜਾਬੀ",
+        "pl" => "Polski",
+        "pt" => "Português",
+        "ro" => "Română",
+        "ru" => "Русский",
+        "sk" => "Slovenčina",
+        "sl" => "Slovenščina",
+        "sv" => "Svenska",
+        "ta" => "தமிழ்",
+        "te" => "తెలుగు",
+        "th" => "ไทย",
+        "tr" => "Türkçe",
+        "uk" => "Українська",
+        "ur" => "اردو",
+        "vi" => "Tiếng Việt",
+        "zh" => "中文",
+        _ => return None,
+    })
+}
+
+fn locale_region_display(tag: &str) -> Option<String> {
+    let region = norm_locale(tag)
+        .split('-')
+        .skip(1)
+        .find(|p| {
+            (p.len() == 2 && p.bytes().all(|b| b.is_ascii_alphabetic()))
+                || (p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit()))
+        })?
+        .to_uppercase();
+    Some(if region == "GB" { "UK".into() } else { region })
+}
+
+/// A language named in itself. When one language stands in the list twice, regional entries
+/// carry their region; an unknown language stays its code, never a made-up name.
+fn locale_label(loc: &str, declared: &[String]) -> String {
+    let norm = norm_locale(loc);
+    if norm == "zh-hans" {
+        return "简体中文".into();
+    }
+    if norm == "zh-hant" {
+        return "繁體中文".into();
+    }
+    let base = locale_base(&norm);
+    let Some(name) = native_language_name(base) else {
+        return norm.to_uppercase();
+    };
+    let same_language = declared
+        .iter()
+        .filter(|x| locale_base(&norm_locale(x)) == base)
+        .count();
+    if same_language > 1 {
+        let disambiguator = locale_region_display(&norm).unwrap_or_else(|| norm.to_uppercase());
+        return format!("{name} ({disambiguator})");
+    }
+    name.to_string()
+}
+
+#[derive(Clone)]
+struct StoreTile {
+    file: PathBuf,
+    key: String,
+    id: String,
+    shared: bool,
+}
+
+struct StoreTiles {
+    localized: Vec<Vec<StoreTile>>,
+    shared: Vec<StoreTile>,
+}
+
+impl StoreTiles {
+    fn files_for(&self, locale_index: usize) -> Vec<StoreTile> {
+        let mut out = self
+            .localized
+            .get(locale_index)
+            .cloned()
+            .unwrap_or_default();
+        out.extend(self.shared.iter().cloned());
+        out.sort_by(|a, b| a.file.cmp(&b.file).then_with(|| a.key.cmp(&b.key)));
+        out.dedup_by(|a, b| a.file == b.file && a.key == b.key);
+        out
+    }
+
+    fn has_files(&self, locale_index: usize) -> bool {
+        self.localized
+            .get(locale_index)
+            .map(|x| !x.is_empty())
+            .unwrap_or(false)
+            || !self.shared.is_empty()
+    }
+
+    fn has_elsewhere(&self, locale_index: usize) -> bool {
+        self.localized
+            .iter()
+            .enumerate()
+            .any(|(i, files)| i != locale_index && !files.is_empty())
+    }
+
+    fn paths_for(&self, locale_index: usize) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = self
+            .files_for(locale_index)
+            .into_iter()
+            .map(|x| x.file)
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+}
+
+fn scan_store_pattern(ctx: &BuildCache, dir: &Path, raw: &str) -> Vec<PathBuf> {
+    let mut files = ctx.scan_files(dir, Some(&Value::String(raw.to_string())), true);
+    if FLAT_GLOB_RE.is_match(raw) {
+        let alt = FLAT_EXT_RE.replace(raw, "**/*.jpg").to_string();
+        files.extend(ctx.scan_files(dir, Some(&Value::String(alt)), true));
+        files.sort();
+        files.dedup();
+    }
+    files
+}
+
+fn store_pattern_base(dir: &Path, pattern: &str) -> String {
+    let abs = dir.join(pattern);
+    let patstr = abs.to_string_lossy().to_string();
+    let magic = patstr
+        .find(['*', '?', '{', '}', '[', ']'])
+        .unwrap_or(patstr.len());
+    if magic < patstr.len() {
+        patstr[..magic].to_string()
+    } else {
+        format!("{}/", abs.parent().unwrap_or(dir).to_string_lossy())
+    }
+}
+
+fn store_tile(ctx: &BuildCache, dir: &Path, base: &str, file: &Path, shared: bool) -> StoreTile {
+    let fs = file.to_string_lossy().replace('\\', "/");
+    let key = if fs.starts_with(base) {
+        fs[base.len()..].to_string()
+    } else {
+        file.file_name()
+            .and_then(|x| x.to_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    StoreTile {
+        file: file.to_path_buf(),
+        key,
+        id: ctx.rel(dir, file).replace('\\', "/"),
+        shared,
+    }
+}
+
+fn store_dir_name(store: &Mapping, loc: &str) -> String {
+    obj(store.get(yaml_key("dirs")))
+        .and_then(|m| {
+            m.iter().find_map(|(k, v)| {
+                if value_string(k).eq_ignore_ascii_case(loc) {
+                    Some(value_string(v))
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or_else(|| loc.to_string())
+}
+
+/// The files of one store kind per language. A `{locale}` pattern is expanded through
+/// `dirs`; a pattern without it is shared and is copied into every language view.
+fn store_input_tiles(
+    ctx: &BuildCache,
+    dir: &Path,
+    store: &Mapping,
+    input: Option<&Value>,
+    locales: &[String],
+) -> StoreTiles {
+    let mut localized = vec![Vec::<StoreTile>::new(); locales.len()];
+    let mut shared = Vec::<StoreTile>::new();
+    for raw in listify(input) {
+        if raw.contains("{locale}") {
+            for (i, loc) in locales.iter().enumerate() {
+                let expanded = raw.replace("{locale}", &store_dir_name(store, loc));
+                let base = store_pattern_base(dir, &expanded);
+                let mut tiles: Vec<_> = scan_store_pattern(ctx, dir, &expanded)
+                    .iter()
+                    .map(|f| store_tile(ctx, dir, &base, f, false))
+                    .collect();
+                localized[i].append(&mut tiles);
+            }
+        } else {
+            let base = store_pattern_base(dir, &raw);
+            let mut tiles: Vec<_> = scan_store_pattern(ctx, dir, &raw)
+                .iter()
+                .map(|f| store_tile(ctx, dir, &base, f, true))
+                .collect();
+            shared.append(&mut tiles);
         }
+    }
+    for tiles in localized.iter_mut().chain(std::iter::once(&mut shared)) {
+        tiles.sort_by(|a, b| a.file.cmp(&b.file).then_with(|| a.key.cmp(&b.key)));
+        tiles.dedup_by(|a, b| a.file == b.file && a.key == b.key && a.shared == b.shared);
+    }
+    StoreTiles { localized, shared }
+}
+
+fn shared_mark(html: String, id: &str) -> String {
+    html.replacen(
+        " data-k=",
+        &format!(" data-shared=\"{}\" data-k=", e(id)),
+        1,
+    )
+}
+
+fn store_frame_tile(
+    ctx: &BuildCache,
+    out: &Path,
+    tile: &StoreTile,
+    loc: &str,
+    name: &str,
+    kind: &str,
+) -> String {
+    let r = e(ctx.rel_media(out, &tile.file));
+    let key_prefix = if kind == "frames" {
+        "store".to_string()
+    } else {
+        format!("store-{kind}")
+    };
+    let html = format!("<a href=\"{r}\" target=\"_blank\" data-l=\"{}\" data-k=\"store\" data-kinds=\"store\" data-key=\"{}-{}\"><img src=\"{r}\" loading=\"lazy\" alt=\"{} · {}\"></a>", e(loc), e(&key_prefix), e(&tile.key), e(name), e(tile.file.file_name().and_then(|x| x.to_str()).unwrap_or("")));
+    if tile.shared {
+        shared_mark(html, &format!("{kind}:{}", tile.id))
+    } else {
+        html
     }
 }
 
@@ -4696,117 +5084,35 @@ fn store_part(
     store: &Mapping,
     allow_compare: bool,
 ) -> (String, Vec<PanelSet>) {
-    let play_files = ctx.scan_files(dir, store.get(yaml_key("play")), true);
-    let play = if !play_files.is_empty() {
-        format!(
-            "<h2 class=\"g\" id=\"as-play\">Google Play</h2><div class=\"asc\">{}</div>",
-            play_files
-                .iter()
-                .map(|f| shot_fig(
-                    ctx,
-                    out,
-                    f,
-                    None,
-                    "store",
-                    None,
-                    &format!(
-                        "play-{}",
-                        f.file_name().and_then(|x| x.to_str()).unwrap_or("")
-                    ),
-                    true,
-                    Some(&titleize(
-                        f.file_stem().and_then(|x| x.to_str()).unwrap_or("")
-                    )),
-                    None
-                ))
-                .join("")
-        )
-    } else {
-        String::new()
-    };
-    let locales = string_list(get(s, "market.locales"));
+    let mut locales = string_list(get(s, "market.locales"));
+    if locales.is_empty() {
+        locales.push(first_locale(s));
+    }
     let ccs = countries(s);
     let unlisted: HashSet<String> = listify(store.get(yaml_key("unlisted")))
         .into_iter()
         .map(|x| x.to_lowercase())
         .collect();
-    let dir_name = |loc: &str| {
-        obj(store.get(yaml_key("dirs")))
-            .and_then(|m| {
-                m.get(yaml_key(loc))
-                    .or_else(|| m.get(yaml_key(&loc.to_lowercase())))
-            })
-            .map(value_string)
-            .unwrap_or_else(|| loc.to_string())
-    };
-    let title = |loc: &str| {
+    let frames = store_input_tiles(ctx, dir, store, store.get(yaml_key("frames")), &locales);
+    let large = store_input_tiles(ctx, dir, store, store.get(yaml_key("large")), &locales);
+    let play = store_input_tiles(ctx, dir, store, store.get(yaml_key("play")), &locales);
+
+    let mut panel_sets = Vec::new();
+    let mut secs = String::new();
+    for (li, loc) in locales.iter().enumerate() {
+        let plain_name = locale_label(loc, &locales);
         let suffix = if unlisted.contains(&loc.to_lowercase()) {
             " · no store listing yet"
         } else {
             ""
         };
-        format!("{} ({}{})", locale_label(loc), dir_name(loc), suffix)
-    };
-    let mut title_counts = BTreeMap::<String, usize>::new();
-    for loc in &locales {
-        *title_counts.entry(title(loc)).or_insert(0) += 1;
-    }
-    let mut panel_sets = Vec::new();
-    let mut secs = String::new();
-    for loc in &locales {
-        let d = dir_name(loc);
-        let pattern = dir.join(
-            opt_string(store.get(yaml_key("frames")))
-                .unwrap_or_default()
-                .replace("{locale}", &d),
-        );
-        let mut files = ctx.scan_files(
-            dir,
-            Some(&Value::String(pattern.to_string_lossy().to_string())),
-            true,
-        );
-        let patstr = pattern.to_string_lossy().to_string();
-        if FLAT_GLOB_RE.is_match(&patstr) {
-            let alt = FLAT_EXT_RE.replace(&patstr, "**/*.jpg").to_string();
-            files.extend(ctx.scan_files(dir, Some(&Value::String(alt)), true));
-            files.sort();
-            files.dedup();
-        }
-        let name = title(loc);
-        let magic = patstr
-            .find(['*', '?', '{', '}', '[', ']'])
-            .unwrap_or(patstr.len());
-        let base = if magic < patstr.len() {
-            patstr[..magic].to_string()
-        } else {
-            format!("{}/", pattern.parent().unwrap_or(dir).to_string_lossy())
-        };
-        let tiles = files
-            .iter()
-            .map(|f| {
-                let r = e(ctx.rel_media(out, f));
-                let fs = f.to_string_lossy().replace('\\', "/");
-                let key = if fs.starts_with(&base) {
-                    fs[base.len()..].to_string()
-                } else {
-                    f.file_name()
-                        .and_then(|x| x.to_str())
-                        .unwrap_or("")
-                        .to_string()
-                };
-                format!("<a href=\"{r}\" target=\"_blank\" data-l=\"{}\" data-k=\"store\" data-kinds=\"store\" data-key=\"store-{}\"><img src=\"{r}\" loading=\"lazy\" alt=\"{} · {}\"></a>", e(loc), e(&key), e(&name), e(f.file_name().and_then(|x| x.to_str()).unwrap_or("")))
-            })
-            .join("");
-        let cmp_btn = if allow_compare && !files.is_empty() {
+        let name = format!("{plain_name}{suffix}");
+        let frame_files = frames.paths_for(li);
+        let cmp_btn = if allow_compare && !frame_files.is_empty() {
             let set_id = format!("store-{}", slug(loc));
+            let d = store_dir_name(store, loc);
             let (cc, matched) = country_for_locale(&d, loc, &ccs);
-            let panel_name = if title_counts.get(&name).copied().unwrap_or(0) > 1
-                && !d.eq_ignore_ascii_case(loc)
-            {
-                format!("{name} · {loc}")
-            } else {
-                name.clone()
-            };
+            let panel_name = plain_name.clone();
             let label = if matched {
                 format!("Store · {panel_name}")
             } else {
@@ -4818,7 +5124,7 @@ fn store_part(
                 label: label.clone(),
                 cc,
                 ad: false,
-                frames: expand_slices(files, 1),
+                frames: expand_slices(frame_files, 1),
             });
             format!(
                 "<div class=\"cmp-act\"><button type=\"button\" class=\"cmpb\" data-cmp=\"{}\" aria-pressed=\"false\" aria-label=\"Compare {}\">+ Compare</button></div>",
@@ -4829,36 +5135,104 @@ fn store_part(
             String::new()
         };
         secs.push_str(&format!(
-            "<h2 class=\"g\" id=\"as-{}\">{}</h2>{cmp_btn}{}",
+            "<div class=\"sl\" data-l=\"{}\" data-k=\"store\" data-kinds=\"store\" data-key=\"store-block-{}\"><h2 class=\"g\" id=\"as-{}\" data-l=\"{}\" data-k=\"store\" data-kinds=\"store\" data-key=\"store-language-{}\"><bdi>{}</bdi></h2>{cmp_btn}",
             e(loc),
-            e(&name),
-            if tiles.is_empty() {
-                format!(
-                    "<p class=\"note\" data-l=\"{}\" data-k=\"store\">No store frames yet.</p>",
-                    e(loc)
-                )
-            } else {
-                format!("<div class=\"asf\">{tiles}</div>")
-            }
+            e(&slug(loc)),
+            e(loc),
+            e(loc),
+            e(&slug(loc)),
+            e(&name)
         ));
+
+        for (kind, heading, missing, tiles) in [
+            (
+                "frames",
+                "Phone frames",
+                "No phone frames in this language.",
+                &frames,
+            ),
+            (
+                "large",
+                "Large phone frames",
+                "No large phone frames in this language.",
+                &large,
+            ),
+            (
+                "play",
+                "Google Play",
+                "No Google Play assets in this language.",
+                &play,
+            ),
+        ] {
+            let mine = tiles.files_for(li);
+            let any_language = (0..locales.len()).any(|i| tiles.has_files(i));
+            if !any_language {
+                continue;
+            }
+            secs.push_str(&format!("<h4 class=\"sub\">{heading}</h4>"));
+            if mine.is_empty() {
+                if tiles.has_elsewhere(li) {
+                    secs.push_str(&format!(
+                        "<p class=\"note\" data-l=\"{}\" data-k=\"store\" data-kinds=\"store\" data-key=\"store-empty-{}-{}\">{}</p>",
+                        e(loc),
+                        e(kind),
+                        e(&slug(loc)),
+                        missing
+                    ));
+                }
+                continue;
+            }
+            if kind == "play" {
+                let tiles_html = mine
+                    .iter()
+                    .map(|tile| {
+                        let stem = tile.file.file_stem().and_then(|x| x.to_str()).unwrap_or("");
+                        let html = shot_fig(
+                            ctx,
+                            out,
+                            &tile.file,
+                            Some(loc),
+                            "store",
+                            None,
+                            &format!("store-play-{}", tile.key),
+                            true,
+                            Some(&titleize(stem)),
+                            None,
+                        );
+                        if tile.shared {
+                            shared_mark(html, &format!("play:{}", tile.id))
+                        } else {
+                            html
+                        }
+                    })
+                    .join("");
+                secs.push_str(&format!("<div class=\"asc\">{tiles_html}</div>"));
+            } else {
+                let tiles_html = mine
+                    .iter()
+                    .map(|tile| store_frame_tile(ctx, out, tile, loc, &plain_name, kind))
+                    .join("");
+                let cls = if kind == "large" { "asl" } else { "asf" };
+                secs.push_str(&format!("<div class=\"{cls}\">{tiles_html}</div>"));
+            }
+        }
+        secs.push_str("</div>");
     }
     let nav = if !locales.is_empty() {
         format!(
-            "<div class=\"nav\">{}{}</div>",
-            if play.is_empty() {
-                String::new()
-            } else {
-                "<a href=\"#as-play\">Google Play</a>".into()
-            },
+            "<div class=\"nav\">{}</div>",
             locales
                 .iter()
-                .map(|loc| format!("<a href=\"#as-{}\">{}</a>", e(loc), e(title(loc))))
+                .map(|loc| {
+                    let label = locale_label(loc, &locales);
+                    format!("<a href=\"#as-{}\"><bdi>{}</bdi></a>", e(loc), e(&label))
+                })
                 .join("")
         )
     } else {
         String::new()
     };
-    (nav + &play + &secs, panel_sets)
+    (nav + &secs, panel_sets)
 }
 
 fn reference_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path) -> String {
@@ -4999,7 +5373,7 @@ const DESIGN_SCRIPT: &str = r##"
   const kinds = a => (a.dataset.kinds || a.dataset.k || "").split(/\s+/).filter(Boolean);
   const mark = a => {
     a.classList.add("en-fallback");
-    if (!a.querySelector(":scope > .fl")) a.insertAdjacentHTML("afterbegin", '<span class="fl">' + defLoc.toUpperCase() + '</span>');
+    if (!a.querySelector(":scope > .fl")) { const chip = document.querySelector('input[name="loc"][value="' + CSS.escape(defLoc) + '"]')?.closest("label")?.textContent.trim(); const fl = document.createElement("span"); fl.className = "fl"; fl.textContent = chip || defLoc.toUpperCase(); a.prepend(fl); }
   };
   const apply = () => {
     const l = val("loc"), k = val("type");
@@ -5022,12 +5396,21 @@ const DESIGN_SCRIPT: &str = r##"
       });
       for (const g of groups.values()) {
         const exact = g.filter(a => (a.dataset.l === l || a.dataset.l === "*") && kind(a));
-        const fallback = exact.length ? [] : g.filter(a => a.dataset.l === defLoc && kind(a));
+        const fallback = exact.length ? [] : g.filter(a => a.dataset.l === defLoc && a.dataset.k !== "store" && kind(a));
         for (const a of g) {
           const show = exact.includes(a) || fallback.includes(a);
           a.hidden = !show;
           if (fallback.includes(a)) mark(a);
         }
+      }
+    }
+    if (l === "all") {
+      const seenShared = new Set();
+      for (const a of pane.querySelectorAll("[data-shared]")) {
+        const id = a.dataset.shared;
+        if (a.hidden) continue;
+        if (seenShared.has(id)) a.hidden = true;
+        else seenShared.add(id);
       }
     }
     for (const b of boxes.filter(b => pane.contains(b))) b.hidden = !((b.matches("[data-k]") && !b.hidden) || b.querySelector("[data-k]:not([hidden])"));
@@ -5088,11 +5471,11 @@ input[type=radio]{position:absolute;opacity:0}.fb{position:sticky;top:0;z-index:
 .fb .f{display:flex;flex-wrap:wrap;gap:6px;align-items:center}.fb .f>span{width:100px;font-size:12px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}.fb label{padding:6px 14px;border-radius:10px;font-weight:600;font-size:13px;color:var(--muted);cursor:pointer;border:1px solid var(--hair)}.fb label:has(:checked){background:var(--ink);color:var(--bg);border-color:var(--ink)}.fb label:has(:focus-visible){outline:2px solid var(--accent)}
 .pane{display:none}body:has([name=part][value=landing]:checked) .pl,body:has([name=part][value=mobile]:checked) .pm,body:has([name=part][value=web]:checked) .pw,body:has([name=part][value=desktop]:checked) .pd,body:has([name=part][value=store]:checked) .pa,body:has([name=part][value=reference]:checked) .pr{display:block}.wrap [hidden]{display:none!important}h2.g,h3.rs,h4.sub,.row{scroll-margin-top:160px}
 .nav{display:flex;flex-wrap:wrap;gap:6px 16px;margin:14px 0 4px;font-size:13px;font-weight:600}.nav a{color:var(--accent);text-decoration:none}h2.g{font-size:22px;margin:40px 0 4px;padding-top:8px;border-top:1px solid var(--hair)}.grp{display:flex;flex-wrap:wrap;gap:28px 24px;align-items:flex-start;margin-top:16px}.grp .row{margin:0;max-width:100%}.row{margin-top:22px}.row h3{font-size:14px;margin:0;line-height:1.3}.row p{margin:4px 0 0;color:var(--muted);font-size:12px;line-height:1.4;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}.grp .row>:is(h3,p){width:0;min-width:100%}
-.fs{display:flex;gap:16px;flex-wrap:wrap;margin-top:12px;align-items:flex-start}figure{margin:0;position:relative}[data-k]{position:relative}.fl{display:none;position:absolute;z-index:4;top:5px;left:5px;padding:2px 6px;border-radius:6px;background:var(--ink);color:var(--bg);font:700 10px/1.2 system-ui,sans-serif;letter-spacing:.04em}.en-fallback>.fl{display:block}
+.fs{display:flex;gap:16px;flex-wrap:wrap;margin-top:12px;align-items:flex-start}figure{margin:0;position:relative}[data-k]{position:relative}.fl{display:none;unicode-bidi:isolate;position:absolute;z-index:4;top:5px;left:5px;padding:2px 6px;border-radius:6px;background:var(--ink);color:var(--bg);font:700 10px/1.2 system-ui,sans-serif;letter-spacing:.04em}.en-fallback>.fl{display:block}
 .b .tn{position:relative;width:calc(390px*var(--s));height:calc(844px*var(--s));overflow:hidden;border-radius:14px;border:1px solid var(--hair);background:#fff}.tn img{display:block;max-width:none;position:relative}.tn:has(> img) .nc{visibility:hidden}.tn .nc{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:10px;font-size:12px;color:var(--muted);background:var(--surface)}.b .tn img{transform:scale(var(--s));transform-origin:0 0}.b .tn a{position:absolute;inset:0}.tn a.cap{position:absolute;inset:0;z-index:1;background:#fff}.tn a.cap img{width:100%;height:100%;object-fit:cover;object-position:top;transform:none;margin:0;left:0}.tn a.cap.fit img{object-fit:contain;background:var(--surface)}figure.c:not(:has(a.cap)) figcaption b::after{content:" · board"}.b .tn:hover{outline:2px solid var(--accent)}
 .tl{margin-top:4px;font-size:11px;line-height:1.4;color:var(--muted);max-width:min(448px,42vw)}.b .tl{max-width:calc(390px*var(--s))}h3.rs{font-size:17px;margin:26px 0 0}h4.sub,.row h4{font-size:13px;margin:16px 0 0;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}.pr .s.n .sh{width:150px;max-height:325px}.pr .s.w .sh{width:340px;max-height:260px}.pr .s.w figcaption{max-width:340px}.lv .tn{position:relative;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.lv,.lv .tn{max-width:100%}.lv .tn img[width]{width:100%;height:auto}.lv .tn a{position:absolute;inset:0}.lv figcaption a{color:var(--accent)}figcaption{margin-top:6px;font-size:12px;color:var(--muted);max-width:calc(390px*var(--s))}
 .s .sh{border-radius:12px;border:1px solid var(--hair);overflow:hidden;background:#fff}.s.n .sh{width:200px;max-height:440px;overflow-y:auto}.s.w .sh{width:min(560px,100%);max-height:380px;overflow-y:auto}.s img{display:block;width:100%}.s figcaption{max-width:min(560px,100%)}.s.n figcaption{max-width:200px}.s span{color:var(--muted)}
-.note{color:var(--muted)}.asf{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px}.asf img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc{display:grid;grid-template-columns:61fr 39fr;gap:12px;align-items:start;margin-top:12px}.asc img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc figcaption{max-width:none}@media (max-width:900px){.asc{grid-template-columns:1fr}.asf{grid-template-columns:repeat(3,minmax(0,1fr))}}.prow{width:100%}.prow .fs{flex-wrap:nowrap;align-items:center;overflow-x:auto;padding:2px 2px 8px}.prow .fs>*{flex:none}.pair.w .sh{width:min(440px,40vw);max-width:100%;max-height:280px}.pair.n .sh{width:180px;max-height:390px}.sh.none{display:flex;align-items:center;justify-content:center;height:180px;color:var(--muted);font-size:13px;background:var(--surface)}.arr{font-size:22px;color:var(--muted)}.wb .tn{position:relative;width:min(448px,42vw);max-width:100%;aspect-ratio:1280/800;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.wb .tn img{transform:scale(.35);transform-origin:0 0}.wb .tn a{position:absolute;inset:0}.wb .tn img.ph{position:absolute;left:50%;margin-left:-195px;transform:scale(.33);transform-origin:50% 0}@media (max-width:900px){.prow .fs{flex-wrap:wrap}}
+bdi{unicode-bidi:isolate}.note{color:var(--muted)}.asf{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px}.asf img,.asl img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asl{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}.asc{display:grid;grid-template-columns:61fr 39fr;gap:12px;align-items:start;margin-top:12px}.asc img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc figcaption{max-width:none}@media (max-width:900px){.asc{grid-template-columns:1fr}.asf,.asl{grid-template-columns:repeat(3,minmax(0,1fr))}}.prow{width:100%}.prow .fs{flex-wrap:nowrap;align-items:center;overflow-x:auto;padding:2px 2px 8px}.prow .fs>*{flex:none}.pair.w .sh{width:min(440px,40vw);max-width:100%;max-height:280px}.pair.n .sh{width:180px;max-height:390px}.sh.none{display:flex;align-items:center;justify-content:center;height:180px;color:var(--muted);font-size:13px;background:var(--surface)}.arr{font-size:22px;color:var(--muted)}.wb .tn{position:relative;width:min(448px,42vw);max-width:100%;aspect-ratio:1280/800;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.wb .tn img{transform:scale(.35);transform-origin:0 0}.wb .tn a{position:absolute;inset:0}.wb .tn img.ph{position:absolute;left:50%;margin-left:-195px;transform:scale(.33);transform-origin:50% 0}@media (max-width:900px){.prow .fs{flex-wrap:wrap}}
 details.c>summary{list-style:none;cursor:pointer;display:flex;align-items:baseline;gap:8px}details.c>summary::-webkit-details-marker{display:none}details.c>summary::before{content:"";width:7px;height:7px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:translateY(-2px) rotate(-45deg);transition:transform .15s;flex:none;align-self:center}details.c[open]>summary::before{transform:translateY(-3px) rotate(45deg)}details.c>summary>*{margin-bottom:0}details.c>summary>h3,details.c>summary>h4.sub{margin:0}details.c.l2{margin-top:22px}details.c.l3{margin-top:14px}details.c.l1>summary{border-top:1px solid var(--hair);margin-top:40px;padding-top:8px}details.c.l1>summary>h2.g{border-top:0;margin:0;padding:0}.xa{display:flex;gap:8px;margin:14px 0 0}.xa button{font:600 12px/1 system-ui,sans-serif;color:var(--muted);background:var(--surface);border:1px solid var(--hair);border-radius:8px;padding:7px 10px;cursor:pointer}@media (prefers-reduced-motion:reduce){details.c>summary::before{transition:none}}
 "##;
 
@@ -5128,7 +5511,7 @@ fn design_filters(panes: &[String], s: &Spec) -> String {
     let has = |a: &str, v: &str| all.contains(&format!("data-{a}=\"{v}\""));
     let chip = |n: &str, v: &str, t: &str, on: bool| {
         format!(
-            "<label><input type=\"radio\" name=\"{n}\" value=\"{}\"{}>{}</label>",
+            "<label><input type=\"radio\" name=\"{n}\" value=\"{}\"{}><bdi>{}</bdi></label>",
             e(v),
             if on { " checked" } else { "" },
             e(t)
@@ -5154,7 +5537,7 @@ fn design_filters(panes: &[String], s: &Spec) -> String {
     let lhtml = locs
         .iter()
         .enumerate()
-        .map(|(i, x)| chip("loc", x, &x.to_uppercase(), i == 0))
+        .map(|(i, x)| chip("loc", x, &locale_label(x, &declared), i == 0))
         .join("")
         + &chip("loc", "all", "All", locs.is_empty());
     let mut khtml = chip("type", "all", "All", true);
@@ -5504,6 +5887,278 @@ mod tests {
             fs::create_dir_all(parent).unwrap();
         }
         fs::write(path, content).unwrap();
+    }
+
+    fn html_board(path: &Path) {
+        write(
+            path,
+            "<!doctype html><html><head><title>Screen</title></head><body></body></html>",
+        );
+    }
+
+    #[test]
+    fn language_folder_boards_share_one_row_and_undeclared_folders_stay_plain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        html_board(&root.join("boards/en/paywall.html"));
+        html_board(&root.join("boards/de/paywall.html"));
+        html_board(&root.join("boards/deutsch/other.html"));
+        let spec: Spec = serde_norway::from_str(
+            r#"
+app:
+  name: Demo
+market:
+  locales: [en, de]
+parts:
+  mobile:
+    sections:
+      - section: Main
+        boards: boards/*/*.html
+"#,
+        )
+        .unwrap();
+        let d = design_book_with_cache(&spec, root, &BuildCache::new());
+        assert_eq!(d.matches("<div class=\"row\"><h3>Paywall</h3>").count(), 1);
+        assert_eq!(d.matches("data-key=\"boards/paywall\"").count(), 2);
+        assert!(d.contains(
+            "data-l=\"en\" data-k=\"board\" data-kinds=\"board\" data-key=\"boards/paywall\""
+        ));
+        assert!(d.contains(
+            "data-l=\"de\" data-k=\"board\" data-kinds=\"board\" data-key=\"boards/paywall\""
+        ));
+        assert!(d.contains(
+            "data-l=\"en\" data-k=\"board\" data-kinds=\"board\" data-key=\"boards/deutsch/other\""
+        ));
+    }
+
+    #[test]
+    fn language_rule_suffix_wins_then_nearest_folder_with_exact_before_base() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let ctx = BuildCache::new();
+        let locales = vec![
+            "en".to_string(),
+            "de".to_string(),
+            "de-DE".to_string(),
+            "fr".to_string(),
+        ];
+        html_board(&root.join("boards/de/paywall-fr.html"));
+        assert_eq!(
+            path_language(
+                &ctx,
+                root,
+                &root.join("boards/de/paywall-fr.html"),
+                &locales
+            )
+            .locale,
+            Some("fr".into())
+        );
+        assert_eq!(
+            path_language(
+                &ctx,
+                root,
+                &root.join("boards/outer/de/inner/paywall.html"),
+                &locales
+            )
+            .locale,
+            Some("de".into())
+        );
+        assert_eq!(
+            path_language(
+                &ctx,
+                root,
+                &root.join("boards/de-DE/paywall.html"),
+                &locales
+            )
+            .locale,
+            Some("de-DE".into())
+        );
+        let regional_only = vec!["en".to_string(), "de-DE".to_string()];
+        assert_eq!(
+            path_language(
+                &ctx,
+                root,
+                &root.join("boards/de/paywall.html"),
+                &regional_only
+            )
+            .locale,
+            Some("de-DE".into())
+        );
+        assert_eq!(
+            path_language(
+                &ctx,
+                root,
+                &root.join("boards/deutsch/paywall.html"),
+                &regional_only
+            )
+            .locale,
+            None
+        );
+    }
+
+    #[test]
+    fn suffix_only_yaml_still_groups_locale_variants_in_one_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        html_board(&root.join("boards/paywall.html"));
+        html_board(&root.join("boards/paywall-de.html"));
+        let spec: Spec = serde_norway::from_str(
+            "market:\n  locales: [en, de]\nparts:\n  mobile:\n    sections:\n      - section: Main\n        boards: boards/*.html\n",
+        )
+        .unwrap();
+        let d = design_book_with_cache(&spec, root, &BuildCache::new());
+        assert_eq!(d.matches("<div class=\"row\">").count(), 1);
+        assert_eq!(d.matches("data-key=\"boards/paywall\"").count(), 2);
+    }
+
+    #[test]
+    fn captures_of_another_language_never_fit_a_board() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        html_board(&root.join("boards/en/paywall.html"));
+        html_board(&root.join("boards/de/paywall.html"));
+        write(&root.join("shots/de/paywall-390.jpg"), "de");
+        let spec: Spec = serde_norway::from_str(
+            "market:\n  locales: [en, de]\nparts:\n  mobile:\n    shots: shots\n    sections:\n      - section: Main\n        boards: boards/*/*.html\n",
+        )
+        .unwrap();
+        let ctx = BuildCache::new();
+        let names = Names::new(&ctx, &spec, root);
+        let files = scan_files(root, Some(&Value::String("shots".into())), true);
+        let caps = Captures::new(&ctx, files, &names);
+        assert_eq!(
+            caps.of(&ctx, &root.join("boards/en/paywall.html"), 390),
+            None
+        );
+        let de_capture = root.join("shots/de/paywall-390.jpg");
+        assert_eq!(
+            caps.of(&ctx, &root.join("boards/de/paywall.html"), 390),
+            Some(de_capture.as_path())
+        );
+    }
+
+    #[test]
+    fn capture_names_may_use_suffix_or_legacy_prefix_without_crossing_languages() {
+        for capture_name in ["paywall-de-390.jpg", "de-paywall-390.jpg"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            html_board(&root.join("boards/en/paywall.html"));
+            html_board(&root.join("boards/de/paywall.html"));
+            write(&root.join("shots").join(capture_name), "de");
+            let spec: Spec = serde_norway::from_str(
+                "market:\n  locales: [en, de]\nparts:\n  mobile:\n    shots: shots\n    sections:\n      - section: Main\n        boards: boards/*/*.html\n",
+            )
+            .unwrap();
+            let ctx = BuildCache::new();
+            let names = Names::new(&ctx, &spec, root);
+            let files = scan_files(root, Some(&Value::String("shots".into())), true);
+            let caps = Captures::new(&ctx, files, &names);
+            assert_eq!(
+                caps.of(&ctx, &root.join("boards/en/paywall.html"), 390),
+                None,
+                "{capture_name} fitted the English board"
+            );
+            let de_capture = root.join("shots").join(capture_name);
+            assert_eq!(
+                caps.of(&ctx, &root.join("boards/de/paywall.html"), 390),
+                Some(de_capture.as_path()),
+                "{capture_name} did not fit the German board"
+            );
+        }
+    }
+
+    #[test]
+    fn steps_flows_and_web_map_use_the_same_language_folder_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        html_board(&root.join("boards/en/flow.html"));
+        html_board(&root.join("boards/de/flow.html"));
+        html_board(&root.join("boards/en/step.html"));
+        html_board(&root.join("boards/de/step.html"));
+        write(
+            &root.join("web-map.json"),
+            r#"[{"now":null,"target":"boards/en/flow.html","screen":"home","state":"Home"},{"now":null,"target":"boards/de/flow.html","screen":"home","state":"Home"}]"#,
+        );
+        let spec: Spec = serde_norway::from_str(
+            r#"
+market:
+  locales: [en, de]
+parts:
+  mobile:
+    sections:
+      - section: Main
+        steps:
+          - title: Flow
+            boards: boards/*/step.html
+    flows:
+      - section: Main
+        title: Flow row
+        boards: [boards/en/flow.html, boards/de/flow.html]
+  web:
+    map: web-map.json
+    base: .
+    sections:
+      - section: Home
+        screens: [home]
+"#,
+        )
+        .unwrap();
+        let d = design_book_with_cache(&spec, root, &BuildCache::new());
+        assert_eq!(d.matches("data-key=\"boards/flow\"").count(), 2);
+        assert_eq!(d.matches("data-key=\"boards/step\"").count(), 2);
+        assert!(d.matches("data-key=\"boards/flow#").count() >= 2);
+        assert!(d.contains("data-l=\"en\" data-k=\"board\""));
+        assert!(d.contains("data-l=\"de\" data-k=\"board\""));
+    }
+
+    #[test]
+    fn store_language_blocks_group_kinds_copy_shared_files_and_note_only_missing_languages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(&root.join("frames/en/01.jpg"), "f");
+        write(&root.join("frames/de/01.jpg"), "f");
+        write(&root.join("large/en/01.jpg"), "l");
+        write(&root.join("play/en/icon.png"), "p");
+        write(&root.join("play/de/icon.png"), "p");
+        write(&root.join("play/shared.jpg"), "s");
+        let spec: Spec = serde_norway::from_str(
+            r#"
+market:
+  locales: [en, de]
+parts:
+  store:
+    frames: frames/{locale}/*.jpg
+    large: large/{locale}/*.jpg
+    play: ["play/{locale}/icon.png", play/shared.jpg]
+"#,
+        )
+        .unwrap();
+        let d = design_book_with_cache(&spec, root, &BuildCache::new());
+        assert!(d.contains("<h4 class=\"sub\">Phone frames</h4>"));
+        assert!(d.contains("<h4 class=\"sub\">Large phone frames</h4>"));
+        assert!(d.contains("<h4 class=\"sub\">Google Play</h4>"));
+        assert!(d.contains("No large phone frames in this language."));
+        assert!(!d.contains("No phone frames in this language."));
+        assert_eq!(d.matches("data-shared=\"frames:").count(), 0);
+        assert!(d.matches("play/shared.jpg").count() >= 2);
+        assert!(d.contains("data-shared=\"play:"));
+        assert!(d.contains("<bdi>English</bdi>"));
+        assert!(d.contains("<bdi>Deutsch</bdi>"));
+    }
+
+    #[test]
+    fn locale_labels_are_native_regional_unknown_or_rtl_safe() {
+        let declared = vec![
+            "en-US".to_string(),
+            "en-GB".to_string(),
+            "ar-SA".to_string(),
+            "xx-YY".to_string(),
+        ];
+        assert_eq!(locale_label("en-US", &declared), "English (US)");
+        assert_eq!(locale_label("en-GB", &declared), "English (UK)");
+        assert_eq!(locale_label("ar-SA", &declared), "العربية");
+        assert_eq!(locale_label("xx-YY", &declared), "XX-YY");
+        assert_eq!(locale_label("zh-Hans", &declared), "简体中文");
     }
 
     #[test]

@@ -415,8 +415,8 @@ fn design_store_locale_keeps_declared_casing() {
     assert!(d.contains("id=\"as-es-MX\""));
     assert!(d.contains("value=\"es-MX\""));
     assert!(d.contains("data-l=\"es-MX\" data-k=\"store\""));
-    assert!(d.contains(">Español (es-MX)</h2>"));
-    assert!(d.contains(">Español (es-MX)</a>"));
+    assert!(d.contains(">Español</bdi></h2>"));
+    assert!(d.contains(">Español</bdi></a>"));
 }
 
 // "design: a store locale uses its native name and an unlisted locale says so"
@@ -432,10 +432,10 @@ fn design_store_locale_native_name_and_unlisted() {
         "market:\n  locales: [id, ru]\nparts:\n  store:\n    frames: frames/{locale}/*.jpg\n    unlisted: [ru]\n",
     );
     let d = design_book(&s, dir);
-    assert!(d.contains(">Bahasa Indonesia (id)</a>"));
-    assert!(d.contains(">Bahasa Indonesia (id)</h2>"));
-    assert!(d.contains(">Русский (ru · no store listing yet)</a>"));
-    assert!(d.contains(">Русский (ru · no store listing yet)</h2>"));
+    assert!(d.contains(">Bahasa Indonesia</bdi></a>"));
+    assert!(d.contains(">Bahasa Indonesia</bdi></h2>"));
+    assert!(d.contains(">Русский · no store listing yet</bdi></a>"));
+    assert!(d.contains(">Русский · no store listing yet</bdi></h2>"));
 }
 
 // "design: nested store frames keep distinct logical tile keys"
@@ -570,7 +570,7 @@ fn boards_inventory_includes_parts_and_web_map_targets_once() {
             .map(|b| b.w)
             .collect()
     };
-    assert_eq!(at("boards/paywall.html"), vec![390]);
+    assert_eq!(at("boards/en/paywall.html"), vec![390]);
     assert_eq!(at("boards/web-home.html"), vec![1280, 390]);
     let keys: Vec<String> = bs
         .iter()
@@ -1595,11 +1595,8 @@ fn store_sets_map_languages_to_countries_and_name_fallback_in_title() {
     let s_gb = find(&dup_shared, "store-en-gb");
     assert_eq!(s_en["cc"], serde_json::json!("us"));
     assert_eq!(s_gb["cc"], serde_json::json!("gb"));
-    assert_eq!(s_en["label"], serde_json::json!("Store · English (en)"));
-    assert_eq!(
-        s_gb["label"],
-        serde_json::json!("Store · English (en) · en-GB")
-    );
+    assert_eq!(s_en["label"], serde_json::json!("Store · English (EN)"));
+    assert_eq!(s_gb["label"], serde_json::json!("Store · English (UK)"));
     assert_ne!(s_en["label"], s_gb["label"]);
 
     let dup_both = parse_sets(
@@ -1609,14 +1606,8 @@ fn store_sets_map_languages_to_countries_and_name_fallback_in_title() {
     let s_gb2 = find(&dup_both, "store-en-gb");
     assert_eq!(s_us2["cc"], serde_json::json!("us"));
     assert_eq!(s_gb2["cc"], serde_json::json!("gb"));
-    assert_eq!(
-        s_us2["label"],
-        serde_json::json!("Store · English (en) · en-US")
-    );
-    assert_eq!(
-        s_gb2["label"],
-        serde_json::json!("Store · English (en) · en-GB")
-    );
+    assert_eq!(s_us2["label"], serde_json::json!("Store · English (US)"));
+    assert_eq!(s_gb2["label"], serde_json::json!("Store · English (UK)"));
     assert_ne!(s_us2["label"], s_gb2["label"]);
 }
 

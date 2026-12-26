@@ -150,7 +150,7 @@ parts:
           - title: Plan
             boards: boards/onboarding-3-plan.html
       - section: Paywall
-        boards: boards/paywall*.html
+        boards: boards/*/paywall.html
       - section: Home
         boards: boards/home*.html
   web:
@@ -165,8 +165,9 @@ parts:
   desktop: false
   store:
     frames: store-frames/{locale}/*.jpg
+    large: store-large/{locale}/*.jpg
     dirs:
       en: en-US
       de: de-DE
-    play: [store-frames/play/feature-graphic.jpg, store-frames/play/icon-512.png]
+    play: [store-play/{locale}/*, store-play/shared.jpg]
   reference: {}
