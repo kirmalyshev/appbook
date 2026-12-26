@@ -622,7 +622,7 @@ fn design_parts_kinds_locales_tagged_figures_and_collapse() {
     );
     assert_matches(
         &facts["panes"]["pm"],
-        &json!({ "h2": 3, "kinds": ["board"], "untagged": 0 }),
+        &json!({ "h2": 3, "kinds": ["board", "ref"], "untagged": 0 }),
         "pm",
     );
     assert_matches(
@@ -955,6 +955,188 @@ fn jump_links_clear_only_hiding_filter_keep_hash_and_back() {
     assert_eq!(legacy_facts["part"], json!("mobile"));
     assert_eq!(legacy_facts["visible"], json!(true));
     assert_eq!(legacy_facts["to"], json!("m-home"));
+}
+
+#[test]
+fn informed_links_follow_reference_membership_and_collapse_width_variants() {
+    let _guard = test_lock();
+    let dir = mk();
+    for width in [390, 1280] {
+        let variant = fs::read_to_string(dir.path().join("boards/home.html"))
+            .unwrap()
+            .replace("<title>Today", &format!("<title>Today {width}"));
+        fs::write(
+            dir.path().join(format!("boards/home-{width}.html")),
+            variant,
+        )
+        .unwrap();
+    }
+    let yaml_path = dir.path().join("appbook.yaml");
+    let original = fs::read_to_string(&yaml_path).unwrap();
+    let mapped = original.replace(
+        "        boards/home: ref/nutrifaux/product/home-plan.png",
+        "        boards/home: ref/nutrifaux/product/home-plan.png\n        boards/home-390: ref/nutrifaux/product/home-plan.png\n        boards/home-1280: ref/nutrifaux/product/home-plan.png",
+    );
+    assert_ne!(mapped, original, "demo beside mapping not found");
+    fs::write(&yaml_path, &mapped).unwrap();
+    let s = load(&yaml_path);
+    build(&s, dir.path());
+    let html = fs::read_to_string(dir.path().join("book/design.html")).unwrap();
+
+    let informed: Vec<&str> = html
+        .match_indices("<p class=\"xref informed\">")
+        .map(|(at, _)| {
+            let end = html[at..].find("</p>").unwrap() + at;
+            &html[at..end]
+        })
+        .collect();
+    assert_eq!(
+        informed.len(),
+        3,
+        "home and its two width rows: {informed:?}"
+    );
+    for line in &informed {
+        assert_eq!(
+            line.matches("<a ").count(),
+            1,
+            "one linkable capture: {line}"
+        );
+        assert!(line.contains("NutriFaux · Home Plan"), "{line}");
+        assert!(
+            line.contains("r-nutrifaux-ref%2Fnutrifaux%2Fproduct%2Fhome-plan.png"),
+            "{line}"
+        );
+        assert!(!line.contains("FitFable · Product Plan"), "{line}");
+    }
+    assert!(
+        html.contains("FitFable · Product Plan"),
+        "the loose capture still stands beside the board"
+    );
+    assert!(
+        !html.contains("r-fitfable-inspiration"),
+        "no dead link to a capture outside the Reference folders"
+    );
+
+    let used: Vec<&str> = html
+        .match_indices("<div class=\"xref usedin\">")
+        .map(|(at, _)| {
+            let end = html[at..].find("</div>").unwrap() + at;
+            &html[at..end]
+        })
+        .collect();
+    assert_eq!(used.len(), 1, "one Reference picture has one Used in line");
+    assert_eq!(
+        used[0].matches("<a ").count(),
+        1,
+        "width variants collapse to one screen link: {}",
+        used[0]
+    );
+    assert!(
+        used[0].contains("href=\"#boards%2Fhome\""),
+        "the return link names the base screen row: {}",
+        used[0]
+    );
+    assert!(used[0].contains("Today"), "{}", used[0]);
+
+    let off = mapped.replace("  reference: {}", "  reference: false");
+    assert_ne!(off, mapped, "reference setting not found");
+    fs::write(&yaml_path, off).unwrap();
+    let s = load(&yaml_path);
+    build(&s, dir.path());
+    let off_html = fs::read_to_string(dir.path().join("book/design.html")).unwrap();
+    assert!(
+        !off_html.contains("xref informed"),
+        "Reference off: no Informed by links"
+    );
+    assert!(
+        off_html.contains("NutriFaux · Home Plan") && off_html.contains("FitFable · Product Plan"),
+        "Reference off: the beside captures themselves remain"
+    );
+}
+
+#[test]
+fn informed_by_and_used_in_links_jump_both_ways() {
+    let _guard = test_lock();
+    let dir = mk();
+    let s = load(&dir.path().join("appbook.yaml"));
+    build(&s, dir.path());
+    let mut br = Browser::launch();
+    let page = br.open_book(dir.path(), "design.html");
+    br.pick(&page, "part", "mobile");
+    let start = br.eval(
+        &page,
+        r#"(() => {
+      const line = document.querySelector(".pm .informed");
+      return {
+        lines: document.querySelectorAll(".pm .informed").length,
+        links: [...(line?.querySelectorAll("a") ?? [])].map((a) => a.textContent),
+      };
+    })()"#,
+    );
+    assert_eq!(start["lines"], json!(1));
+    assert_eq!(start["links"], json!(["NutriFaux · Home Plan"]));
+
+    br.eval(
+        &page,
+        r#"document.querySelector(".pm .informed a").click(); true"#,
+    );
+    let reference_key = "r-nutrifaux-ref/nutrifaux/product/home-plan.png";
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let at = br.eval(
+            &page,
+            &format!(
+                r#"(() => {{
+              const t = [...document.querySelectorAll("[data-key]")].find((a) => a.dataset.key == {reference_key:?});
+              return {{
+                part: document.querySelector('input[name="part"]:checked')?.value,
+                visible: t?.checkVisibility(),
+                used: t?.querySelector(".usedin a")?.textContent,
+              }};
+            }})()"#
+            ),
+        );
+        if at["part"] == json!("reference") && at["visible"] == json!(true) {
+            assert_eq!(at["used"], json!("Today"));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Informed by did not open the Reference capture within 5s: {at}"
+        );
+        sleep(Duration::from_millis(30));
+    }
+
+    br.eval(
+        &page,
+        &format!(
+            r#"(() => {{
+          const t = [...document.querySelectorAll("[data-key]")].find((a) => a.dataset.key == {reference_key:?});
+          t.querySelector(".usedin a").click();
+        }})()"#
+        ),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let back = br.eval(
+            &page,
+            r#"(() => {
+          const t = [...document.querySelectorAll("[data-key]")].find((a) => a.dataset.key === "boards/home");
+          return {
+            part: document.querySelector('input[name="part"]:checked')?.value,
+            visible: t?.checkVisibility(),
+          };
+        })()"#,
+        );
+        if back["part"] == json!("mobile") && back["visible"] == json!(true) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Used in did not return to the board within 5s: {back}"
+        );
+        sleep(Duration::from_millis(30));
+    }
 }
 
 #[test]

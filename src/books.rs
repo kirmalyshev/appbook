@@ -204,6 +204,15 @@ fn visible_path_parts(path: &str) -> Vec<(usize, &str)> {
 }
 
 #[derive(Clone)]
+struct BesideHit {
+    file: PathBuf,
+    competitor: String,
+    reference: bool,
+}
+
+type BesideMap = HashMap<String, Vec<BesideHit>>;
+
+#[derive(Clone)]
 struct DirEntryInfo {
     path: PathBuf,
     is_dir: bool,
@@ -244,7 +253,7 @@ impl Borrow<OsStr> for ExactPath {
 type PathList = Rc<Vec<PathBuf>>;
 type StoreKey = (PathBuf, String, String);
 type BoardSays = (Option<String>, Option<String>);
-type BesideMap = HashMap<String, Vec<(PathBuf, String)>>;
+type UsedInMap = HashMap<String, Vec<(String, String)>>;
 type BoardEntry = (Vec<String>, PathBuf, u32, Option<String>, String);
 type CaptureMap = HashMap<Option<String>, HashMap<String, Vec<CaptureEntry>>>;
 type CaptureRankKey = (
@@ -680,7 +689,7 @@ impl BuildCache {
         built
     }
 
-    fn beside(&self, s: &Spec, dir: &Path) -> Rc<HashMap<String, Vec<(PathBuf, String)>>> {
+    fn beside(&self, s: &Spec, dir: &Path) -> Rc<BesideMap> {
         if !self.remember {
             return Rc::new(beside_index(self, s, dir));
         }
@@ -4254,8 +4263,23 @@ fn cached_capture_matches(
     matches
 }
 
-fn beside_index(ctx: &BuildCache, s: &Spec, dir: &Path) -> HashMap<String, Vec<(PathBuf, String)>> {
-    let mut out = HashMap::<String, Vec<(PathBuf, String)>>::new();
+const REFERENCE_CAPTURE_KINDS: [&str; 4] = ["landing", "store", "onboarding", "product"];
+
+fn capture_folder(caps: Option<&Mapping>, key: &str) -> Option<String> {
+    let mut folder = None;
+    if let Some(caps) = caps {
+        for (k, v) in caps {
+            if value_string(k).trim().eq_ignore_ascii_case(key) && v.is_string() {
+                folder = Some(value_string(v));
+            }
+        }
+    }
+    folder
+}
+
+fn beside_index(ctx: &BuildCache, s: &Spec, dir: &Path) -> BesideMap {
+    let reference_on = part_obj(s, "reference").is_some();
+    let mut out = BesideMap::new();
     let norm = |x: &str| {
         HTML_EXT_RE
             .replace(&x.replace('\\', "/"), "")
@@ -4267,7 +4291,28 @@ fn beside_index(ctx: &BuildCache, s: &Spec, dir: &Path) -> HashMap<String, Vec<(
         .unwrap_or_default()
     {
         let name = opt_string(prop(Some(&c), "name")).unwrap_or_default();
-        let Some(caps) = obj(prop(Some(&c), "captures")) else {
+        let caps = obj(prop(Some(&c), "captures"));
+        let has_beside = caps.is_some_and(|caps| {
+            caps.iter()
+                .any(|(k, _)| value_string(k).trim().eq_ignore_ascii_case("beside"))
+        });
+        if !has_beside {
+            continue;
+        }
+        let roots: Vec<String> = REFERENCE_CAPTURE_KINDS
+            .iter()
+            .filter_map(|kind| capture_folder(caps, kind))
+            .collect();
+        let root_rels: Vec<String> = if reference_on {
+            roots
+                .iter()
+                .map(|root| ctx.rel(dir, &dir.join(root)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut reference_files: Option<HashSet<String>> = None;
+        let Some(caps) = caps else {
             continue;
         };
         for (k, raw) in caps {
@@ -4285,7 +4330,30 @@ fn beside_index(ctx: &BuildCache, s: &Spec, dir: &Path) -> HashMap<String, Vec<(
                 let key = norm(&value_string(board));
                 let at = out.entry(key).or_default();
                 for file in files {
-                    at.push((file, name.clone()));
+                    let rel = ctx.rel(dir, &file);
+                    let under_reference = root_rels.iter().any(|root| {
+                        root.is_empty()
+                            || rel
+                                .strip_prefix(root)
+                                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                    });
+                    let reference = reference_on && under_reference && {
+                        let reference_files = reference_files.get_or_insert_with(|| {
+                            let mut files = HashSet::new();
+                            for folder in &roots {
+                                for file in ctx.tree(&dir.join(folder), true).iter() {
+                                    files.insert(ctx.rel(dir, file));
+                                }
+                            }
+                            files
+                        });
+                        reference_files.contains(&rel)
+                    };
+                    at.push(BesideHit {
+                        file,
+                        competitor: name.clone(),
+                        reference,
+                    });
                 }
             }
         }
@@ -4293,7 +4361,7 @@ fn beside_index(ctx: &BuildCache, s: &Spec, dir: &Path) -> HashMap<String, Vec<(
     out
 }
 
-fn beside_for(idx: &HashMap<String, Vec<(PathBuf, String)>>, key: &str) -> Vec<(PathBuf, String)> {
+fn beside_for(idx: &BesideMap, key: &str) -> Vec<BesideHit> {
     let clean = key.replace('\\', "/").to_lowercase();
     let base = clean.rsplit('/').next().unwrap_or(&clean).to_string();
     let mut seen = HashSet::new();
@@ -4301,13 +4369,28 @@ fn beside_for(idx: &HashMap<String, Vec<(PathBuf, String)>>, key: &str) -> Vec<(
     for k in [clean, base] {
         if let Some(xs) = idx.get(&k) {
             for x in xs {
-                if seen.insert(x.0.clone()) {
+                if seen.insert(x.file.clone()) {
                     out.push(x.clone());
                 }
             }
         }
     }
     out
+}
+
+fn beside_caption(hit: &BesideHit) -> String {
+    format!(
+        "{} · {}",
+        hit.competitor,
+        titleize(hit.file.file_stem().and_then(|x| x.to_str()).unwrap_or(""))
+    )
+}
+
+fn screen_variant_group(key: &str) -> String {
+    match key.rsplit_once('/') {
+        Some((folder, name)) => format!("{folder}/{}", SIZE_SUFFIX_RE.replace(name, "")),
+        None => SIZE_SUFFIX_RE.replace(key, "").to_string(),
+    }
 }
 
 fn nav_for(prefix: &str, sections: &[String]) -> String {
@@ -4534,10 +4617,12 @@ fn render_section_rows(
     steps: &[StepPack],
     renders: &Captures,
     now: &[CaptureIdx],
-    beside: &HashMap<String, Vec<(PathBuf, String)>>,
+    beside: &BesideMap,
     prefix: &str,
     only_steps: bool,
+    used_in: Option<&RefCell<UsedInMap>>,
 ) -> String {
+    let reference_links = used_in.is_some();
     let dflt = first_locale(s);
     let locales = string_list(get(s, "market.locales"));
     let at: HashMap<String, &StepPack> = steps
@@ -4571,6 +4656,20 @@ fn render_section_rows(
                 })
                 .unwrap_or_else(|| row.title.clone());
             let mut fs = String::new();
+            let beside_hits = beside_for(beside, key);
+            if let Some(used_in) = used_in {
+                let group = screen_variant_group(key);
+                for hit in beside_hits.iter().filter(|x| x.reference) {
+                    let mut all_uses = used_in.borrow_mut();
+                    let uses = all_uses.entry(ctx.rel(dir, &hit.file)).or_default();
+                    if !uses
+                        .iter()
+                        .any(|(screen, _)| screen_variant_group(screen) == group)
+                    {
+                        uses.push((key.clone(), row_title.clone()));
+                    }
+                }
+            }
             let mut sorted = row.boards.clone();
             sorted.sort_by(|a, b| a.locale.cmp(&b.locale));
             let mut matched = Vec::new();
@@ -4663,21 +4762,17 @@ fn render_section_rows(
                             None,
                         ));
                     }
-                    for (file, caption) in beside_for(beside, key) {
+                    for hit in &beside_hits {
                         fs.push_str(&shot_fig(
                             ctx,
                             out,
-                            &file,
+                            &hit.file,
                             None,
                             "ref",
                             None,
-                            &format!("{key}#beside-{}", file.display()),
+                            &format!("{key}#beside-{}", hit.file.display()),
                             false,
-                            Some(&format!(
-                                "{} · {}",
-                                caption,
-                                titleize(file.file_stem().and_then(|x| x.to_str()).unwrap_or(""))
-                            )),
+                            Some(&beside_caption(hit)),
                             None,
                         ));
                     }
@@ -4688,8 +4783,39 @@ fn render_section_rows(
                 .or_else(|| row.note.clone())
                 .map(|n| format!("<p>{}</p>", e(n)))
                 .unwrap_or_default();
+            let informed = if reference_links {
+                let mut seen = HashSet::new();
+                let links = beside_hits
+                    .iter()
+                    .filter(|x| x.reference)
+                    .filter_map(|hit| {
+                        let target = format!(
+                            "r-{}-{}",
+                            file_slug(&hit.competitor),
+                            ctx.rel(dir, &hit.file)
+                        );
+                        seen.insert(target.clone()).then(|| {
+                            format!(
+                                "<a href=\"#{}\">{}</a>",
+                                e(encode_segment(&target)),
+                                e(beside_caption(hit))
+                            )
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                if links.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "<p class=\"xref informed\">Informed by {}</p>",
+                        links.join(", ")
+                    )
+                }
+            } else {
+                String::new()
+            };
             format!(
-                "<div class=\"row\"><h3>{}</h3>{note}<div class=\"fs\">{fs}</div></div>",
+                "<div class=\"row\"><h3>{}</h3>{note}{informed}<div class=\"fs\">{fs}</div></div>",
                 e(row_title)
             )
         })
@@ -4711,6 +4837,7 @@ fn board_rows(
     out: &Path,
     book: &Mapping,
     prefix: &str,
+    used_in: Option<&RefCell<UsedInMap>>,
 ) -> String {
     let names = ctx.names(s, dir);
     // gathered once: a flow shows many boards of one folder of captures
@@ -4737,7 +4864,7 @@ fn board_rows(
         .map(|pack| {
             let section = opt_string(pack.sc.get(yaml_key("section"))).unwrap_or_else(|| "Section".into());
             let id = format!("{prefix}-{}", file_slug(&section));
-            let rs = render_section_rows(ctx, s, dir, out, &pack.sc, &pack.rows, &pack.steps, &pack.renders, &pack.now, &beside, prefix, false);
+            let rs = render_section_rows(ctx, s, dir, out, &pack.sc, &pack.rows, &pack.steps, &pack.renders, &pack.now, &beside, prefix, false, used_in);
             let mut images = String::new();
             for x in media.iter().filter(|x| x.section == section) {
                 let stem = x.name.rsplit_once('.').map(|x| x.0).unwrap_or(&x.name);
@@ -5032,7 +5159,14 @@ fn landing_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, landing: &Ma
     )
 }
 
-fn web_map_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, web: &Mapping) -> String {
+fn web_map_part(
+    ctx: &BuildCache,
+    s: &Spec,
+    dir: &Path,
+    out: &Path,
+    web: &Mapping,
+    used_in: Option<&RefCell<UsedInMap>>,
+) -> String {
     let maprel = opt_string(web.get(yaml_key("map"))).unwrap_or_default();
     let map_path = dir.join(&maprel);
     if !map_path.exists() {
@@ -5137,7 +5271,7 @@ fn web_map_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, web: &Mappin
                 let mut onebook = web.clone();
                 onebook.insert(yaml_key("sections"), Value::Sequence(vec![Value::Mapping(sc.clone())]));
                 if let Some(pack) = section_boards(ctx, s, dir, &onebook, &names, Some(&renders)).into_iter().next() {
-                    step_rs = render_section_rows(ctx, s, dir, out, &pack.sc, &pack.rows, &pack.steps, &pack.renders, &pack.now, &beside, "w", true);
+                    step_rs = render_section_rows(ctx, s, dir, out, &pack.sc, &pack.rows, &pack.steps, &pack.renders, &pack.now, &beside, "w", true, used_in);
                 }
             }
             let rs = mine
@@ -5721,8 +5855,14 @@ fn store_part(
     (nav + &secs, panel_sets)
 }
 
-fn reference_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path) -> String {
-    let keys = ["landing", "store", "onboarding", "product"];
+fn reference_part(
+    ctx: &BuildCache,
+    s: &Spec,
+    dir: &Path,
+    out: &Path,
+    used_in: &UsedInMap,
+) -> String {
+    let keys = REFERENCE_CAPTURE_KINDS;
     struct Comp {
         c: Value,
         groups: HashMap<&'static str, Rc<Vec<PathBuf>>>,
@@ -5738,14 +5878,7 @@ fn reference_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path) -> String 
         let mut groups = HashMap::new();
         let caps = obj(prop(Some(&c), "captures"));
         for key in keys {
-            let mut folder = None;
-            if let Some(caps) = caps {
-                for (k, v) in caps {
-                    if value_string(k).trim().eq_ignore_ascii_case(key) && v.is_string() {
-                        folder = Some(value_string(v));
-                    }
-                }
-            }
+            let folder = capture_folder(caps, key);
             groups.insert(
                 key,
                 folder
@@ -5787,7 +5920,28 @@ fn reference_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path) -> String 
             let name = opt_string(prop(Some(c), "name")).unwrap_or_default();
             let cid = format!("r-{}", file_slug(&name));
             let strip_html = |files: &[PathBuf], wide: bool| {
-                format!("<div class=\"fs\">{}</div>", files.iter().map(|f| shot_fig(ctx, out, f, None, "ref", None, &format!("{cid}-{}", ctx.rel(dir, f)), wide, Some(&name), None)).join(""))
+                format!(
+                    "<div class=\"fs\">{}</div>",
+                    files.iter().map(|f| {
+                        let key = format!("{cid}-{}", ctx.rel(dir, f));
+                        let mut html = shot_fig(ctx, out, f, None, "ref", None, &key, wide, Some(&name), None);
+                        if let Some(uses) = used_in.get(&ctx.rel(dir, f)) {
+                            let links = uses
+                                .iter()
+                                .map(|(screen, title)| {
+                                    format!("<a href=\"#{}\">{}</a>", e(encode_segment(screen)), e(title))
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            html = html.replacen(
+                                "</figure>",
+                                &format!("<div class=\"xref usedin\">Used in {links}</div></figure>"),
+                                1,
+                            );
+                        }
+                        html
+                    }).join("")
+                )
             };
             let base = out.join("shots").join("reference").join(if slug(&name).is_empty() { "competitor".into() } else { slug(&name) });
             let urlstrip = format!("<div class=\"fs\">{}</div>", comp.generated
@@ -6043,8 +6197,8 @@ input[type=radio]{position:absolute;opacity:0}.fb{position:sticky;top:0;z-index:
 .nav{display:flex;flex-wrap:wrap;gap:6px 16px;margin:14px 0 4px;font-size:13px;font-weight:600}.nav a{color:var(--accent);text-decoration:none}h2.g{font-size:22px;margin:40px 0 4px;padding-top:8px;border-top:1px solid var(--hair)}.grp{display:flex;flex-wrap:wrap;gap:28px 24px;align-items:flex-start;margin-top:16px}.grp .row{margin:0;max-width:100%}.row{margin-top:22px}.row h3{font-size:14px;margin:0;line-height:1.3}.row p{margin:4px 0 0;color:var(--muted);font-size:12px;line-height:1.4;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}.grp .row>:is(h3,p){width:0;min-width:100%}
 .fs{display:flex;gap:16px;flex-wrap:wrap;margin-top:12px;align-items:flex-start}figure{margin:0;position:relative}[data-k]{position:relative}.fl{display:none;unicode-bidi:isolate;position:absolute;z-index:4;top:5px;left:5px;padding:2px 6px;border-radius:6px;background:var(--ink);color:var(--bg);font:700 10px/1.2 system-ui,sans-serif;letter-spacing:.04em}.en-fallback>.fl{display:block}
 .b .tn{position:relative;width:calc(390px*var(--s));height:calc(844px*var(--s));overflow:hidden;border-radius:14px;border:1px solid var(--hair);background:#fff}.tn img{display:block;max-width:none;position:relative}.tn:has(> img) .nc{visibility:hidden}.tn .nc{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:10px;font-size:12px;color:var(--muted);background:var(--surface)}.b .tn img{transform:scale(var(--s));transform-origin:0 0}.b .tn a{position:absolute;inset:0}.tn a.cap{position:absolute;inset:0;z-index:1;background:#fff}.tn a.cap img{width:100%;height:100%;object-fit:cover;object-position:top;transform:none;margin:0;left:0}.tn a.cap.fit img{object-fit:contain;background:var(--surface)}figure.c:not(:has(a.cap)) figcaption b::after{content:" · board"}.b .tn:hover{outline:2px solid var(--accent)}
-.tl{margin-top:4px;font-size:11px;line-height:1.4;color:var(--muted);max-width:min(448px,42vw)}.b .tl{max-width:calc(390px*var(--s))}h3.rs{font-size:17px;margin:26px 0 0}h4.sub,.row h4{font-size:13px;margin:16px 0 0;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}.pr .s.n .sh{width:150px;max-height:325px}.pr .s.w .sh{width:340px;max-height:260px}.pr .s.w figcaption{max-width:340px}.lv .tn{position:relative;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.lv,.lv .tn{max-width:100%}.lv .tn img[width]{width:100%;height:auto}.lv .tn a{position:absolute;inset:0}.lv figcaption a{color:var(--accent)}figcaption{margin-top:6px;font-size:12px;color:var(--muted);max-width:calc(390px*var(--s))}
-.s .sh{border-radius:12px;border:1px solid var(--hair);overflow:hidden;background:#fff}.s.n .sh{width:200px;max-height:440px;overflow-y:auto}.s.w .sh{width:min(560px,100%);max-height:380px;overflow-y:auto}.s img{display:block;width:100%}.s figcaption{max-width:min(560px,100%)}.s.n figcaption{max-width:200px}.s span{color:var(--muted)}
+.tl{margin-top:4px;font-size:11px;line-height:1.4;color:var(--muted);max-width:min(448px,42vw)}.b .tl{max-width:calc(390px*var(--s))}h3.rs{font-size:17px;margin:26px 0 0}h4.sub,.row h4{font-size:13px;margin:16px 0 0;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}.pr .s.n .sh{width:150px;max-height:325px}.pr .s.w .sh{width:340px;max-height:260px}.pr .s.w figcaption{max-width:340px}.lv .tn{position:relative;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.lv,.lv .tn{max-width:100%}.lv .tn img[width]{width:100%;height:auto}.lv .tn a{position:absolute;inset:0}.lv figcaption a{color:var(--accent)}figcaption{margin-top:6px;font-size:12px;color:var(--muted);max-width:calc(390px*var(--s))}.xref{margin:4px 0 0;color:var(--muted);font-size:12px;line-height:1.4;overflow-wrap:anywhere}.row>p.xref{display:block;-webkit-line-clamp:unset;overflow:visible}.xref a{color:var(--accent);text-decoration:none}
+.s .sh{border-radius:12px;border:1px solid var(--hair);overflow:hidden;background:#fff}.s.n .sh{width:200px;max-height:440px;overflow-y:auto}.s.w .sh{width:min(560px,100%);max-height:380px;overflow-y:auto}.s img{display:block;width:100%}.s figcaption{max-width:min(560px,100%)}.s.n figcaption{max-width:200px}.s .xref{max-width:min(560px,100%)}.s.n .xref{max-width:200px}.s span{color:var(--muted)}
 bdi{unicode-bidi:isolate}.note{color:var(--muted)}.asf{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px;margin-top:8px}.asf img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc{display:grid;grid-template-columns:61fr 39fr;gap:12px;align-items:start;margin-top:12px}.asc img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc figcaption{max-width:none}@media (max-width:900px){.asc{grid-template-columns:1fr}.asf{grid-template-columns:repeat(3,minmax(0,1fr))}}.prow{width:100%}.prow .fs{flex-wrap:nowrap;align-items:center;overflow-x:auto;padding:2px 2px 8px}.prow .fs>*{flex:none}.pair.w .sh{width:min(440px,40vw);max-width:100%;max-height:280px}.pair.n .sh{width:180px;max-height:390px}.sh.none{display:flex;align-items:center;justify-content:center;height:180px;color:var(--muted);font-size:13px;background:var(--surface)}.arr{font-size:22px;color:var(--muted)}.wb .tn{position:relative;width:min(448px,42vw);max-width:100%;aspect-ratio:1280/800;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.wb .tn img{transform:scale(.35);transform-origin:0 0}.wb .tn a{position:absolute;inset:0}.wb .tn img.ph{position:absolute;left:50%;margin-left:-195px;transform:scale(.33);transform-origin:50% 0}@media (max-width:900px){.prow .fs{flex-wrap:wrap}}
 details.c>summary{list-style:none;cursor:pointer;display:flex;align-items:baseline;gap:8px}details.c>summary::-webkit-details-marker{display:none}details.c>summary::before{content:"";width:7px;height:7px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:translateY(-2px) rotate(-45deg);transition:transform .15s;flex:none;align-self:center}details.c[open]>summary::before{transform:translateY(-3px) rotate(45deg)}details.c>summary>*{margin-bottom:0}details.c>summary>h3,details.c>summary>h4.sub{margin:0}details.c.l2{margin-top:22px}details.c.l3{margin-top:14px}details.c.l1>summary{border-top:1px solid var(--hair);margin-top:40px;padding-top:8px}details.c.l1>summary>h2.g{border-top:0;margin:0;padding:0}.xa{display:flex;gap:8px;margin:14px 0 0}.xa button{font:600 12px/1 system-ui,sans-serif;color:var(--muted);background:var(--surface);border:1px solid var(--hair);border-radius:8px;padding:7px 10px;cursor:pointer}.jumped{outline:2px solid var(--accent);outline-offset:3px;animation:jumpmark 1.8s ease-out}@keyframes jumpmark{0%,70%{outline-color:var(--accent)}100%{outline-color:transparent}}@media (prefers-reduced-motion:reduce){details.c>summary::before{transition:none}.jumped{animation:none}}
 "##;
@@ -6209,6 +6363,8 @@ fn design_book_with_cache(s: &Spec, dir: &Path, ctx: &BuildCache) -> String {
     let has_store = has_store_content || detected_only("store", store.is_some());
     let has_reference = reference.is_some() || detected_only("reference", reference.is_some());
     let mut panes = BTreeMap::<&str, String>::new();
+    let used_in = RefCell::new(UsedInMap::new());
+    let cross_links = reference.is_some().then_some(&used_in);
     if has_landing {
         panes.insert(
             "landing",
@@ -6223,7 +6379,15 @@ fn design_book_with_cache(s: &Spec, dir: &Path, ctx: &BuildCache) -> String {
         panes.insert(
             "mobile",
             if has_mobile_content {
-                board_rows(ctx, s, dir, &out, mobile_book.as_ref().unwrap(), "m")
+                board_rows(
+                    ctx,
+                    s,
+                    dir,
+                    &out,
+                    mobile_book.as_ref().unwrap(),
+                    "m",
+                    cross_links,
+                )
             } else {
                 empty_part("mobile", "Mobile app")
             },
@@ -6234,9 +6398,9 @@ fn design_book_with_cache(s: &Spec, dir: &Path, ctx: &BuildCache) -> String {
             "web",
             if has_web_content {
                 if web.unwrap().get(yaml_key("map")).is_some() {
-                    web_map_part(ctx, s, dir, &out, web.unwrap())
+                    web_map_part(ctx, s, dir, &out, web.unwrap(), cross_links)
                 } else {
-                    board_rows(ctx, s, dir, &out, web.unwrap(), "w")
+                    board_rows(ctx, s, dir, &out, web.unwrap(), "w", cross_links)
                 }
             } else {
                 empty_part("web", "Web application")
@@ -6247,7 +6411,7 @@ fn design_book_with_cache(s: &Spec, dir: &Path, ctx: &BuildCache) -> String {
         panes.insert(
             "desktop",
             if has_desktop_content {
-                board_rows(ctx, s, dir, &out, desktop.unwrap(), "d")
+                board_rows(ctx, s, dir, &out, desktop.unwrap(), "d", cross_links)
             } else {
                 empty_part("desktop", "Desktop app")
             },
@@ -6275,7 +6439,7 @@ fn design_book_with_cache(s: &Spec, dir: &Path, ctx: &BuildCache) -> String {
         panes.insert(
             "reference",
             if reference.is_some() {
-                reference_part(ctx, s, dir, &out)
+                reference_part(ctx, s, dir, &out, &used_in.borrow())
             } else {
                 empty_part("reference", "Reference")
             },

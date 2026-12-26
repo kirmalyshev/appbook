@@ -58,6 +58,8 @@ competitors:
       store: ref/nutrifaux/appstore
       onboarding: ref/nutrifaux/onboarding
       product: ref/nutrifaux/product
+      beside:
+        boards/home: ref/nutrifaux/product/home-plan.png
     claims: ["NutriFaux - Calorie Tracker"]
     store_cards:
       - kind: header
@@ -93,6 +95,8 @@ competitors:
       landing: ref/fitfable/landing
       store: ref/fitfable/appstore
       product: ref/fitfable/product
+      beside:
+        boards/home: inspiration/product-plan.png
     claims: ["Eat better, train smarter, and hit your goals", "Calorie counter and nutrition tracker with a built-in AI Coach"]
     store_cards:
       - kind: phone
