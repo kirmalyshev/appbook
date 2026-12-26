@@ -875,72 +875,33 @@ fn norm_stem(f: &Path) -> String {
         .to_lowercase()
 }
 
-fn width_suffix_len(value: &str) -> usize {
-    for suffix in ["-1280", "-1440", "-390"] {
-        if value.ends_with(suffix) {
-            return suffix.len();
-        }
-    }
-    0
-}
-
 fn strip_width(f: &Path) -> String {
-    let mut stem = norm_stem(f);
-    let width_len = width_suffix_len(&stem);
-    stem.truncate(stem.len() - width_len);
-    stem
+    SIZE_SUFFIX_RE.replace(&norm_stem(f), "").to_string()
 }
 
 fn norm_locale(tag: &str) -> String {
     tag.replace('_', "-").to_ascii_lowercase()
 }
 
-fn norm_locale_byte(x: u8) -> u8 {
-    if x == b'_' {
-        b'-'
-    } else {
-        x.to_ascii_lowercase()
-    }
-}
-
-fn norm_locale_eq(a: &str, b: &str) -> bool {
-    a.len() == b.len()
-        && a.bytes()
-            .zip(b.bytes())
-            .all(|(x, y)| norm_locale_byte(x) == norm_locale_byte(y))
-}
-
-fn starts_with_norm_locale_prefix(value: &str, prefix: &str) -> bool {
-    value.len() > prefix.len()
-        && matches!(value.as_bytes()[prefix.len()], b'-' | b'_')
-        && norm_locale_eq(&value[..prefix.len()], prefix)
-}
-
-fn locale_base_len(tag: &str) -> usize {
-    tag.find(['-', '_']).unwrap_or(tag.len())
-}
-
 fn locale_base(tag: &str) -> &str {
     tag.split('-').next().unwrap_or(tag)
-}
-
-fn locale_base_eq(a: &str, b: &str) -> bool {
-    let a_len = locale_base_len(a);
-    let b_len = locale_base_len(b);
-    a_len == b_len && norm_locale_eq(&a[..a_len], &b[..b_len])
 }
 
 /// The declared locale a folder names. Exact spelling wins; a bare language and its regional
 /// form name one another (`de` is `de-DE`, and `de-DE` is `de`), while two regions do not.
 fn match_locale_token(token: &str, locales: &[String]) -> Option<String> {
-    if let Some(exact) = locales.iter().find(|l| norm_locale_eq(l, token)) {
+    let token = norm_locale(token);
+    if let Some(exact) = locales.iter().find(|l| norm_locale(l) == token) {
         return Some(exact.clone());
     }
-    let base = &token[..locale_base_len(token)];
-    if !token.contains(['-', '_']) {
-        return locales.iter().find(|l| locale_base_eq(l, token)).cloned();
+    let base = locale_base(&token);
+    if !token.contains('-') {
+        return locales
+            .iter()
+            .find(|l| locale_base(&norm_locale(l)) == base)
+            .cloned();
     }
-    locales.iter().find(|l| norm_locale_eq(l, base)).cloned()
+    locales.iter().find(|l| norm_locale(l) == base).cloned()
 }
 
 /// The spellings a file name may use, longest first: every declared spelling, plus a declared
@@ -968,15 +929,11 @@ fn build_locale_spellings(locales: &[String]) -> LocaleSpellings {
 }
 
 fn locale_suffix_in_stem(stem: &str, spellings: &[(String, String)]) -> Option<(String, usize)> {
+    let stem = stem.replace('_', "-").to_ascii_lowercase();
     for (spelling, locale) in spellings {
-        let suffix_len = spelling.len() + 1;
-        if stem.len() > suffix_len {
-            let start = stem.len() - spelling.len();
-            if matches!(stem.as_bytes()[start - 1], b'-' | b'_')
-                && norm_locale_eq(&stem[start..], spelling)
-            {
-                return Some((locale.clone(), suffix_len));
-            }
+        let suffix = format!("-{spelling}");
+        if stem.len() > suffix.len() && stem.ends_with(&suffix) {
+            return Some((locale.clone(), suffix.len()));
         }
     }
     None
@@ -1046,7 +1003,7 @@ fn logical_key_width_and_language(
     if let Some(pos) = key.rfind('.') {
         key.truncate(pos);
     }
-    let width_len = width_suffix_len(&key);
+    let width_len = SIZE_SUFFIX_RE.find(&key).map_or(0, |m| m.len());
     if !keep_width {
         key.truncate(key.len() - width_len);
     }
@@ -4073,12 +4030,15 @@ fn capture_probe_detail(
             loose_locale: None,
         };
     }
+    let normalized = language_stem.replace('_', "-");
     let prefixed: Vec<_> = spellings
         .iter()
-        .filter(|&(raw, _)| starts_with_norm_locale_prefix(language_stem, raw))
-        .map(|(raw, locale)| {
-            let rest = language_stem[raw.len() + 1..].to_string();
-            (raw.clone(), locale.clone(), rest)
+        .filter_map(|(raw, locale)| {
+            let prefix = format!("{raw}-");
+            normalized.starts_with(&prefix).then(|| {
+                let rest = language_stem[prefix.len()..].to_string();
+                (raw.clone(), locale.clone(), rest)
+            })
         })
         .collect();
     if let Some((raw, _, rest)) = prefixed
@@ -4568,15 +4528,17 @@ fn render_section_rows(
                 .map(|(_, matches)| matches.as_slice())
                 .unwrap_or(&[]);
             let capture_locale = |x: &CaptureMatch| {
-                if x.rank.0 == 3 {
-                    x.capture
-                        .guessed_locale
-                        .clone()
-                        .or_else(|| x.capture.loc.clone())
-                        .unwrap_or_else(|| dflt.clone())
-                } else {
-                    x.capture.loc.clone().unwrap_or_else(|| dflt.clone())
-                }
+                x.capture
+                    .loc
+                    .clone()
+                    .or_else(|| {
+                        if x.rank.0 == 3 {
+                            x.capture.guessed_locale.clone()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| dflt.clone())
             };
             let mut overlays = HashMap::<String, PathBuf>::new();
             for (b, matches) in &matched {
@@ -6936,8 +6898,9 @@ parts:
         let root = tmp.path();
         html_board(&root.join("boards/home.html"));
         write(&root.join("now/de-new-home-390.jpg"), "loose");
+        write(&root.join("now/en/no-new-home-390.jpg"), "foldered");
         let spec: Spec = serde_norway::from_str(
-            "market:\n  locales: [en, de]\nparts:\n  mobile:\n    now: now\n    sections:\n      - section: Main\n        boards: boards/*.html\n",
+            "market:\n  locales: [en, de, no]\nparts:\n  mobile:\n    now: now\n    sections:\n      - section: Main\n        boards: boards/*.html\n",
         )
         .unwrap();
         let d = design_book_with_cache(&spec, root, &BuildCache::new());
@@ -6947,6 +6910,11 @@ parts:
         ));
         assert!(d.contains("../now/de-new-home-390.jpg"));
         assert!(d.contains("Deutsch"));
+        assert!(d.contains(
+            "data-l=\"en\" data-k=\"live\" data-kinds=\"live\" data-key=\"boards/home#capture-"
+        ));
+        assert!(!d.contains("data-l=\"no\" data-k=\"live\""));
+        assert!(d.contains("../now/en/no-new-home-390.jpg"));
     }
 
     #[test]
