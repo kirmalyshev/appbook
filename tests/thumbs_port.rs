@@ -834,7 +834,7 @@ fn fake_cdp_server_with_capture_gate(capture_gate: Option<CaptureGate>) -> u16 {
                 .unwrap_or_default();
             if method == "Page.navigate" {
                 if let Some(session) = request.get("sessionId").cloned() {
-                    for mut event in vec![
+                    for mut event in [
                         serde_json::json!({"method":"Network.requestWillBeSent","params":{"requestId":"fake-document"}}),
                         serde_json::json!({"method":"Network.responseReceived","params":{"requestId":"fake-document","frameId":"frame","type":"Document","response":{"status":200}}}),
                         serde_json::json!({"method":"Network.loadingFinished","params":{"requestId":"fake-document"}}),
