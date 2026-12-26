@@ -555,7 +555,7 @@ fn design_locale_live_capture_overlays_default() {
     let d = design_book(&s, dir);
     assert!(d.contains("class=\"cap\" href=\"../now/en-paywall.jpg\""));
     assert!(d.contains("data-l=\"de\" data-k=\"live\" data-kinds=\"live\""));
-    assert!(d.contains("Paywall · DE"));
+    assert!(d.contains("Paywall · Deutsch"));
 }
 
 // "boards: the thumbs inventory includes part sections and web-map targets once" (mealmark fixture)
@@ -610,7 +610,7 @@ fn filters_absent_with_one_present_with_two() {
     assert!(d.contains("<input type=\"radio\" name=\"loc\" value=\"en\" checked>"));
     assert!(d.contains("<input type=\"radio\" name=\"loc\" value=\"de\">"));
     assert!(d.contains("<figure class=\"b\" data-l=\"de\""));
-    assert!(d.contains("Paywall · de"));
+    assert!(d.contains("Paywall · Deutsch"));
     assert!(!d.contains("paywall · en"));
 }
 

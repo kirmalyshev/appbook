@@ -4247,7 +4247,7 @@ fn render_section_rows(
                     Some(format!(
                         "{} · {}",
                         titleize(key.rsplit('/').next().unwrap_or(key)),
-                        b.locale
+                        locale_label(&b.locale, &locales)
                     ))
                 } else {
                     None
@@ -4283,7 +4283,7 @@ fn render_section_rows(
                             Some(&format!(
                                 "{} · {}",
                                 titleize(key.rsplit('/').next().unwrap_or(key)),
-                                loc.to_uppercase()
+                                locale_label(&loc, &locales)
                             )),
                             None,
                         ));
@@ -5007,8 +5007,8 @@ fn store_pattern_base(dir: &Path, pattern: &str) -> String {
 
 fn store_tile(ctx: &BuildCache, dir: &Path, base: &str, file: &Path, shared: bool) -> StoreTile {
     let fs = file.to_string_lossy().replace('\\', "/");
-    let key = if fs.starts_with(base) {
-        fs[base.len()..].to_string()
+    let key = if let Some(stripped) = fs.strip_prefix(base) {
+        stripped.to_string()
     } else {
         file.file_name()
             .and_then(|x| x.to_str())
@@ -5166,10 +5166,10 @@ fn store_part(
         secs.push_str(&format!(
             "<div class=\"sl\" data-l=\"{}\" data-k=\"store\" data-kinds=\"store\" data-key=\"store-block-{}\"><h2 class=\"g\" id=\"as-{}\" data-l=\"{}\" data-k=\"store\" data-kinds=\"store\" data-key=\"store-language-{}\"><bdi>{}</bdi></h2>{cmp_btn}",
             e(loc),
-            e(&slug(loc)),
+            e(slug(loc)),
             e(loc),
             e(loc),
-            e(&slug(loc)),
+            e(slug(loc)),
             e(&name)
         ));
 
@@ -5205,7 +5205,7 @@ fn store_part(
                         "<p class=\"note\" data-l=\"{}\" data-k=\"store\" data-kinds=\"store\" data-key=\"store-empty-{}-{}\">{}</p>",
                         e(loc),
                         e(kind),
-                        e(&slug(loc)),
+                        e(slug(loc)),
                         missing
                     ));
                 }
@@ -5388,11 +5388,13 @@ const DESIGN_SCRIPT: &str = r##"
   const box = (l, head) => { const d = document.createElement("details"); d.className = "c l" + l; d.open = !head.hasAttribute("data-shut");
     const s = document.createElement("summary"); s.appendChild(head); d.appendChild(s); return d; };
   for (const pane of document.querySelectorAll(".pane")) {
-    const stack = [];
-    for (const el of [...pane.children]) {
-      const l = lv(el);
-      if (l) { while (stack.length && stack.at(-1).l >= l) stack.pop(); const d = box(l, el); (stack.at(-1)?.d ?? pane).appendChild(d); stack.push({ l, d }); }
-      else (stack.at(-1)?.d ?? pane).appendChild(el);
+    for (const root of [pane, ...pane.querySelectorAll(":scope > .sl")]) {
+      const stack = [];
+      for (const el of [...root.children]) {
+        const l = lv(el);
+        if (l) { while (stack.length && stack.at(-1).l >= l) stack.pop(); const d = box(l, el); (stack.at(-1)?.d ?? root).appendChild(d); stack.push({ l, d }); }
+        else (stack.at(-1)?.d ?? root).appendChild(el);
+      }
     }
     if (!pane.querySelector("details.c")) continue;
     const xa = document.createElement("div"); xa.className = "xa";
@@ -5972,6 +5974,8 @@ parts:
         assert!(d.contains(
             "data-l=\"en\" data-k=\"board\" data-kinds=\"board\" data-key=\"boards/deutsch/other\""
         ));
+        assert!(d.contains("Paywall · Deutsch"));
+        assert!(!d.contains("Paywall · de<"));
     }
 
     #[test]

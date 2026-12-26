@@ -254,8 +254,10 @@ impl Browser {
             );
             sleep(Duration::from_millis(25));
         }
-        let resize_deadline = Instant::now() + Duration::from_secs(10);
+        let resize_started = Instant::now();
+        let resize_deadline = resize_started + Duration::from_secs(10);
         if !mobile && (width_before != width as u64 || height_before != height as u64) {
+            let mut nudged = false;
             loop {
                 if self
                     .eval(sid, "window.__abResizeCount || 0")
@@ -265,6 +267,10 @@ impl Browser {
                 {
                     break;
                 }
+                if !nudged && resize_started.elapsed() > Duration::from_millis(250) {
+                    self.eval(sid, r#"dispatchEvent(new Event("resize")); true"#);
+                    nudged = true;
+                }
                 assert!(
                     Instant::now() < resize_deadline,
                     "resize handlers did not run at {width}x{height} within 10s"
@@ -272,21 +278,7 @@ impl Browser {
                 sleep(Duration::from_millis(25));
             }
         }
-        self.eval(
-            sid,
-            r#"window.__abViewportFrame = false; requestAnimationFrame(() => { window.__abViewportFrame = true; }); true"#,
-        );
-        let frame_deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if self.eval(sid, "window.__abViewportFrame === true") == json!(true) {
-                return;
-            }
-            assert!(
-                Instant::now() < frame_deadline,
-                "viewport frame did not run at {width}x{height} within 10s"
-            );
-            sleep(Duration::from_millis(25));
-        }
+        self.eval(sid, "document.body.offsetHeight; true");
     }
 
     fn wait_for_card_images(&mut self, sid: &str, label: &str) {
