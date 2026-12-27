@@ -6061,7 +6061,7 @@ fn css_custom_properties(css: &str) -> CssProps {
             q @ ('\'' | '"') => {
                 clean.push(q);
                 let mut escaped = false;
-                while let Some(x) = chars.next() {
+                for x in chars.by_ref() {
                     if escaped {
                         escaped = false;
                         continue;
