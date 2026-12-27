@@ -2596,6 +2596,47 @@ mod tests {
     }
 
     #[test]
+    fn site_inventory_pages_respect_case_and_drop_a_leading_dot_slash() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("site");
+        fs::create_dir_all(root.join("pricing")).unwrap();
+        fs::write(root.join("index.html"), "home").unwrap();
+        fs::write(root.join("pricing/table.html"), "table").unwrap();
+        let cased: serde_norway::Value = serde_norway::from_str(
+            "site: site
+pages:
+  - Pricing/*.html
+",
+        )
+        .unwrap();
+        let inventory = site_landing_inventory(cased.as_mapping().unwrap(), tmp.path());
+        assert!(
+            inventory.pages.is_empty(),
+            "upper-case pattern matched lower-case files: {:?}",
+            inventory.pages.iter().map(|x| &x.rel).collect::<Vec<_>>()
+        );
+        assert!(inventory
+            .problems
+            .iter()
+            .any(|x| x == "parts.landing.pages: no match: Pricing/*.html"));
+        for entry in ["./index.html", "/index.html"] {
+            let yaml = format!(
+                "site: site
+pages:
+  - '{entry}'
+"
+            );
+            let dotted: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+            let inventory = site_landing_inventory(dotted.as_mapping().unwrap(), tmp.path());
+            assert!(
+                inventory.pages.iter().any(|x| x.rel == "index.html"),
+                "{entry} did not find its page: {:?}",
+                inventory.problems
+            );
+        }
+    }
+
+    #[test]
     fn site_inventory_matches_pages_against_walked_paths_and_keeps_inside_links() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("site");
@@ -2664,10 +2705,17 @@ pages:
         let root = tmp.path().join("site");
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("index.html"), "home").unwrap();
-        let server = SiteServer::start(&root).unwrap();
-        let addr = server.addr;
+        let mut server = SiteServer::start(&root).unwrap();
+        let thread = server.thread.take().unwrap();
         drop(server);
-        assert!(TcpStream::connect(addr).is_err());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !thread.is_finished() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the server thread did not end within 5s of the drop"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn browser_start_event(phase: BrowserStartPhase, attempt: u64) -> BrowserStartEvent {

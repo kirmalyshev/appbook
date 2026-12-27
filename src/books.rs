@@ -261,7 +261,16 @@ pub fn site_landing_inventory(landing: &Mapping, dir: &Path) -> SiteInventory {
         if pattern.is_empty() {
             continue;
         }
-        let Ok(glob) = glob::Pattern::new(pattern) else {
+        let bare = pattern
+            .trim_start_matches("./")
+            .trim_start_matches('/')
+            .to_string();
+        let bare = if bare.is_empty() {
+            pattern.to_string()
+        } else {
+            bare
+        };
+        let Ok(glob) = glob::Pattern::new(&bare) else {
             out.problems
                 .push(format!("parts.landing.pages: invalid pattern: {pattern}"));
             continue;
@@ -269,7 +278,7 @@ pub fn site_landing_inventory(landing: &Mapping, dir: &Path) -> SiteInventory {
         let mut eligible = 0;
         let options = glob::MatchOptions {
             require_literal_separator: true,
-            ..Default::default()
+            ..glob::MatchOptions::new()
         };
         for (rel_walked, file) in &walked {
             if !glob.matches_with(rel_walked, options) {
@@ -523,6 +532,7 @@ struct BuildCache {
     file_mtime_cache: RefCell<HashMap<ExactPath, u128>>,
     board_sources_cache: RefCell<HashMap<ExactPath, PathList>>,
     stale_marks: RefCell<HashSet<PathBuf>>,
+    site_problems: RefCell<Vec<String>>,
     names_cache: RefCell<Option<Rc<Names>>>,
     beside_cache: RefCell<Option<Rc<BesideMap>>>,
     stats: RefCell<BuildStats>,
@@ -548,6 +558,7 @@ impl BuildCache {
             file_mtime_cache: RefCell::new(HashMap::new()),
             board_sources_cache: RefCell::new(HashMap::new()),
             stale_marks: RefCell::new(HashSet::new()),
+            site_problems: RefCell::new(Vec::new()),
             names_cache: RefCell::new(None),
             beside_cache: RefCell::new(None),
             stats: RefCell::new(BuildStats::default()),
@@ -623,6 +634,15 @@ impl BuildCache {
 
     fn note_stale_mark(&self, capture: &Path) {
         self.stale_marks.borrow_mut().insert(capture.to_path_buf());
+    }
+
+    fn note_site_problems(&self, problems: &[String]) {
+        let mut mine = self.site_problems.borrow_mut();
+        for p in problems {
+            if !mine.contains(p) {
+                mine.push(p.clone());
+            }
+        }
     }
 
     fn stale_count(&self) -> usize {
@@ -5493,6 +5513,7 @@ fn landing_site_rows(
     landing: &Mapping,
 ) -> String {
     let inventory = site_landing_inventory(landing, dir);
+    ctx.note_site_problems(&inventory.problems);
     if inventory.pages.is_empty() {
         return String::new();
     }
@@ -7185,6 +7206,7 @@ pub fn design_book(s: &Spec, dir: &Path) -> String {
 pub struct BuildReport {
     pub out: PathBuf,
     pub older_than_board: usize,
+    pub problems: Vec<String>,
 }
 
 pub fn older_than_board_line(count: usize) -> String {
@@ -7204,9 +7226,11 @@ pub fn build_report(s: &Spec, dir: &Path) -> BuildReport {
         out.join("design.html"),
         design_book_with_cache(s, dir, &ctx),
     );
+    let problems = ctx.site_problems.borrow().clone();
     BuildReport {
         out,
         older_than_board: ctx.stale_count(),
+        problems,
     }
 }
 
@@ -8194,6 +8218,38 @@ pages:
         );
         assert!(d.contains("src=\"./shots/site/index.html-390.jpg\""));
         assert!(d.contains("src=\"./shots/landing/pricing-390.jpg\""));
+    }
+
+    #[test]
+    fn build_report_carries_the_landing_problems() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(&root.join("site/index.html"), "<!doctype html><p>x</p>");
+        let spec: Spec = serde_norway::from_str(
+            "app:\n  name: Demo\nparts:\n  landing:\n    site: site\n    pages: [prcing/*.html]\n",
+        )
+        .unwrap();
+        let report = build_report(&spec, root);
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|x| x == "parts.landing.pages: no match: prcing/*.html"),
+            "build does not surface the pages problem: {:?}",
+            report.problems
+        );
+        let missing: Spec =
+            serde_norway::from_str("app:\n  name: Demo\nparts:\n  landing:\n    site: nowhere\n")
+                .unwrap();
+        let report = build_report(&missing, root);
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|x| x.contains("parts.landing.site: folder not found")),
+            "{:?}",
+            report.problems
+        );
     }
 
     #[test]
