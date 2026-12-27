@@ -6136,18 +6136,23 @@ fn rule_theme(chain: &[String]) -> (bool, bool) {
         }
         if let Some(cond) = l.strip_prefix("@media") {
             let flat: String = cond.chars().filter(|c| !c.is_whitespace()).collect();
-            if flat == "(prefers-color-scheme:dark)" {
-                media = 2;
+            let this = if flat == "(prefers-color-scheme:dark)" {
+                2
             } else if flat == "(prefers-color-scheme:light)" {
-                media = 1;
+                1
             } else {
-                media = -1;
+                return (false, false);
+            };
+            // light inside dark or dark inside light is a contradiction: not read
+            if media != 0 {
+                return (false, false);
             }
+            media = this;
         } else {
-            media = -1;
+            return (false, false);
         }
     }
-    if non_at != 1 || media == -1 {
+    if non_at != 1 {
         return (false, false);
     }
     let Some(selector) = selector else {
@@ -6450,39 +6455,49 @@ fn system_part(ctx: &BuildCache, s: &Spec, dir: &Path, system: &Mapping) -> Stri
                         read.unread_hex
                     ));
                 }
-                // tokens compare exactly; a yaml entry matches exact first, then without case
-                let find_in = |list: &[(String, String)], name: &str| -> Option<String> {
-                    list.iter()
-                        .find(|(n, _)| *n == name)
-                        .or_else(|| list.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)))
-                        .map(|(_, v)| v.clone())
-                };
-                // entries without light take the token's values of their name, or are a problem
-                for c in entries.iter_mut() {
-                    if c.light_raw.is_none() {
-                        let tlight = find_in(&read.light, &c.name);
-                        let tdark = find_in(&read.dark, &c.name);
-                        if tlight.is_some() || tdark.is_some() {
-                            c.light_raw = tlight;
-                            if c.dark_raw.is_none() {
-                                c.dark_raw = tdark;
-                            }
-                            c.token_values = true;
-                        }
-                    }
-                }
-                let entry_has = |name: &str| {
-                    entries.iter().any(|c| c.name == *name)
-                        || entries.iter().any(|c| c.name.eq_ignore_ascii_case(name))
-                };
+                // one token name per entry: the exact match first, else the first
+                // without case; both sides come from that one token
                 let mut names: Vec<String> = read.light.iter().map(|(n, _)| n.clone()).collect();
                 for (n, _) in &read.dark {
                     if !names.contains(n) {
                         names.push(n.clone());
                     }
                 }
+                let one_token = |name: &str| -> Option<String> {
+                    names
+                        .iter()
+                        .find(|n| **n == name)
+                        .or_else(|| names.iter().find(|n| n.eq_ignore_ascii_case(name)))
+                        .cloned()
+                };
+                let exact_in = |list: &[(String, String)], name: &str| -> Option<String> {
+                    list.iter()
+                        .find(|(n, _)| *n == name)
+                        .map(|(_, v)| v.clone())
+                };
+                // entries without light take both sides of their one token, or are a problem
+                for c in entries.iter_mut() {
+                    if c.light_raw.is_none() {
+                        if let Some(token) = one_token(&c.name) {
+                            c.light_raw = exact_in(&read.light, &token);
+                            if c.dark_raw.is_none() {
+                                c.dark_raw = exact_in(&read.dark, &token);
+                            }
+                            c.token_values = true;
+                        }
+                    }
+                }
+                // only the one token an entry names is hidden, no other casing of it
+                let mut claimed: Vec<String> = Vec::new();
+                for c in entries.iter() {
+                    if let Some(token) = one_token(&c.name) {
+                        if !claimed.contains(&token) {
+                            claimed.push(token);
+                        }
+                    }
+                }
                 for name in names {
-                    if entry_has(&name) {
+                    if claimed.contains(&name) {
                         continue;
                     }
                     token_rows.push(Colour {
@@ -6507,13 +6522,14 @@ fn system_part(ctx: &BuildCache, s: &Spec, dir: &Path, system: &Mapping) -> Stri
             Err(_) => problems.push(format!("parts.system.tokens: file not found: {tokens}")),
         }
     }
-    // any entry still without light, whatever the tokens outcome, is one named problem
+    // an entry is reported and dropped only when it has no light and took nothing
+    // from a token; a dark-only inheritance keeps the row with a not-set light
     for c in entries.iter() {
-        if c.light_raw.is_none() {
+        if c.light_raw.is_none() && !c.token_values {
             problems.push(format!("parts.system.colours: no light in \"{}\"", c.name));
         }
     }
-    entries.retain(|c| c.light_raw.is_some());
+    entries.retain(|c| c.light_raw.is_some() || c.token_values);
     // one state per colour and side, decided once; everything downstream reads it
     let finalize = |c: &mut Colour, dark_rules: bool| {
         c.light = match &c.light_raw {
@@ -6568,7 +6584,12 @@ fn system_part(ctx: &BuildCache, s: &Spec, dir: &Path, system: &Mapping) -> Stri
     // the background is a colour like any other: its sides go through the same states
     let background = colours
         .iter()
-        .find(|c| c.name.eq_ignore_ascii_case("background"))
+        .find(|c| c.name == "background")
+        .or_else(|| {
+            colours
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case("background"))
+        })
         .map(|c| (c.light.clone(), c.dark.clone()));
     let opaque = |v: &str| {
         v.trim().starts_with('#') && HEX_COLOR_RE.is_match(v.trim()) && !hex_has_alpha(v.trim())
@@ -11564,6 +11585,82 @@ parts:
     }
 
     #[test]
+    fn system_entry_on_a_dark_only_token_keeps_its_row() {
+        // point 1: reported and dropped only when no light AND nothing taken from a token
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(
+            &root.join("b.css"),
+            "@media (prefers-color-scheme: dark){:root{--onlydark:#333333}}\n",
+        );
+        let spec: Spec = serde_norway::from_str(
+            "app:\n  name: Demo\nparts:\n  system:\n    tokens: b.css\n    colours:\n      - {name: onlydark, note: \"for the dark side\"}\n",
+        )
+        .unwrap();
+        let report = build_report(&spec, root);
+        let html = fs::read_to_string(report.out.join("design.html")).unwrap();
+        assert!(
+            html.contains("system-colour-onlydark"),
+            "the inherited dark-only entry keeps its row"
+        );
+        assert!(html.contains("not set"), "its light side says not set");
+        assert!(html.contains("#333333"), "its dark value shows");
+        assert!(html.contains("for the dark side"), "its note shows");
+        assert!(
+            !report.problems.iter().any(|p| p.contains("no light")),
+            "an inherited entry is no problem: {:?}",
+            report.problems
+        );
+    }
+
+    #[test]
+    fn system_one_token_per_entry_exact_first_then_without_case() {
+        // point 2: both sides come from the one token the entry names;
+        // only that token's own row is hidden
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(
+            &root.join("b.css"),
+            ":root{--Brand:#111111}\n.dark{--brand:#222222}\n",
+        );
+        let spec: Spec = serde_norway::from_str(
+            "app:\n  name: Demo\nparts:\n  system:\n    tokens: b.css\n    colours:\n      - {name: brand}\n",
+        )
+        .unwrap();
+        let report = build_report(&spec, root);
+        let html = fs::read_to_string(report.out.join("design.html")).unwrap();
+        let start = html
+            .find("data-key=\"system-colour-brand\"")
+            .expect("the entry row");
+        let rest = &html[start..];
+        let end = rest[10..]
+            .find("<div class=\"row syscrow\"")
+            .map(|i| i + 10)
+            .unwrap_or(rest.len());
+        let row = &rest[..end];
+        assert!(
+            row.contains("not set"),
+            "the exact token is the dark-only one, its light is not set: {row}"
+        );
+        assert!(
+            row.contains("#222222"),
+            "both sides come from the one exact token: {row}"
+        );
+        assert!(
+            !row.contains("#111111"),
+            "the without-case token does not leak in: {row}"
+        );
+        assert!(
+            html.contains(">Brand</h3>"),
+            "only the claimed token's row is hidden, the other casing keeps its own"
+        );
+        assert!(
+            html.contains("#111111"),
+            "the without-case token still shows its value"
+        );
+    }
+
+    #[test]
     fn contrast_ratio_follows_wcag_2() {
         assert_eq!(
             contrast_ratio("#000000", "#FFFFFF").map(|r| (r * 10.0).round() / 10.0),
@@ -11682,6 +11779,40 @@ parts:
             (&[":root", "@media (prefers-color-scheme: dark)"], d),
             (&[":root", "@media (prefers-color-scheme: light)"], l),
             (&[":root", "@media print"], n),
+            // a refused at-rule stays refused whatever follows inside it
+            (
+                &[
+                    "@media print",
+                    "@media (prefers-color-scheme: dark)",
+                    ":root",
+                ],
+                n,
+            ),
+            (
+                &[
+                    "@supports (display: grid)",
+                    "@media (prefers-color-scheme: dark)",
+                    ":root",
+                ],
+                n,
+            ),
+            // light inside dark or dark inside light is a contradiction: not read
+            (
+                &[
+                    "@media (prefers-color-scheme: dark)",
+                    "@media (prefers-color-scheme: light)",
+                    ":root",
+                ],
+                n,
+            ),
+            (
+                &[
+                    "@media (prefers-color-scheme: light)",
+                    "@media (prefers-color-scheme: dark)",
+                    ":root",
+                ],
+                n,
+            ),
         ];
         for (chain, want) in cases {
             let owned: Vec<String> = chain.iter().map(|x| x.to_string()).collect();
