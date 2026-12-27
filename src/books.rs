@@ -8003,7 +8003,6 @@ parts:
     }
 
     #[test]
-    #[test]
     fn without_app_name_strips_the_name_at_start_and_end_but_not_inside_a_word() {
         assert_eq!(
             without_app_name("Mealmark — Pricing", "Mealmark"),
