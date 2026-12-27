@@ -5579,7 +5579,7 @@ fn landing_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, landing: &Ma
         };
         let g = groups.entry(logical).or_insert_with(|| Group {
             title,
-            live: generated_urls,
+            live: generated_urls && landing.get(yaml_key("site")).is_some(),
             files: vec![],
         });
         g.files.push((f, w, locale));
