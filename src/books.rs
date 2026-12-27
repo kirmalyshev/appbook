@@ -6143,8 +6143,9 @@ fn rule_theme(chain: &[String]) -> (bool, bool) {
             } else {
                 return (false, false);
             };
-            // light inside dark or dark inside light is a contradiction: not read
-            if media != 0 {
+            // light inside dark or dark inside light is a contradiction: not read;
+            // the same query nested in itself only restates the same side
+            if media != 0 && media != this {
                 return (false, false);
             }
             media = this;
@@ -11961,6 +11962,15 @@ parts:
                 ],
                 n,
             ),
+            // the same colour-scheme query inside itself is not a contradiction
+            (
+                &[
+                    "@media (prefers-color-scheme: dark)",
+                    "@media (prefers-color-scheme: dark)",
+                    ":root",
+                ],
+                d,
+            ),
         ];
         for (chain, want) in cases {
             let owned: Vec<String> = chain.iter().map(|x| x.to_string()).collect();
@@ -12008,6 +12018,29 @@ parts:
         assert!(
             !html.contains("Contrast with background"),
             "no contrast is computed for a missing dark side"
+        );
+    }
+
+    #[test]
+    fn system_background_exact_case_wins_for_contrast() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(
+            &root.join("b.css"),
+            ":root{--Background:#000000;--background:#ffffff;--ink:#111111}\n",
+        );
+        let spec: Spec =
+            serde_norway::from_str("app:\n  name: Demo\nparts:\n  system:\n    tokens: b.css\n")
+                .unwrap();
+        let report = build_report(&spec, root);
+        let html = fs::read_to_string(report.out.join("design.html")).unwrap();
+        assert!(
+            html.contains("Contrast with background 18.8:1"),
+            "the exact lowercase background is white, so ink gets 18.8:1"
+        );
+        assert!(
+            !html.contains("Contrast with background 1.1:1"),
+            "the capitalised black token must not win first"
         );
     }
 
