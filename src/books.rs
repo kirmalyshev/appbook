@@ -5848,8 +5848,16 @@ fn icons_part(ctx: &BuildCache, dir: &Path, out: &Path, icons: &Mapping) -> Stri
         );
         problems.extend(size_problems);
         ctx.note_site_problems(&problems);
+        let mut slug = file_slug(&title);
+        {
+            let mut n = 2;
+            while parsed.iter().any(|s: &Set| s.slug == slug) {
+                slug = format!("{}-{n}", file_slug(&title));
+                n += 1;
+            }
+        }
         parsed.push(Set {
-            slug: file_slug(&title),
+            slug,
             title,
             note: m.and_then(|m| opt_string(m.get(yaml_key("note")))),
             sizes,
@@ -5953,60 +5961,159 @@ fn contrast_ratio(a: &str, b: &str) -> Option<f64> {
     Some((hi + 0.05) / (lo + 0.05))
 }
 
+/// The name split into words: at everything that is no letter or digit and at a
+/// change from lower to upper case. A trailing number is part of no word.
+fn name_words(name: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for c in name.chars() {
+        if c.is_alphanumeric() {
+            if c.is_uppercase() && prev_lower && !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            cur.push(c);
+            prev_lower = c.is_lowercase();
+        } else {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            prev_lower = false;
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+/// The name has the word `text` or `ink` (a trailing number is fine): "Text muted",
+/// "ink-2", "textMuted" count; Pink, Link and Context do not.
+fn is_text_or_ink(name: &str) -> bool {
+    name_words(name).iter().any(|w| {
+        let stem = w
+            .trim_end_matches(|c: char| c.is_ascii_digit())
+            .to_lowercase();
+        stem == "text" || stem == "ink"
+    })
+}
+
+/// The hex digits carry an alpha channel (#RGBA or #RRGGBBAA).
+fn hex_has_alpha(hex: &str) -> bool {
+    let h = hex.trim().trim_start_matches('#');
+    h.len() == 4 || h.len() == 8
+}
+
+/// One comma-separated font list as CSS: each name quoted, generic families bare.
+fn css_family_list(raw: &str) -> String {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|f| !f.is_empty())
+        .map(|f| {
+            let clean: String = f
+                .chars()
+                .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-'))
+                .collect::<String>()
+                .trim()
+                .to_string();
+            let l = clean.to_lowercase();
+            let generic = matches!(
+                l.as_str(),
+                "serif"
+                    | "sans-serif"
+                    | "monospace"
+                    | "system-ui"
+                    | "cursive"
+                    | "fantasy"
+                    | "math"
+                    | "emoji"
+                    | "fangsong"
+            ) || l.starts_with("ui-");
+            if generic || clean.is_empty() {
+                clean
+            } else {
+                format!("'{clean}'")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// The Design system part: colours as a swatch table, type styles in their own shape.
 /// With `system: {}` the answers of `direction.colours` and `direction.type` show, unnamed.
-fn system_part(s: &Spec, system: &Mapping) -> String {
+fn system_part(ctx: &BuildCache, s: &Spec, system: &Mapping) -> String {
     let attrs = "data-l=\"*\" data-k=\"system\" data-kinds=\"live board store ref\"";
     let mut html = String::new();
+    let mut problems: Vec<String> = Vec::new();
     struct Colour {
         name: String,
         light: String,
         dark: Option<String>,
         note: Option<String>,
     }
-    let colours_in = system
-        .get(yaml_key("colours"))
-        .and_then(Value::as_sequence)
-        .cloned()
-        .unwrap_or_default();
-    let mut colours: Vec<Colour> = colours_in
-        .iter()
-        .enumerate()
-        .map(|(ci, x)| {
-            let m = obj(Some(x));
-            Colour {
-                name: m
-                    .and_then(|m| opt_string(m.get(yaml_key("name"))))
-                    .unwrap_or_else(|| format!("Colour {}", ci + 1)),
-                light: m
-                    .and_then(|m| opt_string(m.get(yaml_key("light"))))
-                    .unwrap_or_default(),
-                dark: m.and_then(|m| opt_string(m.get(yaml_key("dark")))),
-                note: m.and_then(|m| opt_string(m.get(yaml_key("note")))),
+    let colours_in = match system.get(yaml_key("colours")) {
+        Some(Value::Sequence(xs)) => {
+            let mut out = Vec::new();
+            for (ci, x) in xs.iter().enumerate() {
+                match obj(Some(x)) {
+                    Some(m) => {
+                        let name = opt_string(m.get(yaml_key("name")))
+                            .unwrap_or_else(|| format!("Colour {}", ci + 1));
+                        match opt_string(m.get(yaml_key("light"))) {
+                            Some(light) => out.push(Colour {
+                                name,
+                                light,
+                                dark: opt_string(m.get(yaml_key("dark"))),
+                                note: opt_string(m.get(yaml_key("note"))),
+                            }),
+                            None => problems
+                                .push(format!("parts.system.colours: no light in \"{name}\"")),
+                        }
+                    }
+                    None => problems.push(format!(
+                        "parts.system.colours: entry {} is no mapping",
+                        ci + 1
+                    )),
+                }
             }
-        })
-        .collect();
-    if colours.is_empty() {
-        for x in string_list(get(s, "direction.colours")) {
-            colours.push(Colour {
-                name: String::new(),
-                light: x,
-                dark: None,
-                note: None,
-            });
+            out
         }
-    }
-    let type_in = system
-        .get(yaml_key("type"))
-        .and_then(Value::as_sequence)
-        .cloned()
-        .unwrap_or_default();
+        Some(x) if !x.is_null() => {
+            problems.push("parts.system.colours: not a list".to_string());
+            Vec::new()
+        }
+        _ => Vec::new(),
+    };
+    let type_entries: Vec<&Mapping> = match system.get(yaml_key("type")) {
+        Some(Value::Sequence(xs)) => {
+            let mut out = Vec::new();
+            for (ti, x) in xs.iter().enumerate() {
+                match obj(Some(x)) {
+                    Some(m) => out.push(m),
+                    None => {
+                        problems.push(format!("parts.system.type: entry {} is no mapping", ti + 1))
+                    }
+                }
+            }
+            out
+        }
+        Some(x) if !x.is_null() => {
+            problems.push("parts.system.type: not a list".to_string());
+            Vec::new()
+        }
+        _ => Vec::new(),
+    };
+    let mut colours = colours_in;
     let direction_family = opt_string(get(s, "direction.type")).unwrap_or_default();
+    ctx.note_site_problems(&problems);
+    for line in &problems {
+        html.push_str(&format!("<p class=\"note\">{}</p>", e(line)));
+    }
     let mut navs = Vec::new();
     if !colours.is_empty() {
         navs.push("<a href=\"#sy-colours\">Colours</a>".to_string());
     }
-    if !type_in.is_empty() || !direction_family.is_empty() {
+    if !type_entries.is_empty() || !direction_family.is_empty() {
         navs.push("<a href=\"#sy-type\">Type</a>".to_string());
     }
     if !navs.is_empty() {
@@ -6023,15 +6130,33 @@ fn system_part(s: &Spec, system: &Mapping) -> String {
         });
     if !colours.is_empty() {
         html.push_str("<h2 class=\"g\" id=\"sy-colours\">Colours</h2>");
+        let mut used_keys: Vec<String> = Vec::new();
         for (ci, c) in colours.iter().enumerate() {
-            let key = if c.name.is_empty() {
-                format!("system-colour-{ci}")
+            let base = if c.name.is_empty() {
+                format!("system-colour-n{ci}")
             } else {
                 format!("system-colour-{}", file_slug(&c.name))
             };
-            let wants_contrast = {
-                let n = c.name.to_lowercase();
-                (n.contains("text") || n.contains("ink")) && background.is_some()
+            let mut key = base.clone();
+            let mut n = 2;
+            while used_keys.contains(&key) {
+                key = format!("{base}-{n}");
+                n += 1;
+            }
+            used_keys.push(key.clone());
+            let wants_contrast = is_text_or_ink(&c.name) && background.is_some();
+            let ratio_for = |value: &str, bg: &str| {
+                if hex_has_alpha(value) || hex_has_alpha(bg) {
+                    return String::new();
+                }
+                contrast_ratio(value, bg)
+                    .map(|r| {
+                        format!(
+                            "<div class=\"sysc\">{:.1}:1</div>",
+                            (r * 10.0 + 1e-9).trunc() / 10.0
+                        )
+                    })
+                    .unwrap_or_default()
             };
             let cell = |value: &str, bg: Option<&str>| {
                 let v = value.trim();
@@ -6041,9 +6166,7 @@ fn system_part(s: &Spec, system: &Mapping) -> String {
                     String::new()
                 };
                 let ratio = if wants_contrast {
-                    bg.and_then(|bg| contrast_ratio(v, bg))
-                        .map(|r| format!("<div class=\"sysc\">{:.1}:1</div>", r))
-                        .unwrap_or_default()
+                    bg.map(|bg| ratio_for(v, bg)).unwrap_or_default()
                 } else {
                     String::new()
                 };
@@ -6062,8 +6185,7 @@ fn system_part(s: &Spec, system: &Mapping) -> String {
                     let ratio = if wants_contrast {
                         background
                             .as_ref()
-                            .and_then(|(_, dd)| contrast_ratio(c.light.trim(), dd))
-                            .map(|r| format!("<div class=\"sysc\">{:.1}:1</div>", r))
+                            .map(|(_, dd)| ratio_for(c.light.trim(), dd))
                             .unwrap_or_default()
                     } else {
                         String::new()
@@ -6082,82 +6204,105 @@ fn system_part(s: &Spec, system: &Mapping) -> String {
                 .map(|n| format!("<p>{}</p>", e(n)))
                 .unwrap_or_default();
             html.push_str(&format!(
-                "<div class=\"row syscrow\" {attrs} data-key=\"{key}\">{head}{note}<div class=\"syscols\">{light_cell}{dark_cell}</div></div>"
+                "<div class=\"row syscrow\" {attrs} data-key=\"{}\">{head}{note}<div class=\"syscols\">{light_cell}{dark_cell}</div></div>",
+                e(&key)
             ));
         }
     }
-    if !type_in.is_empty() || !direction_family.is_empty() {
+    if !type_entries.is_empty() || !direction_family.is_empty() {
         html.push_str("<h2 class=\"g\" id=\"sy-type\">Type</h2>");
-        let clean_family = |raw: &str| {
-            raw.chars()
-                .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | ','))
-                .collect::<String>()
-                .trim()
-                .to_string()
-        };
         let mut rows = String::new();
-        for (ti, x) in type_in.iter().enumerate() {
-            let m = obj(Some(x));
-            let name = m
-                .and_then(|m| opt_string(m.get(yaml_key("name"))))
-                .unwrap_or_else(|| format!("Style {}", ti + 1));
-            let family = m
-                .and_then(|m| opt_string(m.get(yaml_key("family"))))
-                .unwrap_or_default();
-            let size = m.and_then(|m| m.get(yaml_key("size"))).map(value_string);
-            let weight = m.and_then(|m| m.get(yaml_key("weight"))).map(value_string);
-            let line = m.and_then(|m| m.get(yaml_key("line"))).map(value_string);
-            let sample = m
-                .and_then(|m| opt_string(m.get(yaml_key("sample"))))
-                .unwrap_or_else(|| name.clone());
+        let mut used_keys: Vec<String> = Vec::new();
+        let mut type_problems: Vec<String> = Vec::new();
+        for (ti, m) in type_entries.iter().enumerate() {
+            let name =
+                opt_string(m.get(yaml_key("name"))).unwrap_or_else(|| format!("Style {}", ti + 1));
+            let family = opt_string(m.get(yaml_key("family"))).unwrap_or_default();
+            let mut number = |field: &str, lo: f64, hi: f64, open_lo: bool| -> Option<String> {
+                match m.get(yaml_key(field)) {
+                    None => None,
+                    Some(v) => {
+                        let n = v.as_f64();
+                        let valid = n
+                            .map(|n| {
+                                n.is_finite() && n <= hi && if open_lo { n > lo } else { n >= lo }
+                            })
+                            .unwrap_or(false);
+                        if valid {
+                            Some(value_string(v))
+                        } else {
+                            type_problems.push(format!(
+                                "parts.system.type.{field}: not a number in range: {}",
+                                value_string(v)
+                            ));
+                            None
+                        }
+                    }
+                }
+            };
+            let size_raw = m.get(yaml_key("size")).map(value_string);
+            let weight_raw = m.get(yaml_key("weight")).map(value_string);
+            let line_raw = m.get(yaml_key("line")).map(value_string);
+            let size = number("size", 1.0, 400.0, false);
+            let weight = number("weight", 1.0, 1000.0, false);
+            let line = number("line", 0.0, 5.0, true);
+            let sample = opt_string(m.get(yaml_key("sample"))).unwrap_or_else(|| name.clone());
             let mut values = Vec::new();
             if !family.is_empty() {
                 values.push(family.clone());
             }
-            if let Some(v) = &size {
+            if let Some(v) = &size_raw {
                 values.push(format!("{v} px"));
             }
-            if let Some(v) = &weight {
+            if let Some(v) = &weight_raw {
                 values.push(v.clone());
             }
-            if let Some(v) = &line {
+            if let Some(v) = &line_raw {
                 values.push(v.clone());
             }
             let mut style = String::new();
-            let cf = clean_family(&family);
-            if !cf.is_empty() {
-                style.push_str(&format!("font-family:'{cf}';"));
+            let families = css_family_list(&family);
+            if !families.is_empty() {
+                style.push_str(&format!("font-family:{families};"));
             }
             if let Some(v) = &size {
-                if v.parse::<f64>().is_ok() {
-                    style.push_str(&format!("font-size:{v}px;"));
-                }
+                style.push_str(&format!("font-size:{v}px;"));
             }
             if let Some(v) = &weight {
-                if v.parse::<u32>().is_ok() {
-                    style.push_str(&format!("font-weight:{v};"));
-                }
+                style.push_str(&format!("font-weight:{v};"));
             }
             if let Some(v) = &line {
-                if v.parse::<f64>().is_ok() {
-                    style.push_str(&format!("line-height:{v};"));
-                }
+                style.push_str(&format!("line-height:{v};"));
             }
+            let base = format!("system-type-{}", file_slug(&name));
+            let mut key = base.clone();
+            let mut n = 2;
+            while used_keys.contains(&key) {
+                key = format!("{base}-{n}");
+                n += 1;
+            }
+            used_keys.push(key.clone());
             rows.push_str(&format!(
-                "<div class=\"row systrow\" {attrs} data-key=\"system-type-{}\"><h3>{}</h3><div class=\"sysv\">{}</div><div class=\"sysample\" style=\"{}\">{}</div></div>",
-                file_slug(&name),
+                "<div class=\"row systrow\" {attrs} data-key=\"{}\"><h3>{}</h3><div class=\"sysv\">{}</div><div class=\"sysample\" style=\"{}\">{}</div></div>",
+                e(&key),
                 e(&name),
                 e(values.join(" · ")),
                 e(&style),
                 e(&sample)
             ));
         }
-        if type_in.is_empty() && !direction_family.is_empty() {
-            let cf = clean_family(&direction_family);
+        if !type_problems.is_empty() {
+            ctx.note_site_problems(&type_problems);
+            for line in &type_problems {
+                rows = format!("<p class=\"note\">{}</p>", e(line)) + &rows;
+            }
+        }
+        if type_entries.is_empty() && !direction_family.is_empty() {
+            let cf = css_family_list(&direction_family);
             rows.push_str(&format!(
                 "<div class=\"row systrow\" {attrs} data-key=\"system-type-direction\"><div class=\"sysv\">{}</div><div class=\"sysample\" style=\"{}\">{}</div></div>",
                 e(&direction_family),
-                e(format!("font-family:'{cf}'")),
+                e(format!("font-family:{cf}")),
                 e(&direction_family)
             ));
         }
@@ -7574,7 +7719,7 @@ fn design_book_with_cache(s: &Spec, dir: &Path, ctx: &BuildCache) -> String {
         panes.insert("icons", icons_part(ctx, dir, &out, iconm));
     }
     if let Some(sysm) = system {
-        panes.insert("system", system_part(s, sysm));
+        panes.insert("system", system_part(ctx, s, sysm));
     }
     let order: Vec<(&str, &str, &str)> = [
         ("landing", "Landing", "pl"),
@@ -10660,6 +10805,176 @@ parts:
         );
         assert!(!html.contains("<script>x</script>"), "the name is escaped");
         assert!(html.contains("&#60;script&#62;"), "escaped name present");
+    }
+
+    #[test]
+    fn system_contrast_only_for_whole_text_or_ink_words() {
+        for (name, want) in [
+            ("Text muted", true),
+            ("ink-2", true),
+            ("textMuted", true),
+            ("ink2", true),
+            ("Ink", true),
+            ("Pink", false),
+            ("Link", false),
+            ("Context", false),
+            ("Pink2", false),
+        ] {
+            assert_eq!(is_text_or_ink(name), want, "{name}");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let html = design_with_system(
+            root,
+            "    colours:\n      - {name: Background, light: \"#FFFFFF\"}\n      - {name: Pink, light: \"#000000\"}\n      - {name: Link, light: \"#000000\"}\n",
+            "",
+        );
+        assert!(!html.contains(":1</div>"), "Pink and Link carry no ratio");
+    }
+
+    #[test]
+    fn system_contrast_needs_opaque_hexes_and_is_cut_not_rounded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let html = design_with_system(
+            root,
+            "    colours:\n      - {name: Background, light: \"#FFFFFF\"}\n      - {name: Ink, light: \"#777777\"}\n      - {name: Text alpha, light: \"#000000FF\"}\n",
+            "",
+        );
+        let ink = html.find(">Ink</h3>").expect("ink row");
+        assert!(
+            html[ink..ink + 900].contains("4.4:1"),
+            "#777777 on white is 4.47, cut to 4.4, never rounded to 4.5"
+        );
+        assert!(
+            !html[ink..ink + 900].contains("4.5:1"),
+            "4.46 must not read as 4.5"
+        );
+        let alpha = html.find(">Text alpha</h3>").expect("alpha row");
+        assert!(
+            !html[alpha..alpha + 900].contains(":1</div>"),
+            "a colour with an alpha channel shows no ratio"
+        );
+    }
+
+    #[test]
+    fn system_font_lists_quote_each_name_but_generic_families() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let html = design_with_system(
+            root,
+            "    type:\n      - {name: Body, family: \"Inter, system-ui, sans-serif\", size: 16}\n",
+            "",
+        );
+        assert!(
+            html.contains("font-family:&#39;Inter&#39;, system-ui, sans-serif"),
+            "each name quoted, generics bare: {}",
+            &html[html.find("font-family").unwrap_or(0)
+                ..html.len().min(html.find("font-family").unwrap_or(0) + 120)]
+        );
+    }
+
+    #[test]
+    fn system_type_numbers_out_of_range_are_text_only_and_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let spec: Spec = serde_norway::from_str(
+            "app:\n  name: Demo\nparts:\n  system:\n    type:\n      - {name: Big, family: Inter, size: 500, weight: 0, line: 6}\n",
+        )
+        .unwrap();
+        let report = build_report(&spec, root);
+        let html = fs::read_to_string(report.out.join("design.html")).unwrap();
+        assert!(
+            !html.contains("font-size:500px"),
+            "no style for a size above 400"
+        );
+        assert!(!html.contains("font-weight:0"), "no style for weight 0");
+        assert!(
+            !html.contains("line-height:6"),
+            "no style for a line above 5"
+        );
+        assert!(html.contains("500 px"), "the value is still shown as text");
+        for want in [
+            "parts.system.type.size: not a number in range: 500",
+            "parts.system.type.weight: not a number in range: 0",
+            "parts.system.type.line: not a number in range: 6",
+        ] {
+            assert!(html.contains(want), "the book names: {want}");
+            assert!(
+                report.problems.iter().any(|x| x == want),
+                "the build problems carry: {want} — {:?}",
+                report.problems
+            );
+        }
+    }
+
+    #[test]
+    fn system_malformed_colours_and_type_are_named_and_keys_are_unique() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let spec: Spec = serde_norway::from_str(
+            "app:\n  name: Demo\nparts:\n  system:\n    colours:\n      - {name: Accent, light: \"#111111\"}\n      - {name: Accent, light: \"#222222\"}\n      - {name: Nolight}\n      - just a string\n    type:\n      - {name: T, family: Inter}\n      - {name: T, family: Inter}\n",
+        )
+        .unwrap();
+        let report = build_report(&spec, root);
+        let html = fs::read_to_string(report.out.join("design.html")).unwrap();
+        for want in [
+            "parts.system.colours: no light in \"Nolight\"",
+            "parts.system.colours: entry 4 is no mapping",
+        ] {
+            assert!(
+                html.contains(&want.replace('"', "&#34;")),
+                "the book names: {want}"
+            );
+            assert!(
+                report.problems.iter().any(|x| x == want),
+                "the build problems carry: {want} — {:?}",
+                report.problems
+            );
+        }
+        assert!(html.contains("system-colour-accent\""), "first key");
+        assert!(
+            html.contains("system-colour-accent-2\""),
+            "the duplicate gets a number"
+        );
+        assert!(html.contains("system-type-t\""), "first type key");
+        assert!(
+            html.contains("system-type-t-2\""),
+            "the duplicate type gets a number"
+        );
+        let notalist: Spec = serde_norway::from_str(
+            "app:\n  name: Demo\nparts:\n  system:\n    colours: nope\n    type: nope\n",
+        )
+        .unwrap();
+        let report = build_report(&notalist, root);
+        assert!(report
+            .problems
+            .iter()
+            .any(|x| x == "parts.system.colours: not a list"));
+        assert!(report
+            .problems
+            .iter()
+            .any(|x| x == "parts.system.type: not a list"));
+    }
+
+    #[test]
+    fn icons_sets_of_one_name_get_unique_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        png_file(&root.join("icons/app.png"), 32, 32);
+        let html = design_with_icons(
+            root,
+            "    sets:\n      - title: Same\n        files: icons/app.png\n      - title: Same\n        files: icons/app.png\n",
+        );
+        assert!(html.contains("id=\"ic-same\""), "first set id");
+        assert!(
+            html.contains("id=\"ic-same-2\""),
+            "the duplicate set gets a number"
+        );
+        assert!(
+            html.contains("href=\"#ic-same-2\""),
+            "the section list links both"
+        );
     }
 
     #[test]
