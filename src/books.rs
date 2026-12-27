@@ -150,10 +150,15 @@ fn skipped_site_dir(name: &str, path: &Path, book: &Option<PathBuf>) -> bool {
             .is_some_and(|b| fs::canonicalize(path).ok().as_ref() == Some(b))
 }
 
-fn newest_non_html_in(dir: &Path, book: &Option<PathBuf>) -> u128 {
-    let mut newest = 0;
+#[derive(Default)]
+struct SiteWalk {
+    html_files: Vec<PathBuf>,
+    newest_other_ms: u128,
+}
+
+fn walk_site_tree(dir: &Path, book: &Option<PathBuf>, out: &mut SiteWalk) {
     let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
+        return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -165,7 +170,7 @@ fn newest_non_html_in(dir: &Path, book: &Option<PathBuf>) -> u128 {
             if skipped_site_dir(&name, &path, book) {
                 continue;
             }
-            newest = newest.max(newest_non_html_in(&path, book));
+            walk_site_tree(&path, book, out);
             continue;
         }
         if path
@@ -174,6 +179,7 @@ fn newest_non_html_in(dir: &Path, book: &Option<PathBuf>) -> u128 {
             .map(|x| x.eq_ignore_ascii_case("html"))
             .unwrap_or(false)
         {
+            out.html_files.push(path);
             continue;
         }
         let meta = if kind.is_symlink() {
@@ -182,10 +188,9 @@ fn newest_non_html_in(dir: &Path, book: &Option<PathBuf>) -> u128 {
             entry.metadata().ok()
         };
         if meta.as_ref().is_some_and(|x| x.is_file()) {
-            newest = newest.max(file_mtime_ms(&path));
+            out.newest_other_ms = out.newest_other_ms.max(file_mtime_ms(&path));
         }
     }
-    newest
 }
 
 fn slash_path(path: &Path) -> String {
@@ -238,35 +243,39 @@ pub fn site_landing_inventory(landing: &Mapping, dir: &Path) -> SiteInventory {
         requested
     };
     let book = fs::canonicalize(book_dir(dir)).ok();
-    let shared_ms = newest_non_html_in(&root, &book);
+    let mut walk = SiteWalk::default();
+    walk_site_tree(&root, &book, &mut walk);
+    let shared_ms = walk.newest_other_ms;
     let defaulted = !pages_value.is_some_and(|x| !x.is_null());
+    let walked: Vec<(String, PathBuf)> = walk
+        .html_files
+        .iter()
+        .filter_map(|f| {
+            f.strip_prefix(&root)
+                .ok()
+                .map(|r| (slash_path(r), f.clone()))
+        })
+        .collect();
     for pattern in patterns {
         let pattern = pattern.trim();
         if pattern.is_empty() {
             continue;
         }
-        let escaped_root = glob::Pattern::escape(&root.to_string_lossy());
-        let glob_pattern = format!("{escaped_root}/{pattern}");
-        let matches = match glob::glob(&glob_pattern) {
-            Ok(xs) => xs.flatten().collect::<Vec<_>>(),
-            Err(_) => {
-                out.problems
-                    .push(format!("parts.landing.pages: invalid pattern: {pattern}"));
-                continue;
-            }
+        let Ok(glob) = glob::Pattern::new(pattern) else {
+            out.problems
+                .push(format!("parts.landing.pages: invalid pattern: {pattern}"));
+            continue;
         };
         let mut eligible = 0;
-        for file in matches {
-            if !file.is_file()
-                || !file
-                    .extension()
-                    .and_then(|x| x.to_str())
-                    .map(|x| x.eq_ignore_ascii_case("html"))
-                    .unwrap_or(false)
-            {
+        let options = glob::MatchOptions {
+            require_literal_separator: true,
+            ..Default::default()
+        };
+        for (rel_walked, file) in &walked {
+            if !glob.matches_with(rel_walked, options) {
                 continue;
             }
-            let Ok(canonical) = fs::canonicalize(&file) else {
+            let Ok(canonical) = fs::canonicalize(file) else {
                 continue;
             };
             let Ok(rel_path) = canonical.strip_prefix(&root) else {
@@ -5577,13 +5586,19 @@ fn landing_site_rows(
                             };
                             let name = e(&row.title);
                             let key = format!("{}#{}", logical, w);
+                            let reason = if captured {
+                                String::new()
+                            } else {
+                                read_capture_error(&shot)
+                                    .unwrap_or_else(|| "not rendered yet: appbook thumbs".into())
+                            };
                             fig(
                                 "lv",
                                 &x.locale,
                                 "live",
                                 &["live"],
                                 &key,
-                                format!("<div class=\"tn\" style=\"width:{bw}px;aspect-ratio:{bw}/{bh}\"><span class=\"nc\" aria-hidden=\"true\">{name}<br>not rendered yet: appbook thumbs</span><img src=\"{r}\" width=\"{w}\" loading=\"lazy\" alt=\"{name}\" onerror=\"this.remove()\"><a href=\"{r}\" target=\"_blank\" aria-label=\"Open {name}\"></a></div><figcaption>{w} px{open}{older}</figcaption>"),
+                                format!("<div class=\"tn\" style=\"width:{bw}px;aspect-ratio:{bw}/{bh}\"><span class=\"nc\" aria-hidden=\"true\">{name}<br>{}</span><img src=\"{r}\" width=\"{w}\" loading=\"lazy\" alt=\"{name}\" onerror=\"this.remove()\"><a href=\"{r}\" target=\"_blank\" aria-label=\"Open {name}\"></a></div><figcaption>{w} px{open}{older}</figcaption>", e(&reason)),
                             )
                         })
                         .collect::<Vec<_>>()
@@ -7174,9 +7189,9 @@ pub struct BuildReport {
 
 pub fn older_than_board_line(count: usize) -> String {
     if count == 1 {
-        "1 picture older than its board".into()
+        "1 picture older than its source".into()
     } else {
-        format!("{count} pictures older than their board")
+        format!("{count} pictures older than their source")
     }
 }
 
@@ -8179,6 +8194,33 @@ pages:
         );
         assert!(d.contains("src=\"./shots/site/index.html-390.jpg\""));
         assert!(d.contains("src=\"./shots/landing/pricing-390.jpg\""));
+    }
+
+    #[test]
+    fn a_missing_site_capture_shows_the_reason_thumbs_left() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(
+            &root.join("site/index.html"),
+            "<!doctype html><title>Built page | Demo</title><p>built</p>",
+        );
+        for w in [390, 1280] {
+            let shot = site_shot_path(&root.join("book"), "index.html", w);
+            write(&capture_error_path(&shot), "page did not finish in 20s");
+        }
+        let spec: Spec = serde_norway::from_str(
+            "app:\n  name: Demo\nmarket:\n  locales: [en]\nparts:\n  landing:\n    site: site\n",
+        )
+        .unwrap();
+        let d = design_book_with_cache(&spec, root, &BuildCache::new());
+        assert!(
+            d.contains("page did not finish in 20s"),
+            "the tile does not say why: {d}"
+        );
+        assert!(
+            !d.contains("not rendered yet: appbook thumbs"),
+            "the stale hint stays when a reason exists"
+        );
     }
 
     #[test]

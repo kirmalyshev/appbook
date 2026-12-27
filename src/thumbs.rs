@@ -1651,11 +1651,11 @@ fn resolve_site_file(root: &Path, request_path: &str) -> Option<PathBuf> {
     if candidate.is_file() {
         return canonical_inside(root, &candidate).filter(|x| x.is_file());
     }
-    if candidate.extension().is_none() {
-        let html = candidate.with_extension("html");
-        if html.is_file() {
-            return canonical_inside(root, &html).filter(|x| x.is_file());
-        }
+    let mut appended = candidate.as_os_str().to_os_string();
+    appended.push(".html");
+    let html = PathBuf::from(appended);
+    if html.is_file() {
+        return canonical_inside(root, &html).filter(|x| x.is_file());
     }
     None
 }
@@ -2579,6 +2579,82 @@ mod tests {
         assert_eq!(
             resolve_site_file(&root, "/blog").unwrap(),
             fs::canonicalize(root.join("blog/index.html")).unwrap()
+        );
+    }
+
+    #[test]
+    fn site_server_appends_html_to_the_whole_last_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("site");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("v1.2.html"), "changelog").unwrap();
+        assert_eq!(
+            resolve_site_file(&root, "/v1.2").unwrap(),
+            fs::canonicalize(root.join("v1.2.html")).unwrap(),
+            "the dot inside the name must not eat the .html fallback"
+        );
+    }
+
+    #[test]
+    fn site_inventory_matches_pages_against_walked_paths_and_keeps_inside_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("site");
+        fs::create_dir_all(root.join("pricing/deep")).unwrap();
+        fs::write(root.join("index.html"), "home").unwrap();
+        fs::write(root.join("pricing/table.html"), "table").unwrap();
+        fs::write(root.join("pricing/deep/extra.html"), "extra").unwrap();
+        // a link to a file inside the folder stays a page; one pointing outside does not
+        let outside = tmp.path().join("outside.html");
+        fs::write(&outside, "outside").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("pricing/table.html"), root.join("link.html"))
+                .unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("out.html")).unwrap();
+        }
+        let landing: serde_norway::Value = serde_norway::from_str(
+            "site: site
+pages:
+  - pricing/*.html
+",
+        )
+        .unwrap();
+        let inventory = site_landing_inventory(landing.as_mapping().unwrap(), tmp.path());
+        assert!(
+            inventory
+                .pages
+                .iter()
+                .any(|x| x.rel == "pricing/table.html"),
+            "{:?}",
+            inventory.pages.iter().map(|x| &x.rel).collect::<Vec<_>>()
+        );
+        assert!(
+            !inventory
+                .pages
+                .iter()
+                .any(|x| x.rel == "pricing/deep/extra.html"),
+            "* must not cross /: {:?}",
+            inventory.pages.iter().map(|x| &x.rel).collect::<Vec<_>>()
+        );
+        let all: serde_norway::Value = serde_norway::from_str(
+            "site: site
+",
+        )
+        .unwrap();
+        let inventory = site_landing_inventory(all.as_mapping().unwrap(), tmp.path());
+        let rels: Vec<_> = inventory.pages.iter().map(|x| x.rel.as_str()).collect();
+        assert!(
+            !rels.iter().any(|x| x.contains("outside")),
+            "a link pointing outside is no page: {rels:?}"
+        );
+        assert!(
+            rels.contains(&"pricing/deep/extra.html"),
+            "** crosses /: {rels:?}"
+        );
+        assert!(rels.contains(&"index.html"), "root page: {rels:?}");
+        assert!(
+            rels.iter().filter(|x| **x == "pricing/table.html").count() == 1,
+            "the link does not double the page: {rels:?}"
         );
     }
 

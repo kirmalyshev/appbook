@@ -800,7 +800,7 @@ fn freshness_marks_stale_board_captures_and_uses_the_shared_threshold() {
     assert!(cli.status.success(), "build failed: {cli:?}");
     let stdout = String::from_utf8_lossy(&cli.stdout);
     assert_eq!(
-        stdout.matches("3 pictures older than their board").count(),
+        stdout.matches("3 pictures older than their source").count(),
         1,
         "{stdout}"
     );
