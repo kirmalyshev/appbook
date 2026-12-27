@@ -6117,7 +6117,7 @@ fn root_form(part: &str) -> RootForm {
 
 /// Which sides one rule is read for, decided by its selector and the blocks around it
 /// alone: exactly one block that is no at-rule may enclose the declaration — the selector —
-/// and the at-rules on the way are `@layer` or exactly one prefers-color-scheme media;
+/// and the at-rules on the way are `@layer` or prefers-color-scheme media of one scheme;
 /// anything else refuses the rule. A list with both roots gives the value to both sides.
 fn rule_theme(chain: &[String]) -> (bool, bool) {
     let mut selector: Option<&str> = None;
@@ -7879,10 +7879,12 @@ const DESIGN_SCRIPT: &str = r##"
   };
   // rows that stand side by side get one height for title and note, so their pictures start on one line; what is under
   // or beside a picture has no say
+  const basePads = new WeakMap();
   const level = () => {
     const rows = [...document.querySelectorAll(".grp > .row > .fs")].filter(fs => fs.offsetParent);
     const lines = new Map();
     const at = rows.map(fs => {
+      if (!basePads.has(fs)) basePads.set(fs, parseFloat(getComputedStyle(fs).paddingTop) || 0);
       const row = fs.parentElement, top = row.getBoundingClientRect().top;
       if (!lines.has(row.parentElement)) lines.set(row.parentElement, new Map());
       const line = lines.get(row.parentElement), y = Math.round(top), text = fs.getBoundingClientRect().top - top;
@@ -7890,7 +7892,8 @@ const DESIGN_SCRIPT: &str = r##"
       return { fs, line, y, text };
     });
     for (const { fs, line, y, text } of at) {
-      const pad = line.get(y) > text ? line.get(y) - text + "px" : "";
+      const lift = line.get(y) - text;
+      const pad = lift > 0 ? lift + basePads.get(fs) + "px" : "";
       if (fs.style.paddingTop !== pad) fs.style.paddingTop = pad;
     }
   };

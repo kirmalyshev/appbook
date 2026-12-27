@@ -755,8 +755,8 @@ fn freshness_marks_stale_board_captures_and_uses_the_shared_threshold() {
     let spec = load(&yaml_path);
     let report = build_report(&spec, root);
     let html = fs::read_to_string(report.out.join("design.html")).unwrap();
-    assert_eq!(report.older_than_board, 3);
-    assert_eq!(html.matches("Older than its board").count(), 3);
+    assert_eq!(report.older_than_board, 4);
+    assert_eq!(html.matches("Older than its board").count(), 5);
 
     let home = figure_with_key(&html, "boards/home");
     assert!(home.contains("Older than its board"), "{home}");
@@ -809,7 +809,7 @@ fn freshness_marks_stale_board_captures_and_uses_the_shared_threshold() {
     assert!(cli.status.success(), "build failed: {cli:?}");
     let stdout = String::from_utf8_lossy(&cli.stdout);
     assert_eq!(
-        stdout.matches("3 pictures older than their source").count(),
+        stdout.matches("4 pictures older than their source").count(),
         1,
         "{stdout}"
     );
@@ -1687,6 +1687,7 @@ fn design_non_english_locale_uses_variant_and_marks_fallback() {
       locale: f.dataset.l,
       hidden: f.hidden,
       fallback: f.classList.contains("en-fallback"),
+      flow: !!f.closest(".flowrow"),
       caption: f.querySelector("figcaption") ? f.querySelector("figcaption").textContent : "",
     })))()"#,
     );
@@ -1694,7 +1695,7 @@ fn design_non_english_locale_uses_variant_and_marks_fallback() {
         seen.as_array()
             .unwrap()
             .iter()
-            .find(|f| f["key"].as_str() == Some(key))
+            .find(|f| f["key"].as_str() == Some(key) && f["flow"] == json!(false))
             .unwrap_or_else(|| panic!("no figure {key}"))
             .clone()
     };
