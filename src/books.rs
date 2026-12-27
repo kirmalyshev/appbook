@@ -3804,13 +3804,13 @@ fn html_text(raw: &str) -> Option<String> {
 
 /// `title` without the app's name at its end, which counts as the app's only behind a separator: `Goal | Meal`, not
 /// `PreMeal`, not `Order a Meal`. None when nothing else is left.
-const NAME_SEPARATORS: [char; 6] = ['|', '-', '–', '—', '·', '•'];
+const NAME_SEPARATORS: [char; 7] = ['|', '-', '–', '—', '·', '•', ':'];
 
-fn app_name_at_end(title: &str, app: &str) -> Option<Option<String>> {
+fn app_name_at_end(title: &str, app: &str) -> Option<String> {
     let before = title.strip_suffix(app)?;
     let own = before.trim_end();
     if own.is_empty() {
-        return Some(Some(String::new()));
+        return Some(String::new());
     }
     let bare = own.trim_end_matches(NAME_SEPARATORS);
     // a hyphen with no space on either side joins one word
@@ -3818,21 +3818,21 @@ fn app_name_at_end(title: &str, app: &str) -> Option<Option<String>> {
     if bare.len() == own.len() || !apart {
         return None;
     }
-    Some(Some(bare.trim_end().to_string()))
+    Some(bare.trim_end().to_string())
 }
 
-fn app_name_at_start(title: &str, app: &str) -> Option<Option<String>> {
+fn app_name_at_start(title: &str, app: &str) -> Option<String> {
     let after = title.strip_prefix(app)?;
     let rest = after.trim_start();
     if rest.is_empty() {
-        return Some(Some(String::new()));
+        return Some(String::new());
     }
     let bare = rest.trim_start_matches(NAME_SEPARATORS);
     let apart = rest.starts_with('|') || rest.len() < after.len() || bare.starts_with(' ');
     if bare.len() == rest.len() || !apart {
         return None;
     }
-    Some(Some(bare.trim_start().to_string()))
+    Some(bare.trim_start().to_string())
 }
 
 fn without_app_name(title: &str, app: &str) -> Option<String> {
@@ -3840,10 +3840,10 @@ fn without_app_name(title: &str, app: &str) -> Option<String> {
         return Some(title.to_string());
     }
     let mut t = title.to_string();
-    if let Some(stripped) = app_name_at_start(title, app).flatten() {
+    if let Some(stripped) = app_name_at_start(title, app) {
         t = stripped;
     }
-    if let Some(stripped) = app_name_at_end(&t, app).flatten() {
+    if let Some(stripped) = app_name_at_end(&t, app) {
         t = stripped;
     }
     if t == title {
@@ -8014,6 +8014,14 @@ parts:
         );
         assert_eq!(
             without_app_name("Mealmark | Pricing", "Mealmark"),
+            Some("Pricing".to_string())
+        );
+        assert_eq!(
+            without_app_name("Mealmark: Pricing", "Mealmark"),
+            Some("Pricing".to_string())
+        );
+        assert_eq!(
+            without_app_name("Pricing: Mealmark", "Mealmark"),
             Some("Pricing".to_string())
         );
         assert_eq!(without_app_name("Mealmark", "Mealmark"), None);
