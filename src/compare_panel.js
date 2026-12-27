@@ -122,11 +122,39 @@
     if (fromNavigation) phoneOpen = cmp.length > 0;
   };
 
+  const compareHashState = raw => {
+    const url = new URL(raw);
+    if (!url.hash.includes("=")) return "";
+    const params = new URLSearchParams(url.hash.slice(1));
+    const kept = new URLSearchParams();
+    for (const name of ["cmp", "order", "hide", "w"]) {
+      for (const value of params.getAll(name)) kept.append(name, value);
+    }
+    for (const value of params.getAll("view")) {
+      if (VIEW_STATES.has(value)) kept.append("view", value);
+    }
+    return kept.toString();
+  };
+  const pictureOnlyHashChange = (oldURL, newURL) => {
+    try {
+      return compareHashState(oldURL) === compareHashState(newURL);
+    } catch {
+      return false;
+    }
+  };
+
   const checkedVal = name =>
     document.querySelector(`input[name="${name}"]:checked`)?.value ?? null;
 
   const writeState = () => {
     const p = hashParams();
+    const pictureView = p.getAll("view").find(v => {
+      if (VIEW_STATES.has(v)) return false;
+      const want = v.replace(/^\.\//, "");
+      return [...document.querySelectorAll("img")].some(
+        img => (img.getAttribute("src") || "").replace(/^\.\//, "") === want
+      );
+    });
     for (const name of ["loc", "type", "part"]) {
       const v = checkedVal(name);
       if (v !== null) p.set(name, v);
@@ -144,6 +172,7 @@
     } else {
       for (const k of ["cmp", "order", "hide", "w", "view"]) p.delete(k);
     }
+    if (pictureView) p.append("view", pictureView);
     const next = p.size
       ? "#" + p.toString().replace(/%2C/g, ",")
       : location.pathname + location.search;
@@ -859,7 +888,8 @@
     if (!phone.matches) appsOpen = true;
     draw();
   });
-  addEventListener("hashchange", () => {
+  addEventListener("hashchange", ev => {
+    if (pictureOnlyHashChange(ev.oldURL, ev.newURL)) return;
     readState(true);
     draw();
   });

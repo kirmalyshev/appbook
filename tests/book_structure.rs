@@ -716,7 +716,7 @@ fn freshness_marks_stale_board_captures_and_uses_the_shared_threshold() {
         shots.join("home-fresh-390.jpg"),
         root.join("custom/onboarding-2-goal-390.jpg"),
         root.join("custom/home-own-fresh-390.jpg"),
-        root.join("live/onboarding-1-welcome-390.jpg"),
+        root.join("live/home-live-390.jpg"),
     ] {
         fs::write(&file, "jpg").unwrap();
         set_mtime(&file, base);
@@ -749,14 +749,22 @@ fn freshness_marks_stale_board_captures_and_uses_the_shared_threshold() {
             .replace("<title>Today", "<title>Own fresh"),
     )
     .unwrap();
+    let live_board = root.join("boards/home-live.html");
+    fs::write(
+        &live_board,
+        home_html
+            .replace(r#"<link rel="stylesheet" href="board.css">"#, "")
+            .replace("<title>Today", "<title>Live"),
+    )
+    .unwrap();
     set_mtime(&fresh_board, base + 1);
     set_mtime(&own_fresh_board, base + 1);
 
     let spec = load(&yaml_path);
     let report = build_report(&spec, root);
     let html = fs::read_to_string(report.out.join("design.html")).unwrap();
-    assert_eq!(report.older_than_board, 3);
-    assert_eq!(html.matches("Older than its board").count(), 3);
+    assert_eq!(report.older_than_board, 4);
+    assert_eq!(html.matches("Older than its board").count(), 6);
 
     let home = figure_with_key(&html, "boards/home");
     assert!(home.contains("Older than its board"), "{home}");
@@ -770,7 +778,7 @@ fn freshness_marks_stale_board_captures_and_uses_the_shared_threshold() {
     assert!(fresh.contains("Older than its board"), "{fresh}");
     let own_fresh = figure_with_key(&html, "boards/home-own-fresh");
     assert!(!own_fresh.contains("Older than its board"), "{own_fresh}");
-    let live = figure_with_key(&html, "boards/onboarding-1-welcome");
+    let live = figure_with_key(&html, "boards/home-live");
     assert!(live.contains("class=\"cap\""), "{live}");
     assert!(!live.contains("Older than its board"), "{live}");
 
@@ -809,7 +817,7 @@ fn freshness_marks_stale_board_captures_and_uses_the_shared_threshold() {
     assert!(cli.status.success(), "build failed: {cli:?}");
     let stdout = String::from_utf8_lossy(&cli.stdout);
     assert_eq!(
-        stdout.matches("3 pictures older than their source").count(),
+        stdout.matches("4 pictures older than their source").count(),
         1,
         "{stdout}"
     );
@@ -1687,6 +1695,7 @@ fn design_non_english_locale_uses_variant_and_marks_fallback() {
       locale: f.dataset.l,
       hidden: f.hidden,
       fallback: f.classList.contains("en-fallback"),
+      flow: !!f.closest(".flowrow"),
       caption: f.querySelector("figcaption") ? f.querySelector("figcaption").textContent : "",
     })))()"#,
     );
@@ -1694,7 +1703,7 @@ fn design_non_english_locale_uses_variant_and_marks_fallback() {
         seen.as_array()
             .unwrap()
             .iter()
-            .find(|f| f["key"].as_str() == Some(key))
+            .find(|f| f["key"].as_str() == Some(key) && f["flow"] == json!(false))
             .unwrap_or_else(|| panic!("no figure {key}"))
             .clone()
     };
@@ -1704,9 +1713,9 @@ fn design_non_english_locale_uses_variant_and_marks_fallback() {
         "paywall",
     );
     assert_matches(
-        &find("boards/onboarding-1-welcome"),
+        &find("boards/home"),
         &json!({ "locale": "en", "hidden": false, "fallback": true }),
-        "onboarding-1-welcome",
+        "home",
     );
     let url = br
         .eval(&page, "location.href")
@@ -1798,7 +1807,7 @@ fn design_store_frames_in_locale_grids_and_reference_groups_by_area() {
     let tiles = facts["storeTiles"].as_array().unwrap();
     assert_eq!(
         tiles.iter().filter(|l| l.as_str() == Some("en")).count(),
-        8,
+        9,
         "en store tiles"
     );
     assert_eq!(
@@ -2727,19 +2736,19 @@ fn compare_side_panel_review_fixes_anchor_order_focus_fallback_and_top_padding()
         json!({ "part": "compare", "sets": ["de-coach-chat"] })
     );
 
-    // Also from empty hash (open design.html -> switch to Store -> add store-en -> reload keeps Store).
+    // Also from empty hash (open design.html -> switch to Store -> add the first store-en size set -> reload keeps Store).
     let plain = br.page(&design_url);
     br.pick(&plain, "part", "store");
     br.eval(
         &plain,
-        r#"document.querySelector('.pa button[data-cmp="store-en"]').click()"#,
+        r#"document.querySelector('.pa button[data-cmp="store-en-180x390"]').click()"#,
     );
     let store_href = br
         .eval(&plain, "location.href")
         .as_str()
         .unwrap()
         .to_string();
-    assert!(store_href.contains("part=store") && store_href.contains("cmp=store-en"));
+    assert!(store_href.contains("part=store") && store_href.contains("cmp=store-en-180x390"));
 
     // 2. Reordering (buttons AND pointer drag) keeps hidden apps in their original places.
     let order_page = br.page(&format!(
@@ -3688,7 +3697,7 @@ fn compare_card_views_show_all_card_competitors_not_sold_fallback_and_country_cl
 
     // Card views size the panel by the number of country columns (3 US sets -> 1 country column = 340 px, not 760 px)
     let sized = br.page(&format!(
-        "{design_url}#part=compare&cmp=us-plate-hero,us-coach-chat,store-en"
+        "{design_url}#part=compare&cmp=us-plate-hero,us-coach-chat,store-en-180x390"
     ));
     br.set_viewport(&sized, 1440, 900, false);
     let frames_w = br
@@ -3784,7 +3793,7 @@ fn compare_panel_default_order_follows_primary_country_without_store_cards() {
 
     let mut br = Browser::launch();
     let page = br.page(&format!(
-        "file://{}#part=compare&cmp=us-plate-hero",
+        "file://{}#part=compare&cmp=us-plate-hero&view=frames",
         root.join("book/design.html").display()
     ));
     br.set_viewport(&page, 1440, 900, false);
@@ -3801,6 +3810,1065 @@ fn compare_panel_default_order_follows_primary_country_without_store_cards() {
         facts["usApps"],
         json!(["me", "rival", "c1", "c2", "c3"]),
         "primary country (US) decides default Frames app order even when DE sorts alphabetically first"
+    );
+}
+
+#[test]
+fn short_flow_rows_share_lines_level_pictures_and_wide_flows_scroll_inside() {
+    let _guard = test_lock();
+    let dir = mk();
+    let root = dir.path();
+    let yaml_path = root.join("appbook.yaml");
+    let text = fs::read_to_string(&yaml_path).unwrap();
+    let short_list = "boards: [boards/onboarding-1-welcome.html, boards/onboarding-2-goal.html, boards/onboarding-3-plan.html, boards/en/paywall.html]";
+    let wide_list = "boards: [boards/onboarding-1-welcome.html, boards/onboarding-2-goal.html, boards/onboarding-3-plan.html, boards/en/paywall.html, boards/onboarding-1-welcome.html, boards/onboarding-2-goal.html, boards/en/paywall.html]";
+    assert!(text.contains(short_list), "demo flow list changed");
+    let text = text.replace(short_list, wide_list);
+    let welcome_list = "boards: [boards/onboarding-1-welcome.html, boards/onboarding-2-goal.html]";
+    let german_list =
+        "boards: [boards/de/onboarding-1-welcome.html, boards/de/onboarding-2-goal.html]";
+    assert!(text.contains(welcome_list), "demo short flow list changed");
+    fs::create_dir_all(root.join("boards/de")).unwrap();
+    for name in ["onboarding-1-welcome.html", "onboarding-2-goal.html"] {
+        fs::copy(
+            root.join("boards").join(name),
+            root.join("boards/de").join(name),
+        )
+        .unwrap();
+    }
+    fs::write(&yaml_path, text.replace(welcome_list, german_list)).unwrap();
+    let s = load(&yaml_path);
+    build(&s, root);
+
+    let mut br = Browser::launch();
+    let page = br.page(&format!(
+        "file://{}#part=mobile",
+        root.join("book/design.html").display()
+    ));
+    br.pick(&page, "loc", "all");
+    sleep(Duration::from_millis(100));
+    let facts_js = r##"(() => {
+      const rows = [...document.querySelectorAll(".pm .flowrow")].map(row => {
+        const r = row.getBoundingClientRect();
+        const fs = row.querySelector(".fs");
+        const pic = fs.querySelector("figure")?.getBoundingClientRect();
+        return {
+          title: row.querySelector("h3")?.textContent ?? "",
+          left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width,
+          fsTop: pic?.top ?? 0, fsScroll: fs.scrollWidth - fs.clientWidth,
+          hidden: row.hidden,
+        };
+      });
+      const overlap = (a, b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+      let overlaps = 0;
+      for (let i = 0; i < rows.length; i++) for (let j = i + 1; j < rows.length; j++) {
+        if (overlap(rows[i], rows[j])) overlaps++;
+      }
+      return {
+        rows,
+        overlaps,
+        overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      };
+    })()"##;
+
+    for (width, mobile) in [(1440, false), (1000, false), (390, true)] {
+        br.set_viewport(&page, width, 844, mobile);
+        sleep(Duration::from_millis(100));
+        let f = br.eval(&page, facts_js);
+        let rows = f["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 3, "three demo flows at {width}: {f}");
+        assert_eq!(f["overlaps"], json!(0), "flow rows overlap at {width}: {f}");
+        assert!(
+            f["overflow"].as_i64().unwrap_or(1) <= 0,
+            "page is no wider than {width}px: {f}"
+        );
+        if width > 900 {
+            let long = &rows[0];
+            let short_a = &rows[1];
+            let short_b = &rows[2];
+            assert!(
+                long["fsScroll"].as_i64().unwrap_or(0) > 0,
+                "the wide long flow scrolls inside its row at {width}: {long}"
+            );
+            assert!(
+                long["bottom"].as_f64().unwrap() <= short_a["top"].as_f64().unwrap() + 1.0,
+                "the wide long flow keeps its own line at {width}: {f}"
+            );
+            let row_top_diff =
+                (short_a["top"].as_f64().unwrap() - short_b["top"].as_f64().unwrap()).abs();
+            let fs_top_diff =
+                (short_a["fsTop"].as_f64().unwrap() - short_b["fsTop"].as_f64().unwrap()).abs();
+            assert!(
+                row_top_diff < 1.0,
+                "short rows share one line at {width}: {f}"
+            );
+            assert!(
+                fs_top_diff < 1.0,
+                "flow pictures start level at {width}: {f}"
+            );
+            assert!(
+                short_a["right"].as_f64().unwrap() <= short_b["left"].as_f64().unwrap()
+                    || short_b["right"].as_f64().unwrap() <= short_a["left"].as_f64().unwrap(),
+                "short rows stand beside each other at {width}: {f}"
+            );
+            let flow_gap =
+                (short_b["left"].as_f64().unwrap() - short_a["right"].as_f64().unwrap()).abs();
+            assert!(
+                flow_gap >= 55.0,
+                "two flows on one line read as separate rows at {width}: {f}"
+            );
+        } else {
+            assert!(
+                rows[0]["top"].as_f64().unwrap() < rows[1]["top"].as_f64().unwrap()
+                    && rows[1]["top"].as_f64().unwrap() < rows[2]["top"].as_f64().unwrap(),
+                "one flow per line at 390 px: {f}"
+            );
+        }
+    }
+
+    // A row hidden by the locale filter leaves no empty slot: the surviving short row takes its place.
+    br.set_viewport(&page, 1440, 844, false);
+    let before = br.eval(&page, facts_js);
+    br.pick(&page, "loc", "en");
+    sleep(Duration::from_millis(100));
+    let after = br.eval(&page, facts_js);
+    let before_a = &before["rows"][1];
+    let after_b = &after["rows"][2];
+    let top_diff = (before_a["top"].as_f64().unwrap() - after_b["top"].as_f64().unwrap()).abs();
+    let left_diff = (before_a["left"].as_f64().unwrap() - after_b["left"].as_f64().unwrap()).abs();
+    assert!(
+        top_diff < 1.0 && left_diff < 1.0,
+        "a hidden row leaves no gap: before {before_a}, after {after_b}"
+    );
+}
+
+#[test]
+fn large_picture_view_opens_moves_zooms_closes_and_restores() {
+    let _guard = test_lock();
+    let dir = mk();
+    let root = dir.path();
+    let s = load(&root.join("appbook.yaml"));
+    build(&s, root);
+
+    let mut br = Browser::launch();
+    let page = br.page(&format!(
+        "file://{}#part=store",
+        root.join("book/design.html").display()
+    ));
+    br.set_viewport(&page, 1440, 900, false);
+    br.eval(&page, "scrollTo(0, 420); true");
+    sleep(Duration::from_millis(180));
+    let first = br.eval(
+        &page,
+        r##"(() => {
+          const a = document.querySelector('.pa .asf a');
+          window.__pvFirst = a;
+          a.click();
+          return { src: a.querySelector('img').getAttribute('src'), y: scrollY, clientwBefore: document.documentElement.clientWidth };
+        })()"##,
+    );
+    let before_y = first["y"].as_f64().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if br.eval(&page, "!!document.querySelector('dialog.pv')?.open") == json!(true) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "picture dialog did not open");
+        sleep(Duration::from_millis(30));
+    }
+    let opened = br.eval(
+        &page,
+        r##"(() => {
+          const d = document.querySelector('dialog.pv');
+          const img = d.querySelector('.pvstage img');
+          return {
+            count: d.querySelector('.pvcount').textContent,
+            src: img.getAttribute('src'),
+            view: new URLSearchParams(location.hash.slice(1)).getAll('view').at(-1),
+            prev: d.querySelector('[data-pv="prev"]').disabled,
+            next: d.querySelector('[data-pv="next"]').disabled,
+            y: scrollY,
+            boxw: d.getBoundingClientRect().width,
+            clientw: document.documentElement.clientWidth,
+            rootOverflow: getComputedStyle(document.documentElement).overflow,
+          };
+        })()"##,
+    );
+    assert_eq!(opened["count"], json!("1 of 2"), "first size group opens");
+    assert!(
+        opened["boxw"].as_f64().unwrap() <= opened["clientw"].as_f64().unwrap() + 0.5,
+        "the dialog stays inside the window's scrollbar: {opened}"
+    );
+    assert_eq!(
+        opened["rootOverflow"],
+        json!("hidden"),
+        "the page behind is scroll-locked: {opened}"
+    );
+    assert_eq!(
+        opened["clientw"], first["clientwBefore"],
+        "locking the page does not move its layout: {opened}"
+    );
+    assert_eq!(
+        opened["view"].as_str().unwrap(),
+        first["src"].as_str().unwrap().trim_start_matches("./"),
+        "the address carries the picture path"
+    );
+    assert_eq!(opened["prev"], json!(true));
+    assert_eq!(opened["next"], json!(false));
+    assert!(
+        (opened["y"].as_f64().unwrap() - before_y).abs() < 0.5,
+        "opening does not scroll"
+    );
+
+    br.eval(
+        &page,
+        r#"const b = document.querySelector('dialog.pv [data-pv="next"]'); b.focus(); b.click(); true"#,
+    );
+    let moved = br.eval(
+        &page,
+        r##"(() => {
+          const d = document.querySelector('dialog.pv');
+          return {
+            count: d.querySelector('.pvcount').textContent,
+            prev: d.querySelector('[data-pv="prev"]').disabled,
+            next: d.querySelector('[data-pv="next"]').disabled,
+            focus: document.activeElement?.dataset?.pv ?? '',
+          };
+        })()"##,
+    );
+    assert_eq!(
+        moved["count"],
+        json!("2 of 2"),
+        "next stays inside the size group"
+    );
+    assert_eq!(moved["prev"], json!(false));
+    assert_eq!(moved["next"], json!(true), "no wrapping at the end");
+    assert_eq!(
+        moved["focus"],
+        json!("prev"),
+        "focus leaves the disabled end button"
+    );
+    br.eval(
+        &page,
+        r#"document.querySelector('dialog.pv [data-pv="next"]').click(); true"#,
+    );
+    assert_eq!(
+        br.eval(
+            &page,
+            "document.querySelector('dialog.pv .pvcount').textContent"
+        ),
+        json!("2 of 2"),
+        "the disabled end does not wrap"
+    );
+    br.eval(
+        &page,
+        r#"document.querySelector('dialog.pv').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true })); true"#,
+    );
+    assert_eq!(
+        br.eval(
+            &page,
+            "document.querySelector('dialog.pv .pvcount').textContent"
+        ),
+        json!("1 of 2"),
+        "arrow keys move"
+    );
+    let alt_arrow = br.eval(
+        &page,
+        r##"(() => {
+          const ev = new KeyboardEvent('keydown', { key: 'ArrowLeft', altKey: true, bubbles: true, cancelable: true });
+          document.querySelector('dialog.pv').dispatchEvent(ev);
+          return {
+            count: document.querySelector('dialog.pv .pvcount').textContent,
+            prevented: ev.defaultPrevented,
+          };
+        })()"##,
+    );
+    assert_eq!(
+        alt_arrow["count"],
+        json!("1 of 2"),
+        "Alt+Left keeps the browser's own Back shortcut"
+    );
+    assert_eq!(alt_arrow["prevented"], json!(false));
+    br.eval(
+        &page,
+        r#"document.querySelector('dialog.pv').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })); true"#,
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if br.eval(
+            &page,
+            "document.querySelector('dialog.pv .pvstage img').complete && document.querySelector('dialog.pv .pvstage img').naturalWidth > 0",
+        ) == json!(true)
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "large picture did not load");
+        sleep(Duration::from_millis(30));
+    }
+    let zoom = br.eval(
+        &page,
+        r##"(() => {
+          const d = document.querySelector('dialog.pv');
+          const img = d.querySelector('.pvstage img');
+          const fitted = img.getBoundingClientRect().width;
+          const pressedBefore = d.querySelector('[data-pv="full"]').getAttribute('aria-pressed');
+          d.querySelector('[data-pv="full"]').click();
+          const full = img.getBoundingClientRect().width;
+          const inFull = d.classList.contains('full');
+          const pressedFull = d.querySelector('[data-pv="full"]').getAttribute('aria-pressed');
+          img.click();
+          return { fitted, full, inFull, pressedBefore, pressedFull, pressedAfter: d.querySelector('[data-pv="full"]').getAttribute('aria-pressed'), fittedAgain: !d.classList.contains('full') };
+        })()"##,
+    );
+    assert!(
+        zoom["inFull"].as_bool().unwrap(),
+        "full size state is named"
+    );
+    assert!(
+        zoom["full"].as_f64().unwrap() >= zoom["fitted"].as_f64().unwrap() * 2.0 - 1.0,
+        "full size is at least twice the fitted width: {zoom}"
+    );
+    assert!(
+        zoom["fittedAgain"].as_bool().unwrap(),
+        "clicking the picture toggles back"
+    );
+    assert_eq!(zoom["pressedBefore"], json!("false"));
+    assert_eq!(
+        zoom["pressedFull"],
+        json!("true"),
+        "Full size names its pressed state"
+    );
+    assert_eq!(zoom["pressedAfter"], json!("false"));
+    let opened_file = br.eval(
+        &page,
+        r##"(() => {
+          const d = document.querySelector('dialog.pv');
+          const src = d.querySelector('.pvstage img').getAttribute('src');
+          const a = [...document.querySelectorAll('.pa .asf a')].find(x => x.querySelector('img').getAttribute('src') === src);
+          window.__openedFile = null;
+          window.open = u => { window.__openedFile = u; return null; };
+          d.querySelector('[data-pv="open"]').click();
+          return { opened: window.__openedFile, expected: a.href };
+        })()"##,
+    );
+    assert_eq!(
+        opened_file["opened"], opened_file["expected"],
+        "Open file keeps the picture's old click destination"
+    );
+
+    for key_type in ["keyDown", "keyUp"] {
+        br.rpc(
+            "Input.dispatchKeyEvent",
+            json!({ "type": key_type, "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27, "nativeVirtualKeyCode": 27 }),
+            Some(&page),
+        );
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if br.eval(&page, "!document.querySelector('dialog.pv')?.open && !(new URLSearchParams(location.hash.slice(1)).getAll('view').at(-1) ?? null)") == json!(true) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Escape did not close the picture"
+        );
+        sleep(Duration::from_millis(30));
+    }
+    let closed = br.eval(
+        &page,
+        r##"(() => ({
+          focus: document.activeElement === window.__pvFirst,
+          view: new URLSearchParams(location.hash.slice(1)).getAll('view').at(-1) ?? null,
+          y: scrollY,
+        }))()"##,
+    );
+    assert_eq!(closed["focus"], json!(true), "focus returns to the picture");
+    assert_eq!(
+        closed["view"],
+        json!(null),
+        "closing removes the picture path"
+    );
+    assert!(
+        (closed["y"].as_f64().unwrap() - before_y).abs() < 2.0,
+        "the page behind keeps its scroll position: {closed}"
+    );
+
+    br.eval(&page, "window.__pvFirst.click(); true");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if br.eval(&page, "!!document.querySelector('dialog.pv')?.open") == json!(true) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "picture did not reopen");
+        sleep(Duration::from_millis(30));
+    }
+    br.eval(&page, "history.back(); true");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if br.eval_during_navigation(&page, "!document.querySelector('dialog.pv')?.open")
+            == json!(true)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "browser Back did not close the picture"
+        );
+        sleep(Duration::from_millis(30));
+    }
+    sleep(Duration::from_millis(120));
+    let after_back = br.eval(&page, "scrollY");
+    assert!(
+        (after_back.as_f64().unwrap() - before_y).abs() < 2.0,
+        "browser Back restores the scroll position: before {before_y}, after {after_back}"
+    );
+
+    let jumped = br.eval(
+        &page,
+        r##"(() => {
+          const a = [...document.querySelectorAll('.nav a[href^="#"]')].find(x => x.hash && !x.hash.includes('='));
+          if (!a) return { missing: true };
+          a.click();
+          return { hash: location.hash, jumped: !!document.querySelector('.jumped') };
+        })()"##,
+    );
+    assert_ne!(
+        jumped["missing"],
+        json!(true),
+        "a jump link exists after closing"
+    );
+    assert!(
+        jumped["hash"].as_str().unwrap().contains("to="),
+        "jump links still write their target: {jumped}"
+    );
+    assert_eq!(
+        jumped["jumped"],
+        json!(true),
+        "jump links still flash their target"
+    );
+}
+
+#[test]
+fn large_picture_view_links_filters_and_modified_clicks() {
+    let _guard = test_lock();
+    let dir = mk();
+    let root = dir.path();
+    let mut demo_yaml = fs::read_to_string(root.join("appbook.yaml")).unwrap();
+    demo_yaml = demo_yaml.replace(
+        "        boards/home: ref/nutrifaux/product/home-plan.png",
+        "        boards/home: ref/nutrifaux/appstore/02.png",
+    );
+    fs::write(root.join("appbook.yaml"), demo_yaml).unwrap();
+    let web_capture = root.join("book/shots/boards/web-home-1280.jpg");
+    fs::create_dir_all(web_capture.parent().unwrap()).unwrap();
+    fs::copy(root.join("web-shots/home-1280.jpg"), web_capture).unwrap();
+    let s = load(&root.join("appbook.yaml"));
+    build(&s, root);
+    let book = root.join("book/design.html");
+
+    let mut br = Browser::launch();
+    let page = br.page(&format!("file://{}#part=store", book.display()));
+    br.eval(
+        &page,
+        r##"(() => {
+          const a = document.querySelector('.pa .asf a');
+          a.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0, ctrlKey: true }));
+          return true;
+        })()"##,
+    );
+    sleep(Duration::from_millis(120));
+    assert_eq!(
+        br.eval(&page, "!!document.querySelector('dialog.pv')?.open"),
+        json!(false),
+        "a modified click keeps the old file opening"
+    );
+
+    br.set_viewport(&page, 390, 844, true);
+    br.eval(&page, "document.querySelector('.pa .asf a').click(); true");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if br.eval(&page, "!!document.querySelector('dialog.pv')?.open") == json!(true) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "picture did not open at 390px");
+        sleep(Duration::from_millis(30));
+    }
+    let mobile = br.eval(
+        &page,
+        r##"(() => {
+          const r = document.querySelector('dialog.pv').getBoundingClientRect();
+          return { w: r.width, overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth };
+        })()"##,
+    );
+    assert!(
+        (mobile["w"].as_f64().unwrap() - 390.0).abs() < 0.5,
+        "dialog fits the phone width"
+    );
+    assert!(
+        mobile["overflow"].as_i64().unwrap() <= 0,
+        "dialog does not widen the page"
+    );
+    let pinch = br.eval(
+        &page,
+        r##"(() => {
+          const stage = document.querySelector('dialog.pv .pvstage');
+          const before = document.querySelector('dialog.pv .pvcount').textContent;
+          if (typeof Touch !== 'function' || typeof TouchEvent !== 'function') return { available: false, before, after: before };
+          const touch = (id, x) => new Touch({ identifier: id, target: stage, clientX: x, clientY: 160 });
+          const one = touch(1, 100), two = touch(2, 250);
+          stage.dispatchEvent(new TouchEvent('touchstart', { touches: [one], changedTouches: [one], bubbles: true, cancelable: true }));
+          stage.dispatchEvent(new TouchEvent('touchstart', { touches: [one, two], changedTouches: [two], bubbles: true, cancelable: true }));
+          const lifted = touch(1, 60);
+          stage.dispatchEvent(new TouchEvent('touchend', { touches: [two], changedTouches: [lifted], bubbles: true, cancelable: true }));
+          return { available: true, before, after: document.querySelector('dialog.pv .pvcount').textContent };
+        })()"##,
+    );
+    assert_eq!(pinch["available"], json!(true), "touch events exist");
+    assert_eq!(
+        pinch["after"], pinch["before"],
+        "a pinch does not turn into a row swipe"
+    );
+    br.eval(
+        &page,
+        "document.querySelector('dialog.pv [data-pv=\"close\"]').click(); true",
+    );
+    sleep(Duration::from_millis(120));
+
+    let filter_page = br.page(&format!("file://{}#part=web&type=live", book.display()));
+    let filtered = br.eval(
+        &filter_page,
+        r##"(() => {
+          const row = [...document.querySelectorAll('.pw .prow')].find(r => [...r.querySelectorAll('img')].some(x => !x.closest('[hidden]') && x.getClientRects().length));
+          const all = [...row.querySelectorAll('img')].length;
+          const visibleImgs = [...row.querySelectorAll('img')].filter(x => !x.closest('[hidden]') && x.getClientRects().length);
+          visibleImgs[0].click();
+          const d = document.querySelector('dialog.pv');
+          return { all, visible: visibleImgs.length, open: !!d?.open, count: d?.querySelector('.pvcount').textContent ?? '' };
+        })()"##,
+    );
+    assert!(filtered["open"].as_bool().unwrap(), "a live picture opens");
+    assert!(
+        filtered["visible"].as_u64().unwrap() < filtered["all"].as_u64().unwrap(),
+        "the live filter hides at least one row picture: {filtered}"
+    );
+    assert_eq!(
+        filtered["count"],
+        json!(format!("1 of {}", filtered["visible"].as_u64().unwrap())),
+        "hidden pictures are skipped in the count"
+    );
+
+    br.eval(
+        &filter_page,
+        r##"(() => {
+          const p = new URLSearchParams(location.hash.slice(1));
+          p.set('type', 'all');
+          location.hash = '#' + p.toString();
+          return true;
+        })()"##,
+    );
+    let want_count = json!(format!("1 of {}", filtered["all"].as_u64().unwrap()));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if br.eval(
+            &filter_page,
+            "document.querySelector('dialog.pv .pvcount')?.textContent ?? ''",
+        ) == want_count
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "a filter change with the same picture did not rebuild its row"
+        );
+        sleep(Duration::from_millis(30));
+    }
+    br.eval(
+        &filter_page,
+        r##"(() => {
+          window.__pvHashSeen = 0;
+          window.__pvSettled = false;
+          addEventListener('hashchange', () => { window.__pvHashSeen += 1; setTimeout(() => { window.__pvSettled = true; }, 0); });
+          document.querySelector('dialog.pv [data-pv="close"]').click();
+          return true;
+        })()"##,
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if br.eval_during_navigation(&filter_page, "window.__pvSettled") == json!(true) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "closing after a filter change did not navigate"
+        );
+        sleep(Duration::from_millis(30));
+    }
+    let filter_closed = br.eval(
+        &filter_page,
+        r##"(() => ({
+          open: !!document.querySelector('dialog.pv')?.open,
+          view: new URLSearchParams(location.hash.slice(1)).getAll('view').at(-1) ?? null,
+          type: new URLSearchParams(location.hash.slice(1)).get('type'),
+        }))()"##,
+    );
+    assert_eq!(
+        filter_closed["open"],
+        json!(false),
+        "one Close closes a picture whose filters changed under it: {filter_closed}"
+    );
+    assert_eq!(filter_closed["view"], json!(null));
+    assert_eq!(filter_closed["type"], json!("all"));
+
+    let cmp_page = br.page(&format!(
+        "file://{}#part=compare&cmp=us-plate-hero&view=header",
+        book.display()
+    ));
+    let compared = br.eval(
+        &cmp_page,
+        r##"(() => {
+          const a = document.querySelector('#cmpd .card-media');
+          window.__pvCmpTrigger = a;
+          a.click();
+          const d = document.querySelector('dialog.pv');
+          return { open: !!d?.open, count: d?.querySelector('.pvcount').textContent ?? '', views: new URLSearchParams(location.hash.slice(1)).getAll('view') };
+        })()"##,
+    );
+    assert!(
+        compared["open"].as_bool().unwrap(),
+        "a Compare side-panel picture opens"
+    );
+    assert!(
+        compared["count"].as_str().unwrap().starts_with("1 of "),
+        "Compare pictures keep their own row count: {compared}"
+    );
+    assert_eq!(
+        compared["views"][0],
+        json!("header"),
+        "a compare card view survives beside the picture path: {compared}"
+    );
+    assert_eq!(
+        compared["views"].as_array().unwrap().len(),
+        2,
+        "the picture path is the second view value: {compared}"
+    );
+    br.eval(
+        &cmp_page,
+        r##"(() => {
+          window.__pvCmpSettled = false;
+          addEventListener('hashchange', () => setTimeout(() => { window.__pvCmpSettled = true; }, 0));
+          document.querySelector('dialog.pv [data-pv="close"]').click();
+          return true;
+        })()"##,
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if br.eval_during_navigation(&cmp_page, "window.__pvCmpSettled") == json!(true) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "closing the Compare card picture did not settle"
+        );
+        sleep(Duration::from_millis(30));
+    }
+    let cmp_closed = br.eval(
+        &cmp_page,
+        r##"(() => ({
+          open: !!document.querySelector('dialog.pv')?.open,
+          focus: document.activeElement === window.__pvCmpTrigger,
+          connected: !!window.__pvCmpTrigger?.isConnected,
+        }))()"##,
+    );
+    assert_eq!(cmp_closed["open"], json!(false));
+    assert_eq!(
+        cmp_closed["focus"],
+        json!(true),
+        "focus returns to the Compare panel picture: {cmp_closed}"
+    );
+
+    let phone_cmp = br.page(&format!(
+        "file://{}#part=store&cmp=store-en",
+        book.display()
+    ));
+    br.set_viewport(&phone_cmp, 390, 844, true);
+    br.eval(
+        &phone_cmp,
+        r#"document.querySelector('#cmpd .bar button[aria-label="Back to page"]').click(); true"#,
+    );
+    assert_eq!(
+        br.eval(&phone_cmp, "document.getElementById('cmpd').hidden"),
+        json!(true),
+        "Back to sets closes the phone panel before the picture opens"
+    );
+    br.eval(
+        &phone_cmp,
+        r##"(() => {
+          const a = document.querySelector('.pa .asf a');
+          window.__pvPhoneTrigger = a;
+          a.click();
+          return true;
+        })()"##,
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if br.eval(&phone_cmp, "!!document.querySelector('dialog.pv')?.open") == json!(true) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "store picture did not open over the phone page"
+        );
+        sleep(Duration::from_millis(30));
+    }
+    br.eval(
+        &phone_cmp,
+        r##"(() => {
+          window.__pvPhoneHashSeen = 0;
+          window.__pvPhoneSettled = false;
+          addEventListener('hashchange', () => { window.__pvPhoneHashSeen += 1; setTimeout(() => { window.__pvPhoneSettled = true; }, 0); });
+          document.querySelector('dialog.pv [data-pv="close"]').click();
+          return true;
+        })()"##,
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if br.eval_during_navigation(&phone_cmp, "window.__pvPhoneSettled") == json!(true) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "closing the phone picture did not navigate back"
+        );
+        sleep(Duration::from_millis(30));
+    }
+    let phone_closed = br.eval(
+        &phone_cmp,
+        r##"(() => ({
+          open: !!document.querySelector('dialog.pv')?.open,
+          panel: document.getElementById('cmpd').hidden,
+          focus: document.activeElement === window.__pvPhoneTrigger,
+        }))()"##,
+    );
+    assert_eq!(phone_closed["open"], json!(false));
+    assert_eq!(
+        phone_closed["panel"],
+        json!(true),
+        "closing a picture must not reopen the phone Compare panel: {phone_closed}"
+    );
+    assert_eq!(
+        phone_closed["focus"],
+        json!(true),
+        "focus returns to the store picture: {phone_closed}"
+    );
+
+    let icons_page = br.page(&format!("file://{}#part=icons", book.display()));
+    let keyed = br.eval(
+        &icons_page,
+        r##"(() => {
+          const img = [...document.querySelectorAll('.pi img')].find(x => x.getClientRects().length);
+          img.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+          return { open: !!document.querySelector('dialog.pv')?.open, tab: img.tabIndex };
+        })()"##,
+    );
+    assert_eq!(keyed["tab"], json!(0), "a direct picture is focusable");
+    assert_eq!(keyed["open"], json!(true), "Enter opens a direct picture");
+
+    let src = br
+        .eval(
+            &page,
+            "document.querySelector('.pa .asf img').getAttribute('src')",
+        )
+        .as_str()
+        .unwrap()
+        .trim_start_matches("./")
+        .to_string();
+    let direct = br.page(&format!("file://{}#part=store&view={src}", book.display()));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if br.eval(&direct, "!!document.querySelector('dialog.pv')?.open") == json!(true) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "direct picture link did not open"
+        );
+        sleep(Duration::from_millis(30));
+    }
+    let linked = br.eval(
+        &direct,
+        r##"(() => ({
+          src: document.querySelector('dialog.pv .pvstage img').getAttribute('src'),
+          state: !!(history.state && history.state.picture),
+        }))()"##,
+    );
+    assert_eq!(
+        linked["src"].as_str().unwrap().trim_start_matches("./"),
+        src
+    );
+    assert_eq!(
+        linked["state"],
+        json!(true),
+        "the link is rebased onto its own history entry"
+    );
+    br.eval(
+        &direct,
+        "document.querySelector('dialog.pv [data-pv=\"close\"]').click(); true",
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if br.eval_during_navigation(&direct, "!document.querySelector('dialog.pv')?.open && !(new URLSearchParams(location.hash.slice(1)).getAll('view').at(-1) ?? null)")
+            == json!(true)
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "direct link Close did not close");
+        sleep(Duration::from_millis(30));
+    }
+    assert_eq!(
+        br.eval(
+            &direct,
+            "new URLSearchParams(location.hash.slice(1)).getAll('view').at(-1) ?? null"
+        ),
+        json!(null),
+        "closing a direct link removes its view path"
+    );
+
+    let duplicate = br.page(&format!(
+        "file://{}#part=reference&view=../ref/nutrifaux/appstore/02.png",
+        book.display()
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if br.eval(&duplicate, "!!document.querySelector('dialog.pv')?.open") == json!(true) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "a duplicated Reference picture link did not open"
+        );
+        sleep(Duration::from_millis(30));
+    }
+    assert_eq!(
+        br.eval(
+            &duplicate,
+            "document.querySelector('dialog.pv .pvcount').textContent"
+        ),
+        json!("2 of 3"),
+        "a view link prefers the visible Reference copy and keeps its row"
+    );
+    let duplicate_moves = br.eval(
+        &duplicate,
+        r##"(() => ({
+          prev: document.querySelector('dialog.pv [data-pv="prev"]').disabled,
+          next: document.querySelector('dialog.pv [data-pv="next"]').disabled,
+        }))()"##,
+    );
+    assert_eq!(duplicate_moves["prev"], json!(false));
+    assert_eq!(duplicate_moves["next"], json!(false));
+
+    let bad = br.page(&format!(
+        "file://{}#part=store&view=shots/not-there.jpg",
+        book.display()
+    ));
+    sleep(Duration::from_millis(700));
+    let unknown = br.eval(
+        &bad,
+        r##"(() => ({ open: !!document.querySelector('dialog.pv')?.open, filters: !!document.querySelector('.fb') }))()"##,
+    );
+    assert_eq!(
+        unknown["open"],
+        json!(false),
+        "an unknown path opens nothing"
+    );
+    assert_eq!(
+        unknown["filters"],
+        json!(true),
+        "an unknown path breaks nothing"
+    );
+}
+
+#[test]
+fn store_frame_size_groups_keep_one_row_per_size_inside_the_window() {
+    let _guard = test_lock();
+    let dir = mk();
+    let root = dir.path();
+    let frames = root.join("store-frames/en-US");
+    for i in 3..=8 {
+        fs::copy(
+            frames.join("01-home.jpg"),
+            frames.join(format!("0{i}-extra.jpg")),
+        )
+        .unwrap();
+    }
+    let s = load(&root.join("appbook.yaml"));
+    build(&s, root);
+
+    let mut br = Browser::launch();
+    let page = br.page(&format!(
+        "file://{}#part=store",
+        root.join("book/design.html").display()
+    ));
+    let facts_js = r##"(() => {
+      const en = [...document.querySelectorAll(".pa .sl")].find(b => b.querySelector("h2")?.textContent.trim().startsWith("English"));
+      const rect = x => { const r = x.getBoundingClientRect(); return { l: r.left, t: r.top, r: r.right, b: r.bottom, w: r.width }; };
+      const overlap = items => {
+        let n = 0;
+        for (let i = 0; i < items.length; i++) for (let j = i + 1; j < items.length; j++) {
+          const a = items[i], b = items[j];
+          if (a.l < b.r && b.l < a.r && a.t < b.b && b.t < a.b) n++;
+        }
+        return n;
+      };
+      const grids = [...en.querySelectorAll(".asf")].map(g => {
+        const items = [...g.children].map(rect);
+        const tops = items.map(x => x.t);
+        return {
+          cls: g.className,
+          cols: getComputedStyle(g).gridTemplateColumns.split(" ").filter(Boolean).length,
+          count: items.length,
+          overlap: overlap(items),
+          sameTop: items.length < 2 || Math.max(...tops) - Math.min(...tops) < 1,
+          minWidth: Math.min(...items.map(x => x.w)),
+        };
+      });
+      const featureImg = en.querySelector(".asw img");
+      const featureGrid = featureImg?.closest(".asw");
+      const featureRect = featureImg?.getBoundingClientRect();
+      return {
+        heads: [...en.querySelectorAll("h4.sub")].map(h => h.textContent),
+        cmp: [...en.querySelectorAll("button.cmpb")].map(b => b.dataset.cmp),
+        cmpPlaces: [...en.querySelectorAll(".cmp-act")].map(x => x.previousElementSibling?.textContent.trim() ?? ""),
+        feature: featureImg ? {
+          w: featureRect.width,
+          cls: featureGrid?.className ?? "",
+          cols: featureGrid ? getComputedStyle(featureGrid).gridTemplateColumns.split(" ").filter(Boolean).length : 0,
+        } : null,
+        grids,
+        overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      };
+    })()"##;
+
+    for (width, mobile, want_cols) in [(1440, false, 8), (1000, false, 8), (390, true, 3)] {
+        br.set_viewport(&page, width, 844, mobile);
+        let f = br.eval(&page, facts_js);
+        assert!(
+            f["heads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|x| x.as_str() == Some("Phone frames · 180×390")),
+            "first size heading at {width}: {f}"
+        );
+        assert!(
+            f["heads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|x| x.as_str() == Some("Phone frames · 430×932")),
+            "second size heading at {width}: {f}"
+        );
+        assert_eq!(
+            f["cmp"],
+            json!(["store-en-180x390", "store-en-430x932"]),
+            "one compare set per size at {width}"
+        );
+        assert_eq!(
+            f["cmpPlaces"],
+            json!(["Phone frames · 180×390", "Phone frames · 430×932"]),
+            "each compare button stands with its own size group at {width}"
+        );
+        let feature = &f["feature"];
+        assert_eq!(
+            feature["cls"],
+            json!("asw"),
+            "wide store grid at {width}: {f}"
+        );
+        assert_eq!(
+            feature["cols"],
+            json!(if width > 900 { 3 } else { 1 }),
+            "wide store grid columns at {width}: {f}"
+        );
+        let min_feature_width = if width == 1440 {
+            350.0
+        } else if width == 1000 {
+            250.0
+        } else {
+            300.0
+        };
+        assert!(
+            feature["w"].as_f64().unwrap_or(0.0) > min_feature_width,
+            "the feature graphic keeps a wide picture width at {width}: {f}"
+        );
+        assert!(
+            f["overflow"].as_i64().unwrap_or(1) <= 0,
+            "page is no wider than {width}px: {f}"
+        );
+        let first = &f["grids"][0];
+        assert_eq!(
+            first["count"],
+            json!(8),
+            "eight same-size frames at {width}: {first}"
+        );
+        assert_eq!(
+            first["cols"],
+            json!(want_cols),
+            "column count at {width}: {first}"
+        );
+        assert_eq!(first["overlap"], json!(0), "no overlap at {width}: {first}");
+        if width > 900 {
+            assert_eq!(
+                first["sameTop"],
+                json!(true),
+                "the group is one row at {width}: {first}"
+            );
+            assert!(
+                first["minWidth"].as_f64().unwrap_or(0.0) > 20.0,
+                "pictures have width at {width}: {first}"
+            );
+        }
+        let second = &f["grids"][1];
+        assert_eq!(
+            second["count"],
+            json!(1),
+            "second size group at {width}: {second}"
+        );
+        if width > 900 {
+            assert_eq!(
+                second["cols"],
+                json!(6),
+                "small groups keep six columns at {width}: {second}"
+            );
+        }
+    }
+
+    let old_link = br.page(&format!(
+        "file://{}#part=store&cmp=store-en",
+        root.join("book/design.html").display()
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut opened = json!(null);
+    loop {
+        opened = br.eval(
+            &old_link,
+            r##"({
+              hidden: document.getElementById("cmpd")?.hidden,
+              sets: [...document.querySelectorAll("#cmpd .cw[data-set]")].map(c => c.dataset.set),
+            })"##,
+        );
+        if opened["hidden"] == json!(false) && !opened["sets"].as_array().unwrap().is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the old store compare link did not open within 5s: {opened}"
+        );
+        sleep(Duration::from_millis(30));
+    }
+    assert_eq!(
+        opened["sets"],
+        json!(["store-en-180x390"]),
+        "the old compare id opens the first size group"
     );
 }
 

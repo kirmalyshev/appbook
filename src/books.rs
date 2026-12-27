@@ -5344,13 +5344,13 @@ fn board_rows(
                                 })
                                 .join("<span class=\"arr\">→</span>");
                             format!(
-                                "<div class=\"row prow\"><h3>{}</h3>{}<div class=\"fs\">{fs}</div></div>",
+                                "<div class=\"row prow flowrow\"><h3>{}</h3>{}<div class=\"fs\">{fs}</div></div>",
                                 e(opt_string(prop(Some(fl), "title")).unwrap_or_default()),
                                 opt_string(prop(Some(fl), "note")).map(|n| format!("<p>{}</p>", e(n))).unwrap_or_default()
                             )
                         })
                         .join("");
-                    format!("{}<div class=\"grp\">{rows_html}</div>", if heading.is_empty() { String::new() } else { format!("<h3 class=\"rs\">{}</h3>", e(heading)) })
+                    format!("{}<div class=\"grp flowgrp\">{rows_html}</div>", if heading.is_empty() { String::new() } else { format!("<h3 class=\"rs\">{}</h3>", e(heading)) })
                 })
                 .join("");
             let missing = format!(
@@ -6117,7 +6117,7 @@ fn root_form(part: &str) -> RootForm {
 
 /// Which sides one rule is read for, decided by its selector and the blocks around it
 /// alone: exactly one block that is no at-rule may enclose the declaration — the selector —
-/// and the at-rules on the way are `@layer` or exactly one prefers-color-scheme media;
+/// and the at-rules on the way are `@layer` or prefers-color-scheme media of one scheme;
 /// anything else refuses the rule. A list with both roots gives the value to both sides.
 fn rule_theme(chain: &[String]) -> (bool, bool) {
     let mut selector: Option<&str> = None;
@@ -6143,8 +6143,9 @@ fn rule_theme(chain: &[String]) -> (bool, bool) {
             } else {
                 return (false, false);
             };
-            // light inside dark or dark inside light is a contradiction: not read
-            if media != 0 {
+            // light inside dark or dark inside light is a contradiction: not read;
+            // the same query nested in itself only restates the same side
+            if media != 0 && media != this {
                 return (false, false);
             }
             media = this;
@@ -7252,17 +7253,6 @@ impl StoreTiles {
             .enumerate()
             .any(|(i, files)| i != locale_index && !files.is_empty())
     }
-
-    fn paths_for(&self, locale_index: usize) -> Vec<PathBuf> {
-        let mut out: Vec<PathBuf> = self
-            .files_for(locale_index)
-            .into_iter()
-            .map(|x| x.file)
-            .collect();
-        out.sort();
-        out.dedup();
-        out
-    }
 }
 
 fn scan_store_pattern(ctx: &BuildCache, dir: &Path, raw: &str, nested_flat: bool) -> Vec<PathBuf> {
@@ -7401,6 +7391,54 @@ fn store_kind_configured(input: Option<&Value>) -> bool {
     }
 }
 
+type StoreSizeGroup = (Option<(u32, u32)>, Vec<StoreTile>);
+
+/// One list of store files, grouped by raster size in the order each size first appears.
+/// Files whose headers cannot be read form one last group without a size.
+fn store_size_groups(tiles: &[StoreTile]) -> Vec<StoreSizeGroup> {
+    let mut sized: Vec<((u32, u32), Vec<StoreTile>)> = Vec::new();
+    let mut unread = Vec::new();
+    for tile in tiles {
+        if let Some(size) = raster_size(&tile.file) {
+            if let Some((_, group)) = sized.iter_mut().find(|(have, _)| *have == size) {
+                group.push(tile.clone());
+            } else {
+                sized.push((size, vec![tile.clone()]));
+            }
+        } else {
+            unread.push(tile.clone());
+        }
+    }
+    let mut out: Vec<StoreSizeGroup> = sized
+        .into_iter()
+        .map(|(size, group)| (Some(size), group))
+        .collect();
+    if !unread.is_empty() {
+        out.push((None, unread));
+    }
+    out
+}
+
+fn store_size_note(size: Option<(u32, u32)>) -> String {
+    size.map(|(w, h)| format!(" · {w}×{h}")).unwrap_or_default()
+}
+
+fn store_size_id(size: Option<(u32, u32)>) -> String {
+    size.map(|(w, h)| format!("{w}x{h}"))
+        .unwrap_or_else(|| "unknown-size".into())
+}
+
+fn store_grid_class(count: usize, wide: bool) -> &'static str {
+    if wide {
+        return "asw";
+    }
+    match count {
+        7 => "asf asf7",
+        8.. => "asf asf8",
+        _ => "asf",
+    }
+}
+
 fn store_part(
     ctx: &BuildCache,
     s: &Spec,
@@ -7453,30 +7491,52 @@ fn store_part(
             ""
         };
         let name = format!("{plain_name}{suffix}");
-        let frame_files = frames.paths_for(li);
-        let cmp_btn = if allow_compare && !frame_files.is_empty() {
-            let set_id = format!("store-{}", slug(loc));
-            let d = store_dir_name(store, loc);
-            let (cc, matched) = country_for_locale(&d, loc, &ccs);
-            let panel_name = plain_name.clone();
-            let label = if matched {
-                format!("Store · {panel_name}")
+        let frame_groups = store_size_groups(&frames.files_for(li));
+        let mut group_cmp_btns = Vec::new();
+        let cmp_btn = if allow_compare && !frame_groups.is_empty() {
+            let base_id = format!("store-{}", slug(loc));
+            let several = frame_groups.len() > 1;
+            for (group_index, (size, group)) in frame_groups.iter().enumerate() {
+                let set_id = if several {
+                    format!("{}-{}", base_id, store_size_id(*size))
+                } else {
+                    base_id.clone()
+                };
+                let d = store_dir_name(store, loc);
+                let (cc, matched) = country_for_locale(&d, loc, &ccs);
+                let panel_name = plain_name.clone();
+                let size_note = if several {
+                    store_size_note(*size)
+                } else {
+                    String::new()
+                };
+                let label = if matched {
+                    format!("Store · {panel_name}{size_note}")
+                } else {
+                    format!(
+                        "Store · {panel_name}{size_note} · beside {}",
+                        cc.to_uppercase()
+                    )
+                };
+                panel_sets.push(PanelSet {
+                    id: set_id.clone(),
+                    alias: (several && group_index == 0).then(|| base_id.clone()),
+                    label: label.clone(),
+                    cc,
+                    ad: false,
+                    frames: expand_slices(group.iter().map(|tile| tile.file.clone()).collect(), 1),
+                });
+                group_cmp_btns.push(format!(
+                    "<button type=\"button\" class=\"cmpb\" data-cmp=\"{}\" aria-pressed=\"false\" aria-label=\"Compare {}\">+ Compare</button>",
+                    e(&set_id),
+                    e(&label)
+                ));
+            }
+            if several {
+                String::new()
             } else {
-                format!("Store · {panel_name} · beside {}", cc.to_uppercase())
-            };
-            panel_sets.push(PanelSet {
-                id: set_id.clone(),
-                alias: None,
-                label: label.clone(),
-                cc,
-                ad: false,
-                frames: expand_slices(frame_files, 1),
-            });
-            format!(
-                "<div class=\"cmp-act\"><button type=\"button\" class=\"cmpb\" data-cmp=\"{}\" aria-pressed=\"false\" aria-label=\"Compare {}\">+ Compare</button></div>",
-                e(&set_id),
-                e(&label)
-            )
+                format!("<div class=\"cmp-act\">{}</div>", group_cmp_btns.join(""))
+            }
         } else {
             String::new()
         };
@@ -7528,8 +7588,8 @@ fn store_part(
                 }
                 continue;
             }
-            secs.push_str(&format!("<h4 class=\"sub\">{heading}</h4>"));
             if mine.is_empty() {
+                secs.push_str(&format!("<h4 class=\"sub\">{heading}</h4>"));
                 if tiles.has_elsewhere(li) {
                     secs.push_str(&format!(
                         "<p class=\"note\" data-l=\"{}\" data-k=\"store\" data-kinds=\"store\" data-key=\"store-empty-{}-{}\">{}</p>",
@@ -7541,37 +7601,55 @@ fn store_part(
                 }
                 continue;
             }
-            if kind == "play" {
-                let tiles_html = mine
-                    .iter()
-                    .map(|tile| {
-                        let stem = tile.file.file_stem().and_then(|x| x.to_str()).unwrap_or("");
-                        let html = shot_fig(
-                            ctx,
-                            out,
-                            &tile.file,
-                            Some(loc),
-                            "store",
-                            None,
-                            &format!("store-play-{}", tile.key),
-                            true,
-                            Some(&titleize(stem)),
-                            None,
-                        );
-                        if tile.shared {
-                            shared_mark(html, &format!("play:{}", tile.id))
-                        } else {
-                            html
-                        }
-                    })
-                    .join("");
-                secs.push_str(&format!("<div class=\"asc\">{tiles_html}</div>"));
-            } else {
-                let tiles_html = mine
-                    .iter()
-                    .map(|tile| store_frame_tile(ctx, out, tile, loc, &plain_name, kind))
-                    .join("");
-                secs.push_str(&format!("<div class=\"asf\">{tiles_html}</div>"));
+            let groups = store_size_groups(&mine);
+            let several = groups.len() > 1;
+            for (group_index, (size, group)) in groups.into_iter().enumerate() {
+                let size_note = if several {
+                    store_size_note(size)
+                } else {
+                    String::new()
+                };
+                secs.push_str(&format!("<h4 class=\"sub\">{heading}{size_note}</h4>"));
+                if kind == "frames" && several {
+                    if let Some(button) = group_cmp_btns.get(group_index) {
+                        secs.push_str(&format!("<div class=\"cmp-act\">{button}</div>"));
+                    }
+                }
+                let tiles_html = if kind == "play" {
+                    group
+                        .iter()
+                        .map(|tile| {
+                            let stem = tile.file.file_stem().and_then(|x| x.to_str()).unwrap_or("");
+                            let html = shot_fig(
+                                ctx,
+                                out,
+                                &tile.file,
+                                Some(loc),
+                                "store",
+                                None,
+                                &format!("store-play-{}", tile.key),
+                                true,
+                                Some(&titleize(stem)),
+                                None,
+                            );
+                            if tile.shared {
+                                shared_mark(html, &format!("play:{}", tile.id))
+                            } else {
+                                html
+                            }
+                        })
+                        .join("")
+                } else {
+                    group
+                        .iter()
+                        .map(|tile| store_frame_tile(ctx, out, tile, loc, &plain_name, kind))
+                        .join("")
+                };
+                let wide = size.is_some_and(|(w, h)| w > h);
+                secs.push_str(&format!(
+                    "<div class=\"{}\">{tiles_html}</div>",
+                    store_grid_class(group.len(), wide)
+                ));
             }
         }
         secs.push_str("</div>");
@@ -7814,10 +7892,12 @@ const DESIGN_SCRIPT: &str = r##"
   };
   // rows that stand side by side get one height for title and note, so their pictures start on one line; what is under
   // or beside a picture has no say
+  const basePads = new WeakMap();
   const level = () => {
     const rows = [...document.querySelectorAll(".grp > .row > .fs")].filter(fs => fs.offsetParent);
     const lines = new Map();
     const at = rows.map(fs => {
+      if (!basePads.has(fs)) basePads.set(fs, parseFloat(getComputedStyle(fs).paddingTop) || 0);
       const row = fs.parentElement, top = row.getBoundingClientRect().top;
       if (!lines.has(row.parentElement)) lines.set(row.parentElement, new Map());
       const line = lines.get(row.parentElement), y = Math.round(top), text = fs.getBoundingClientRect().top - top;
@@ -7825,7 +7905,8 @@ const DESIGN_SCRIPT: &str = r##"
       return { fs, line, y, text };
     });
     for (const { fs, line, y, text } of at) {
-      const pad = line.get(y) > text ? line.get(y) - text + "px" : "";
+      const lift = line.get(y) - text;
+      const pad = lift > 0 ? lift + basePads.get(fs) + "px" : "";
       if (fs.style.paddingTop !== pad) fs.style.paddingTop = pad;
     }
   };
@@ -7882,6 +7963,384 @@ const DESIGN_SCRIPT: &str = r##"
     } else {
       history.replaceState(history.state, "", next);
     }
+  };
+  const PIC = Object.freeze({ CLOSED: "closed", FITTED: "fitted", FULL: "full" });
+  const PIC_MOVES = Object.freeze({
+    [PIC.CLOSED]: Object.freeze([PIC.FITTED]),
+    [PIC.FITTED]: Object.freeze([PIC.FITTED, PIC.FULL, PIC.CLOSED]),
+    [PIC.FULL]: Object.freeze([PIC.FULL, PIC.FITTED, PIC.CLOSED]),
+  });
+  const movePicture = (state, phase) => {
+    if (!PIC_MOVES[state.phase]?.includes(phase)) return null;
+    const open = state.fitted ?? state.full;
+    return {
+      phase,
+      attempt: state.attempt,
+      fitted: phase === PIC.FITTED ? open : null,
+      full: phase === PIC.FULL ? open : null,
+    };
+  };
+  let picture = { phase: PIC.CLOSED, attempt: 0, fitted: null, full: null };
+  const currentPicture = () => picture.fitted ?? picture.full;
+  const picDialog = document.createElement("dialog");
+  picDialog.className = "pv";
+  picDialog.setAttribute("aria-label", "Picture viewer");
+  picDialog.innerHTML = '<div class="pvbar"><div class="pvmeta"><b class="pvname"></b><span class="pvcount"></span></div><div class="pvbtns"><button type="button" data-pv="prev">Previous</button><button type="button" data-pv="next">Next</button><button type="button" data-pv="full" aria-pressed="false">Full size</button><button type="button" data-pv="open">Open file</button><button type="button" data-pv="close">Close</button></div></div><div class="pvstage"><img alt=""></div>';
+  document.body.appendChild(picDialog);
+  const pvImg = picDialog.querySelector(".pvstage img");
+  const pvStage = picDialog.querySelector(".pvstage");
+  const pvName = picDialog.querySelector(".pvname");
+  const pvCount = picDialog.querySelector(".pvcount");
+  const pvButtons = Object.fromEntries([...picDialog.querySelectorAll("[data-pv]")].map(b => [b.dataset.pv, b]));
+  const picPathOf = img => (img.getAttribute("src") || "").replace(/^\.\//, "");
+  const picFileName = path => {
+    const tail = path.split("/").filter(Boolean).pop() || path;
+    try { return decodeURIComponent(tail); } catch { return tail; }
+  };
+  const COMPARE_VIEW_VALUES = new Set(["frames", "header", "search"]);
+  const fillHashFilters = p => {
+    p.set("loc", val("loc"));
+    p.set("type", val("type"));
+    p.set("part", val("part"));
+  };
+  const hashWithPicture = path => {
+    const p = hashParams();
+    fillHashFilters(p);
+    const compareView = p.getAll("view").find(v => COMPARE_VIEW_VALUES.has(v));
+    p.delete("view");
+    if (compareView) p.append("view", compareView);
+    if (path) p.append("view", path);
+    return "#" + p.toString().replace(/%2C/g, ",");
+  };
+  const replacePictureHash = path => {
+    const next = hashWithPicture(path);
+    if (location.hash === next) return;
+    history.replaceState({ ...(history.state || {}), picture: true }, "", next);
+  };
+  const pushPictureHash = path => {
+    const next = hashWithPicture(path);
+    if (location.hash === next) return false;
+    history.replaceState({ ...(history.state || {}), y: scrollY }, "");
+    history.pushState({ picture: true }, "", next);
+    return true;
+  };
+  const rebasePictureLink = path => {
+    const baseState = { ...(history.state || {}), y: scrollY };
+    delete baseState.picture;
+    history.replaceState(baseState, "", hashWithPicture(null));
+    history.pushState({ picture: true }, "", hashWithPicture(path));
+  };
+  const pictureLinkPath = () => {
+    if (!location.hash.includes("=")) return null;
+    return hashParams().getAll("view").find(v => !COMPARE_VIEW_VALUES.has(v))?.replace(/^\.\//, "") ?? null;
+  };
+  const visiblePicture = img => !img.closest(".pv") && !img.closest("[hidden]") && img.getClientRects().length > 0;
+  const pictureByPath = path => {
+    const matches = [...document.querySelectorAll("img")].filter(x => !x.closest(".pv") && picPathOf(x) === path);
+    return matches.find(visiblePicture) || matches[0] || null;
+  };
+  const PIC_ROWS = [".asf", ".asw", ".pano", ".mk-shots", ".mk-strip", ".asc", ".scards", ".icsr", ".row", ".srow", ".mk-row", ".brand", ".c", "figure"];
+  const pictureRow = img => {
+    for (const sel of PIC_ROWS) {
+      const row = img.closest(sel);
+      if (row) return row;
+    }
+    return img.parentElement;
+  };
+  const rowPictures = img => {
+    const row = pictureRow(img);
+    return row ? [...row.querySelectorAll("img")].filter(visiblePicture) : [img];
+  };
+  const hrefForPicture = img => {
+    const wrapping = img.closest("a[href]");
+    if (wrapping) return wrapping.href;
+    const tn = img.closest(".tn");
+    const overlay = tn && [...tn.querySelectorAll(":scope > a[href]")].find(a => !a.querySelector("img"));
+    return overlay?.href || img.currentSrc || img.src;
+  };
+  const triggerForPicture = img => {
+    const wrapping = img.closest("a[href]");
+    if (wrapping) return wrapping;
+    const overlay = img.closest(".tn")?.querySelector(":scope > a[href]");
+    return overlay ?? img;
+  };
+  const preparePicture = img => {
+    if (img.closest(".pv")) return;
+    if (!img.closest("a[href]") && !img.closest(".tn")) img.tabIndex = 0;
+  };
+  document.querySelectorAll("img").forEach(preparePicture);
+  new MutationObserver(records => {
+    for (const r of records) for (const n of r.addedNodes) {
+      if (n instanceof HTMLImageElement) preparePicture(n);
+      else if (n instanceof Element) n.querySelectorAll("img").forEach(preparePicture);
+    }
+  }).observe(document.body, { childList: true, subtree: true });
+  const pictureAt = target => {
+    if (!(target instanceof Element) || target.closest(".pv")) return null;
+    if (target instanceof HTMLImageElement) return { img: target, href: hrefForPicture(target), trigger: triggerForPicture(target) };
+    const a = target.closest("a[href]");
+    if (a) {
+      const own = a.querySelector("img");
+      if (own) return { img: own, href: a.href, trigger: a };
+      const tn = a.closest(".tn");
+      const base = tn?.querySelector(":scope > img") || tn?.querySelector("img");
+      if (base) return { img: base, href: a.href, trigger: a };
+    }
+    const cell = target.closest(".iccell, .mk-ic");
+    const img = cell?.querySelector("img");
+    return img ? { img, href: hrefForPicture(img), trigger: img } : null;
+  };
+  let picLoadAbort = null;
+  const updatePictureButtons = () => {
+    const cur = currentPicture();
+    if (!cur) return;
+    const activePrev = document.activeElement === pvButtons.prev;
+    const activeNext = document.activeElement === pvButtons.next;
+    pvButtons.prev.disabled = cur.index === 0;
+    pvButtons.next.disabled = cur.index === cur.items.length - 1;
+    pvButtons.full.setAttribute("aria-pressed", String(picture.phase === PIC.FULL));
+    if (activePrev && pvButtons.prev.disabled) {
+      (pvButtons.next.disabled ? pvButtons.full : pvButtons.next).focus({ preventScroll: true });
+    } else if (activeNext && pvButtons.next.disabled) {
+      (pvButtons.prev.disabled ? pvButtons.full : pvButtons.prev).focus({ preventScroll: true });
+    }
+  };
+  const fittedPictureWidth = () => {
+    const cs = getComputedStyle(pvStage);
+    const maxW = Math.max(1, pvStage.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight));
+    const maxH = Math.max(1, pvStage.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom));
+    const nw = pvImg.naturalWidth || 0, nh = pvImg.naturalHeight || 0;
+    if (!nw || !nh) return Math.min(maxW, pvImg.getBoundingClientRect().width || maxW);
+    return Math.min(nw, maxW, maxH * nw / nh);
+  };
+  const sizeFullPicture = fitWidth => {
+    const cur = currentPicture();
+    const fitted = fitWidth ?? cur?.fitWidth ?? fittedPictureWidth();
+    if (cur) cur.fitWidth = fitted;
+    const ratio = devicePixelRatio || 1;
+    const width = Math.max((pvImg.naturalWidth || 0) / ratio, fitted * 2);
+    if (width > 0) pvImg.style.width = width + "px";
+  };
+  const showPicture = () => {
+    const cur = currentPicture();
+    if (!cur) return;
+    const item = cur.items[cur.index];
+    cur.path = picPathOf(item);
+    cur.href = hrefForPicture(item);
+    cur.name = (item.getAttribute("alt") || "").trim() || picFileName(cur.path);
+    cur.fitWidth = null;
+    picture.attempt += 1;
+    const attempt = picture.attempt;
+    picLoadAbort?.abort();
+    picLoadAbort = new AbortController();
+    pvImg.addEventListener("load", () => {
+      if (picture.phase === PIC.CLOSED || picture.attempt !== attempt || currentPicture()?.path !== cur.path) return;
+      if (picture.phase === PIC.FULL) sizeFullPicture(fittedPictureWidth());
+    }, { signal: picLoadAbort.signal });
+    pvImg.style.width = "";
+    pvImg.alt = cur.name;
+    pvImg.removeAttribute("src");
+    pvImg.src = item.getAttribute("src");
+    pvName.textContent = cur.name;
+    pvCount.textContent = (cur.index + 1) + " of " + cur.items.length;
+    picDialog.classList.toggle("full", picture.phase === PIC.FULL);
+    pvStage.scrollTo(0, 0);
+    if (picture.phase === PIC.FULL && pvImg.naturalWidth) sizeFullPicture(fittedPictureWidth());
+    updatePictureButtons();
+  };
+  const openPicture = (found, push) => {
+    const img = found.img ?? found;
+    let items = rowPictures(img);
+    if (!items.includes(img)) items = [img];
+    const index = items.indexOf(img);
+    if (index < 0) return false;
+    const session = {
+      items,
+      index,
+      origin: found.trigger ?? triggerForPicture(img),
+      href: found.href ?? hrefForPicture(img),
+      path: picPathOf(img),
+      pushed: false,
+    };
+    if (picture.phase === PIC.CLOSED) {
+      const moved = movePicture(picture, PIC.FITTED);
+      if (!moved) return false;
+      picture = moved;
+      picture.fitted = session;
+    } else {
+      const phase = picture.phase;
+      const moved = movePicture(picture, phase);
+      if (!moved) return false;
+      picture = moved;
+      if (phase === PIC.FULL) picture.full = session;
+      else picture.fitted = session;
+    }
+    showPicture();
+    if (!picDialog.open) {
+      document.documentElement.classList.toggle("pvgutter", innerWidth - document.documentElement.clientWidth > 0);
+      document.documentElement.classList.add("pvlock");
+      picDialog.showModal();
+    }
+    if (push) {
+      session.pushed = pushPictureHash(session.path);
+    } else if (history.state?.picture) {
+      session.pushed = true;
+    } else {
+      rebasePictureLink(session.path);
+      session.pushed = true;
+    }
+    pvButtons.close.focus({ preventScroll: true });
+    return true;
+  };
+  const closePicture = navigate => {
+    const cur = currentPicture();
+    if (!cur) return;
+    const origin = cur.origin;
+    const pushed = cur.pushed;
+    const moved = movePicture(picture, PIC.CLOSED);
+    if (!moved) return;
+    picture = moved;
+    picLoadAbort?.abort();
+    pvImg.removeAttribute("src");
+    if (picDialog.open) picDialog.close();
+    document.documentElement.classList.remove("pvlock", "pvgutter");
+    const path = cur.path;
+    setTimeout(() => {
+      let back = origin?.isConnected && origin.checkVisibility() ? origin : null;
+      if (!back && path) {
+        const img = [...document.querySelectorAll("img")].find(x => !x.closest(".pv") && picPathOf(x) === path && visiblePicture(x));
+        if (img) back = triggerForPicture(img);
+      }
+      if (back?.isConnected && back.checkVisibility()) back.focus({ preventScroll: true });
+    }, 0);
+    if (!navigate) return;
+    if (pushed) history.back();
+    else {
+      const state = { ...(history.state || {}) };
+      delete state.picture;
+      history.replaceState(state, "", hashWithPicture(null));
+    }
+  };
+  const moveInPicture = delta => {
+    const cur = currentPicture();
+    if (!cur) return;
+    const next = cur.index + delta;
+    if (next < 0 || next >= cur.items.length) return;
+    cur.index = next;
+    showPicture();
+    replacePictureHash(cur.path);
+    updatePictureButtons();
+  };
+  const keepClickedPoint = (point, before) => {
+    const fx = before.width ? (point.x - before.left) / before.width : .5;
+    const fy = before.height ? (point.y - before.top) / before.height : .5;
+    const after = pvImg.getBoundingClientRect();
+    pvStage.scrollLeft += (after.left + fx * after.width) - point.x;
+    pvStage.scrollTop += (after.top + fy * after.height) - point.y;
+  };
+  const toggleFullPicture = ev => {
+    if (!currentPicture()) return;
+    const rect = pvImg.getBoundingClientRect();
+    const onPicture = ev && ev.clientX >= rect.left && ev.clientX <= rect.right && ev.clientY >= rect.top && ev.clientY <= rect.bottom;
+    const point = onPicture ? { x: ev.clientX, y: ev.clientY } : { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    if (picture.phase === PIC.FITTED) {
+      const before = pvImg.getBoundingClientRect();
+      const moved = movePicture(picture, PIC.FULL);
+      if (!moved) return;
+      picture = moved;
+      picDialog.classList.add("full");
+      sizeFullPicture(before.width);
+      updatePictureButtons();
+      keepClickedPoint(point, before);
+    } else if (picture.phase === PIC.FULL) {
+      const moved = movePicture(picture, PIC.FITTED);
+      if (!moved) return;
+      picture = moved;
+      pvImg.style.width = "";
+      picDialog.classList.remove("full");
+      updatePictureButtons();
+      pvStage.scrollTo(0, 0);
+    }
+  };
+  document.addEventListener("click", e => {
+    if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+    const found = pictureAt(e.target);
+    if (!found || !visiblePicture(found.img)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    openPicture(found, true);
+  });
+  document.addEventListener("keydown", e => {
+    if (picture.phase !== PIC.CLOSED || !(e.key === "Enter" || e.key === " ")) return;
+    if (!(e.target instanceof HTMLImageElement) || e.target.closest(".pv") || !visiblePicture(e.target)) return;
+    e.preventDefault();
+    openPicture({ img: e.target, href: hrefForPicture(e.target), trigger: triggerForPicture(e.target) }, true);
+  });
+  picDialog.addEventListener("cancel", e => {
+    e.preventDefault();
+    closePicture(true);
+  });
+  picDialog.addEventListener("close", () => {
+    if (picture.phase !== PIC.CLOSED) closePicture(true);
+  });
+  picDialog.addEventListener("click", e => {
+    const act = e.target.closest("[data-pv]")?.dataset.pv;
+    if (act === "prev") moveInPicture(-1);
+    else if (act === "next") moveInPicture(1);
+    else if (act === "full") toggleFullPicture(e);
+    else if (act === "open") { const cur = currentPicture(); if (cur) window.open(cur.href, "_blank", "noopener"); }
+    else if (act === "close") closePicture(true);
+  });
+  pvImg.addEventListener("click", e => toggleFullPicture(e));
+  picDialog.addEventListener("keydown", e => {
+    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    if (e.key === "ArrowLeft") { e.preventDefault(); moveInPicture(-1); }
+    else if (e.key === "ArrowRight") { e.preventDefault(); moveInPicture(1); }
+  });
+  let picTouch = null;
+  pvStage.addEventListener("touchstart", e => {
+    if (e.touches.length > 1) {
+      picTouch = null;
+      return;
+    }
+    const t = e.changedTouches[0];
+    picTouch = { id: t.identifier, x: t.clientX, y: t.clientY };
+  }, { passive: true });
+  pvStage.addEventListener("touchend", e => {
+    if (!picTouch || picture.phase !== PIC.FITTED) return;
+    const t = [...e.changedTouches].find(x => x.identifier === picTouch.id);
+    if (!t) return;
+    const dx = t.clientX - picTouch.x, dy = t.clientY - picTouch.y;
+    picTouch = null;
+    if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.2) moveInPicture(dx < 0 ? 1 : -1);
+  }, { passive: true });
+  pvStage.addEventListener("touchcancel", () => { picTouch = null; }, { passive: true });
+  let pictureLinkTries = 0, pictureLinkLast = null, pictureLinkTimer = 0, pictureLinkDefer = 0;
+  const syncPictureLink = () => {
+    clearTimeout(pictureLinkTimer);
+    const path = pictureLinkPath();
+    if (path !== pictureLinkLast) { pictureLinkLast = path; pictureLinkTries = 0; }
+    if (!path) {
+      if (picture.phase !== PIC.CLOSED) closePicture(false);
+      return;
+    }
+    const cur = currentPicture();
+    const currentImg = cur?.items?.[cur.index] ?? null;
+    const img = currentImg && cur.path === path && picPathOf(currentImg) === path && visiblePicture(currentImg)
+      ? currentImg
+      : pictureByPath(path);
+    if (img) {
+      pictureLinkTries = 0;
+      let items = rowPictures(img);
+      if (!items.includes(img)) items = [img];
+      const sameRow = cur?.path === path && cur.items.length === items.length && cur.items.every((x, i) => x === items[i]);
+      if (cur?.path !== path || !sameRow || !history.state?.picture) {
+        openPicture({ img, href: hrefForPicture(img) }, false);
+      }
+      return;
+    }
+    if (pictureLinkTries++ < 12) pictureLinkTimer = setTimeout(syncPictureLink, 50);
+    else if (picture.phase !== PIC.CLOSED) closePicture(false);
   };
   let scrollWrite = 0;
   addEventListener("scroll", () => {
@@ -7953,7 +8412,7 @@ const DESIGN_SCRIPT: &str = r##"
     e.preventDefault();
     const y = scrollY; if (jump(raw, true)) writeHash(raw, true, y);
   });
-  const fromHash = () => {
+  const fromHash = (deferPictures = false) => {
     keepTarget = null;
     const h = location.hash.slice(1);
     let target = null;
@@ -7964,13 +8423,17 @@ const DESIGN_SCRIPT: &str = r##"
     const y = typeof history.state?.y === "number" ? history.state.y : null;
     if (target && y == null && jump(target, true)) writeHash(target, false);
     else if (y != null) { markSelfScroll(); scrollTo(0, y); }
+    if (deferPictures) {
+      clearTimeout(pictureLinkDefer);
+      pictureLinkDefer = setTimeout(syncPictureLink, 0);
+    } else syncPictureLink();
   };
   document.querySelector(".fb").addEventListener("change", () => {
     apply();
     writeHash(null, false);
   });
   let t; addEventListener("error", e => { clearTimeout(t); t = setTimeout(() => { apply(); keepTo(); }, 50); }, true);
-  addEventListener("hashchange", fromHash);
+  addEventListener("hashchange", () => fromHash(true));
   fromHash();
 })();
 "##;
@@ -7981,12 +8444,13 @@ const DESIGN_CSS_BASE: &str = r##"
 input[type=radio]{position:absolute;opacity:0}.fb{position:sticky;top:0;z-index:5;background:var(--bg);display:grid;gap:8px;margin:30px 0 0;padding:12px 0;border-bottom:1px solid var(--hair)}@media (max-width:700px){.fb{position:static}}
 .fb .f{display:flex;flex-wrap:wrap;gap:6px;align-items:center}.fb .f>span{width:100px;font-size:12px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}.fb label{padding:6px 14px;border-radius:10px;font-weight:600;font-size:13px;color:var(--muted);cursor:pointer;border:1px solid var(--hair)}.fb label:has(:checked){background:var(--ink);color:var(--bg);border-color:var(--ink)}.fb label:has(:focus-visible){outline:2px solid var(--accent)}
 .pane{display:none}body:has([name=part][value=landing]:checked) .pl,body:has([name=part][value=mobile]:checked) .pm,body:has([name=part][value=web]:checked) .pw,body:has([name=part][value=desktop]:checked) .pd,body:has([name=part][value=store]:checked) .pa,body:has([name=part][value=reference]:checked) .pr,body:has([name=part][value=icons]:checked) .pi,body:has([name=part][value=system]:checked) .ps{display:block}.wrap [hidden]{display:none!important}h2.g,h3.rs,h4.sub,.row,[data-key]{scroll-margin-top:calc(var(--barh,152px) + 8px)}
-.nav{display:flex;flex-wrap:wrap;gap:6px 16px;margin:14px 0 4px;font-size:13px;font-weight:600}.nav a{color:var(--accent);text-decoration:none}h2.g{font-size:22px;margin:40px 0 4px;padding-top:8px;border-top:1px solid var(--hair)}.grp{display:flex;flex-wrap:wrap;gap:28px 24px;align-items:flex-start;margin-top:16px}.grp .row{margin:0;max-width:100%}.row{margin-top:22px}.row h3{font-size:14px;margin:0;line-height:1.3}.row p{margin:4px 0 0;color:var(--muted);font-size:12px;line-height:1.4;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}.grp .row>:is(h3,p){width:0;min-width:100%}
+.nav{display:flex;flex-wrap:wrap;gap:6px 16px;margin:14px 0 4px;font-size:13px;font-weight:600}.nav a{color:var(--accent);text-decoration:none}h2.g{font-size:22px;margin:40px 0 4px;padding-top:8px;border-top:1px solid var(--hair)}.grp{display:flex;flex-wrap:wrap;gap:28px 24px;align-items:flex-start;margin-top:16px}.flowgrp{column-gap:56px}.grp .row{margin:0;max-width:100%}.row{margin-top:22px}.row h3{font-size:14px;margin:0;line-height:1.3}.row p{margin:4px 0 0;color:var(--muted);font-size:12px;line-height:1.4;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}.grp .row>:is(h3,p){width:0;min-width:100%}
 .fs{display:flex;gap:16px;flex-wrap:wrap;margin-top:12px;align-items:flex-start}figure{margin:0;position:relative}[data-k]{position:relative}.fl{display:none;unicode-bidi:isolate;position:absolute;z-index:4;top:5px;left:5px;padding:2px 6px;border-radius:6px;background:var(--ink);color:var(--bg);font:700 10px/1.2 system-ui,sans-serif;letter-spacing:.04em}.en-fallback>.fl{display:block}.old,h3 .tag{display:inline-block;margin-left:6px;padding:1px 5px;border:1px solid var(--hair);border-radius:5px;background:var(--surface);color:var(--muted);font-size:9px;font-weight:700;line-height:1.3;vertical-align:1px}
 .b .tn{position:relative;width:calc(390px*var(--s));height:calc(844px*var(--s));overflow:hidden;border-radius:14px;border:1px solid var(--hair);background:#fff}.tn img{display:block;max-width:none;position:relative}.tn:has(> img) .nc{visibility:hidden}.tn .nc{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:10px;font-size:12px;color:var(--muted);background:var(--surface)}.b .tn img{transform:scale(var(--s));transform-origin:0 0}.b .tn a{position:absolute;inset:0}.tn a.cap{position:absolute;inset:0;z-index:1;background:#fff}.tn a.cap img{width:100%;height:100%;object-fit:cover;object-position:top;transform:none;margin:0;left:0}.tn a.cap.fit img{object-fit:contain;background:var(--surface)}figure.c:not(:has(a.cap)) figcaption b::after{content:" · board"}.b .tn:hover{outline:2px solid var(--accent)}
 .tl{margin-top:4px;font-size:11px;line-height:1.4;color:var(--muted);max-width:min(448px,42vw)}.b .tl{max-width:calc(390px*var(--s))}h3.rs{font-size:17px;margin:26px 0 0}h4.sub,.row h4{font-size:13px;margin:16px 0 0;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}.pr .s.n .sh{width:150px;max-height:325px}.pr .s.w .sh{width:340px;max-height:260px}.pr .s.w figcaption{max-width:340px}.lv .tn{position:relative;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.lv,.lv .tn{max-width:100%}.lv .tn img[width]{width:100%;height:auto}.lv .tn a{position:absolute;inset:0}.lv figcaption a{color:var(--accent)}figcaption{margin-top:6px;font-size:12px;color:var(--muted);max-width:calc(390px*var(--s))}.xref{margin:4px 0 0;color:var(--muted);font-size:12px;line-height:1.4;overflow-wrap:anywhere}.row>p.xref{display:block;-webkit-line-clamp:unset;overflow:visible}.xref a{color:var(--accent);text-decoration:none}
 .s .sh{border-radius:12px;border:1px solid var(--hair);overflow:hidden;background:#fff}.s.n .sh{width:200px;max-height:440px;overflow-y:auto}.s.w .sh{width:min(560px,100%);max-height:380px;overflow-y:auto}.s img{display:block;width:100%}.s figcaption{max-width:min(560px,100%)}.s.n figcaption{max-width:200px}.s .xref{max-width:min(560px,100%)}.s.n .xref{max-width:200px}.s span{color:var(--muted)}
-bdi{unicode-bidi:isolate}.note{color:var(--muted)}.asf{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px;margin-top:8px}.asf img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc{display:grid;grid-template-columns:61fr 39fr;gap:12px;align-items:start;margin-top:12px}.asc img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc figcaption{max-width:none}@media (max-width:900px){.asc{grid-template-columns:1fr}.asf{grid-template-columns:repeat(3,minmax(0,1fr))}}.prow{width:100%}.prow .fs{flex-wrap:nowrap;align-items:center;overflow-x:auto;padding:2px 2px 8px}.prow .fs>*{flex:none}.pair.w .sh{width:min(440px,40vw);max-width:100%;max-height:280px}.pair.n .sh{width:180px;max-height:390px}.sh.none{display:flex;align-items:center;justify-content:center;height:180px;color:var(--muted);font-size:13px;background:var(--surface)}.arr{font-size:22px;color:var(--muted)}.icstrip{border-radius:10px;border:1px solid var(--hair);padding:10px 12px;margin-top:8px}.icg-l{background:#fff;color:#26272b}.icg-d{background:#14161a;color:#e6e7ea}.icsn{font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;opacity:.65;margin-bottom:8px}.icsr{display:flex;gap:14px;align-items:flex-end;overflow-x:auto;padding-bottom:4px}.iccell{display:flex;flex-direction:column;gap:4px;flex:none;align-items:center}.iccell img{display:block;object-fit:contain}.iccap{font-size:11px;opacity:.75}.sysgrid{display:flex;flex-wrap:wrap;gap:16px;margin-top:8px}.sysgrid .syscrow{margin-top:0;flex:1 1 300px;max-width:700px;min-width:min(280px,100%)}.syscols{display:flex;gap:10px;margin-top:8px;flex-wrap:wrap}.syscell{flex:1 1 120px;max-width:320px;border:1px solid var(--hair);border-radius:10px;padding:10px;display:flex;flex-direction:column;gap:6px}.sysl{font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}.swatch{height:44px;border-radius:7px;border:1px solid var(--hair)}.sysv{font-size:12px;color:var(--muted)}.sysc{font-size:11px;color:var(--muted)}.sysample{margin-top:8px;overflow-wrap:anywhere}.wb .tn{position:relative;width:min(448px,42vw);max-width:100%;aspect-ratio:1280/800;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.wb .tn img{transform:scale(.35);transform-origin:0 0}.wb .tn a{position:absolute;inset:0}.wb .tn img.ph{position:absolute;left:50%;margin-left:-195px;transform:scale(.33);transform-origin:50% 0}@media (max-width:900px){.prow .fs{flex-wrap:wrap}}
+bdi{unicode-bidi:isolate}.note{color:var(--muted)}.asf{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px;margin-top:8px}.asf7{grid-template-columns:repeat(7,minmax(0,1fr))}.asf8{grid-template-columns:repeat(8,minmax(0,1fr))}.asw{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:8px}.asf img,.asw img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc{display:grid;grid-template-columns:61fr 39fr;gap:12px;align-items:start;margin-top:12px}.asc img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc figcaption{max-width:none}@media (max-width:900px){.asc{grid-template-columns:1fr}.asf,.asf7,.asf8{grid-template-columns:repeat(3,minmax(0,1fr))}.asw{grid-template-columns:1fr}}.prow{width:100%}.flowrow{width:auto;min-width:0}.prow .fs{flex-wrap:nowrap;align-items:center;overflow-x:auto;padding:2px 2px 8px}.prow .fs>*{flex:none}.pair.w .sh{width:min(440px,40vw);max-width:100%;max-height:280px}.pair.n .sh{width:180px;max-height:390px}.sh.none{display:flex;align-items:center;justify-content:center;height:180px;color:var(--muted);font-size:13px;background:var(--surface)}.arr{font-size:22px;color:var(--muted)}.icstrip{border-radius:10px;border:1px solid var(--hair);padding:10px 12px;margin-top:8px}.icg-l{background:#fff;color:#26272b}.icg-d{background:#14161a;color:#e6e7ea}.icsn{font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;opacity:.65;margin-bottom:8px}.icsr{display:flex;gap:14px;align-items:flex-end;overflow-x:auto;padding-bottom:4px}.iccell{display:flex;flex-direction:column;gap:4px;flex:none;align-items:center}.iccell img{display:block;object-fit:contain}.iccap{font-size:11px;opacity:.75}.sysgrid{display:flex;flex-wrap:wrap;gap:16px;margin-top:8px}.sysgrid .syscrow{margin-top:0;flex:1 1 300px;max-width:700px;min-width:min(280px,100%)}.syscols{display:flex;gap:10px;margin-top:8px;flex-wrap:wrap}.syscell{flex:1 1 120px;max-width:320px;border:1px solid var(--hair);border-radius:10px;padding:10px;display:flex;flex-direction:column;gap:6px}.sysl{font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}.swatch{height:44px;border-radius:7px;border:1px solid var(--hair)}.sysv{font-size:12px;color:var(--muted)}.sysc{font-size:11px;color:var(--muted)}.sysample{margin-top:8px;overflow-wrap:anywhere}.wb .tn{position:relative;width:min(448px,42vw);max-width:100%;aspect-ratio:1280/800;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.wb .tn img{transform:scale(.35);transform-origin:0 0}.wb .tn a{position:absolute;inset:0}.wb .tn img.ph{position:absolute;left:50%;margin-left:-195px;transform:scale(.33);transform-origin:50% 0}@media (max-width:900px){.prow .fs{flex-wrap:wrap}.flowrow{width:100%}}
+html.pvlock{overflow:hidden}html.pvlock.pvgutter{scrollbar-gutter:stable}dialog.pv{position:fixed;inset:0;width:100%;height:100vh;max-width:none;max-height:none;margin:0;padding:0;border:0;background:var(--bg);color:var(--ink);display:grid;grid-template-rows:auto 1fr;overflow:hidden}dialog.pv:not([open]){display:none}dialog.pv::backdrop{background:rgba(0,0,0,.58)}.pvbar{display:flex;gap:12px;align-items:center;justify-content:space-between;padding:10px 14px;border-bottom:1px solid var(--hair);background:var(--surface)}.pvmeta{display:flex;gap:10px;align-items:baseline;min-width:0}.pvname{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.pvcount{color:var(--muted);font-size:12px;white-space:nowrap}.pvbtns{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}.pvbtns button{font:600 13px/1 system-ui,sans-serif;color:var(--ink);background:var(--bg);border:1px solid var(--hair);border-radius:8px;padding:8px 10px;cursor:pointer}.pvbtns button:disabled{opacity:.42;cursor:default}.pvbtns button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.pvstage{min-height:0;display:flex;overflow:auto;padding:16px}.pvstage img{flex:none;margin:auto;max-width:100%;max-height:100%;object-fit:contain;cursor:zoom-in;background:var(--surface)}dialog.pv.full .pvstage img{max-width:none;max-height:none;cursor:zoom-out}.pane img{cursor:zoom-in}.pane a img{cursor:pointer}#cmpd img{cursor:zoom-in}#cmpd a img{cursor:pointer}@media (max-width:700px){.pvbar{align-items:flex-start;padding:8px}.pvbtns{gap:6px}.pvbtns button{padding:7px 8px;font-size:12px}.pvstage{padding:8px}}
 details.c>summary{list-style:none;cursor:pointer;display:flex;align-items:baseline;gap:8px}details.c>summary::-webkit-details-marker{display:none}details.c>summary::before{content:"";width:7px;height:7px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:translateY(-2px) rotate(-45deg);transition:transform .15s;flex:none;align-self:center}details.c[open]>summary::before{transform:translateY(-3px) rotate(45deg)}details.c>summary>*{margin-bottom:0}details.c>summary>h3,details.c>summary>h4.sub{margin:0}details.c.l2{margin-top:22px}details.c.l3{margin-top:14px}details.c.l1>summary{border-top:1px solid var(--hair);margin-top:40px;padding-top:8px}details.c.l1>summary>h2.g{border-top:0;margin:0;padding:0}.xa{display:flex;gap:8px;margin:14px 0 0}.xa button{font:600 12px/1 system-ui,sans-serif;color:var(--muted);background:var(--surface);border:1px solid var(--hair);border-radius:8px;padding:7px 10px;cursor:pointer}.jumped{outline:2px solid var(--accent);outline-offset:3px;animation:jumpmark 1.8s ease-out}@keyframes jumpmark{0%,70%{outline-color:var(--accent)}100%{outline-color:transparent}}@media (prefers-reduced-motion:reduce){details.c>summary::before{transition:none}.jumped{animation:none}}
 "##;
 
@@ -10175,6 +10639,111 @@ parts:
     }
 
     #[test]
+    fn store_frame_size_groups_keep_order_split_compare_and_unknown_goes_last() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        png_file(&root.join("frames/en/01-wide.png"), 100, 200);
+        png_file(&root.join("frames/en/02-narrow.png"), 90, 200);
+        png_file(&root.join("frames/en/03-wide.png"), 100, 200);
+        write(&root.join("frames/en/04-unreadable.jpg"), "not a jpeg");
+        let spec: Spec = serde_norway::from_str(
+            r#"
+app:
+  name: Demo
+market:
+  countries: [US]
+  locales: [en]
+parts:
+  store:
+    frames: frames/{locale}/*
+competitors:
+  - name: Rival
+    app_store_id: ''
+"#,
+        )
+        .unwrap();
+        let d = design_book_with_cache(&spec, root, &BuildCache::new());
+        let at = |x: &str| d.find(x).unwrap_or_else(|| panic!("missing {x}"));
+        let wide_head = at("Phone frames · 100×200");
+        let first = at("01-wide.png");
+        let second_wide = at("03-wide.png");
+        let narrow_head = at("Phone frames · 90×200");
+        let narrow = at("02-narrow.png");
+        let unread = at("04-unreadable.jpg");
+        assert!(
+            wide_head < first && first < second_wide,
+            "first size keeps its files in list order"
+        );
+        assert!(
+            second_wide < narrow_head && narrow_head < narrow,
+            "groups follow their first file"
+        );
+        assert!(narrow < unread, "unreadable files form the last group");
+        assert_eq!(d.matches("Phone frames · 100×200").count(), 1);
+        assert_eq!(d.matches("Phone frames · 90×200").count(), 1);
+        assert!(
+            d.contains("<h4 class=\"sub\">Phone frames</h4>"),
+            "the unreadable group has no size"
+        );
+        let wide_btn = at("data-cmp=\"store-en-100x200\"");
+        let narrow_btn = at("data-cmp=\"store-en-90x200\"");
+        let unread_btn = at("data-cmp=\"store-en-unknown-size\"");
+        assert!(
+            wide_head < wide_btn && wide_btn < first,
+            "the first size's compare button stands with its group"
+        );
+        assert!(
+            narrow_head < narrow_btn && narrow_btn < narrow,
+            "the second size's compare button stands with its group"
+        );
+        assert!(
+            unread_btn > narrow && unread_btn < unread,
+            "the unreadable group's compare button stands with its group"
+        );
+        assert!(!d.contains("data-cmp=\"store-en\""));
+
+        let marker = "<script type=\"application/json\" id=\"cmp-data\">";
+        let start = d.find(marker).expect("missing cmp-data") + marker.len();
+        let end = d[start..].find("</script>").expect("unterminated cmp-data");
+        let v: serde_json::Value = serde_json::from_str(&d[start..start + end]).unwrap();
+        let sets = v["sets"].as_array().unwrap();
+        let find_set = |id: &str| {
+            sets.iter()
+                .find(|x| x["id"].as_str() == Some(id))
+                .unwrap_or_else(|| panic!("missing panel set {id}: {sets:?}"))
+        };
+        assert_eq!(
+            find_set("store-en-100x200")["label"],
+            serde_json::json!("Store · English · 100×200")
+        );
+        assert_eq!(
+            find_set("store-en-100x200")["alias"],
+            serde_json::json!("store-en")
+        );
+        assert!(find_set("store-en-90x200")["alias"].is_null());
+        assert_eq!(
+            find_set("store-en-90x200")["label"],
+            serde_json::json!("Store · English · 90×200")
+        );
+        assert_eq!(
+            find_set("store-en-unknown-size")["label"],
+            serde_json::json!("Store · English")
+        );
+        assert_eq!(
+            find_set("store-en-100x200")["frames"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(store_grid_class(7, false), "asf asf7");
+        assert_eq!(store_grid_class(8, false), "asf asf8");
+        assert_eq!(store_grid_class(9, false), "asf asf8");
+        assert_eq!(store_grid_class(2, false), "asf");
+        assert_eq!(store_grid_class(2, true), "asw");
+    }
+
+    #[test]
     fn flat_store_globs_scan_subfolders_only_for_phone_frames() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -11521,7 +12090,10 @@ parts:
         );
         assert!(!html.contains("#000000"), "comments are not parsed");
         assert!(!html.contains("#111111"), "strings are not parsed");
-        assert!(!html.contains("gutter"), "non-hex values are left out");
+        assert!(
+            !html.contains("<h3>gutter</h3>"),
+            "non-hex values are left out"
+        );
         let line = "parts.system.tokens: 1 values skipped, no hex colour";
         assert!(html.contains(line), "the count line shows");
         assert!(
@@ -11813,6 +12385,15 @@ parts:
                 ],
                 n,
             ),
+            // the same colour-scheme query inside itself is not a contradiction
+            (
+                &[
+                    "@media (prefers-color-scheme: dark)",
+                    "@media (prefers-color-scheme: dark)",
+                    ":root",
+                ],
+                d,
+            ),
         ];
         for (chain, want) in cases {
             let owned: Vec<String> = chain.iter().map(|x| x.to_string()).collect();
@@ -11860,6 +12441,29 @@ parts:
         assert!(
             !html.contains("Contrast with background"),
             "no contrast is computed for a missing dark side"
+        );
+    }
+
+    #[test]
+    fn system_background_exact_case_wins_for_contrast() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(
+            &root.join("b.css"),
+            ":root{--Background:#000000;--background:#ffffff;--ink:#111111}\n",
+        );
+        let spec: Spec =
+            serde_norway::from_str("app:\n  name: Demo\nparts:\n  system:\n    tokens: b.css\n")
+                .unwrap();
+        let report = build_report(&spec, root);
+        let html = fs::read_to_string(report.out.join("design.html")).unwrap();
+        assert!(
+            html.contains("Contrast with background 18.8:1"),
+            "the exact lowercase background is white, so ink gets 18.8:1"
+        );
+        assert!(
+            !html.contains("Contrast with background 1.1:1"),
+            "the capitalised black token must not win first"
         );
     }
 

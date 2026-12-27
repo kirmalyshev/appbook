@@ -158,6 +158,21 @@ parts:
         boards: boards/*/paywall.html
       - section: Home
         boards: boards/home*.html
+    flows:
+      - section: Onboarding
+        heading: First run
+        title: Onboarding to the paywall
+        note: The whole first run, from the welcome screen to the paywall.
+        boards: [boards/onboarding-1-welcome.html, boards/onboarding-2-goal.html, boards/onboarding-3-plan.html, boards/en/paywall.html]
+      - section: Onboarding
+        heading: First run
+        title: Welcome to goal
+        note: A short setup fragment that carries the first welcome message into the plate goal before the plan is built.
+        boards: [boards/onboarding-1-welcome.html, boards/onboarding-2-goal.html]
+      - section: Onboarding
+        heading: First run
+        title: Plan to paywall
+        boards: [boards/onboarding-3-plan.html, boards/en/paywall.html]
   web:
     map: web-map.json
     base: .
