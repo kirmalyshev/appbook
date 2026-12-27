@@ -756,7 +756,7 @@ fn freshness_marks_stale_board_captures_and_uses_the_shared_threshold() {
     let report = build_report(&spec, root);
     let html = fs::read_to_string(report.out.join("design.html")).unwrap();
     assert_eq!(report.older_than_board, 4);
-    assert_eq!(html.matches("Older than its board").count(), 5);
+    assert_eq!(html.matches("Older than its board").count(), 6);
 
     let home = figure_with_key(&html, "boards/home");
     assert!(home.contains("Older than its board"), "{home}");
@@ -1705,9 +1705,9 @@ fn design_non_english_locale_uses_variant_and_marks_fallback() {
         "paywall",
     );
     assert_matches(
-        &find("boards/onboarding-1-welcome"),
+        &find("boards/home"),
         &json!({ "locale": "en", "hidden": false, "fallback": true }),
-        "onboarding-1-welcome",
+        "home",
     );
     let url = br
         .eval(&page, "location.href")
@@ -3815,7 +3815,20 @@ fn short_flow_rows_share_lines_level_pictures_and_wide_flows_scroll_inside() {
     let short_list = "boards: [boards/onboarding-1-welcome.html, boards/onboarding-2-goal.html, boards/onboarding-3-plan.html, boards/en/paywall.html]";
     let wide_list = "boards: [boards/onboarding-1-welcome.html, boards/onboarding-2-goal.html, boards/onboarding-3-plan.html, boards/en/paywall.html, boards/onboarding-1-welcome.html, boards/onboarding-2-goal.html, boards/en/paywall.html]";
     assert!(text.contains(short_list), "demo flow list changed");
-    fs::write(&yaml_path, text.replace(short_list, wide_list)).unwrap();
+    let text = text.replace(short_list, wide_list);
+    let welcome_list = "boards: [boards/onboarding-1-welcome.html, boards/onboarding-2-goal.html]";
+    let german_list =
+        "boards: [boards/de/onboarding-1-welcome.html, boards/de/onboarding-2-goal.html]";
+    assert!(text.contains(welcome_list), "demo short flow list changed");
+    fs::create_dir_all(root.join("boards/de")).unwrap();
+    for name in ["onboarding-1-welcome.html", "onboarding-2-goal.html"] {
+        fs::copy(
+            root.join("boards").join(name),
+            root.join("boards/de").join(name),
+        )
+        .unwrap();
+    }
+    fs::write(&yaml_path, text.replace(welcome_list, german_list)).unwrap();
     let s = load(&yaml_path);
     build(&s, root);
 
@@ -3824,6 +3837,8 @@ fn short_flow_rows_share_lines_level_pictures_and_wide_flows_scroll_inside() {
         "file://{}#part=mobile",
         root.join("book/design.html").display()
     ));
+    br.pick(&page, "loc", "all");
+    sleep(Duration::from_millis(100));
     let facts_js = r##"(() => {
       const rows = [...document.querySelectorAll(".pm .flowrow")].map(row => {
         const r = row.getBoundingClientRect();
@@ -3897,13 +3912,10 @@ fn short_flow_rows_share_lines_level_pictures_and_wide_flows_scroll_inside() {
         }
     }
 
-    // A hidden flex item leaves no empty slot: the surviving short row takes its place.
+    // A row hidden by the locale filter leaves no empty slot: the surviving short row takes its place.
     br.set_viewport(&page, 1440, 844, false);
     let before = br.eval(&page, facts_js);
-    br.eval(
-        &page,
-        r#"document.querySelectorAll(".pm .flowrow")[1].hidden = true; window.dispatchEvent(new Event("resize")); true"#,
-    );
+    br.pick(&page, "loc", "en");
     sleep(Duration::from_millis(100));
     let after = br.eval(&page, facts_js);
     let before_a = &before["rows"][1];
