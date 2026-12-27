@@ -5507,9 +5507,11 @@ fn landing_site_rows(
                             } else {
                                 String::new()
                             };
-                            let open = captured
-                                .then(|| format!(" · <a href=\"{r}\" target=\"_blank\">open</a>"))
-                                .unwrap_or_default();
+                            let open = if captured {
+                                format!(" · <a href=\"{r}\" target=\"_blank\">open</a>")
+                            } else {
+                                String::new()
+                            };
                             let name = e(&row.title);
                             let key = format!("{}#{}", logical, w);
                             fig(
@@ -5604,10 +5606,11 @@ fn landing_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, landing: &Ma
                     )
                 })
                 .join("");
-            let live = g
-                .live
-                .then_some(" <span class=\"tag\">Live</span>")
-                .unwrap_or_default();
+            let live = if g.live {
+                " <span class=\"tag\">Live</span>"
+            } else {
+                ""
+            };
             format!("<div class=\"row prow\"><h3>{}{live}</h3><div class=\"fs\">{fs}</div></div>", e(&g.title))
         })
         .join("");
