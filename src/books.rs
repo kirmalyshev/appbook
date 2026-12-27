@@ -5640,7 +5640,11 @@ fn landing_site_rows(
 
 /// Width and height of a png, jpg, webp or ico from its header. Unreadable files and other formats give nothing.
 fn raster_size(path: &Path) -> Option<(u32, u32)> {
-    let bytes = std::fs::read(path).ok()?;
+    let mut bytes = vec![0u8; 65536];
+    let read = std::fs::File::open(path)
+        .and_then(|mut f| std::io::Read::read(&mut f, &mut bytes))
+        .ok()?;
+    bytes.truncate(read);
     let ext = path.extension().and_then(|x| x.to_str())?.to_lowercase();
     match ext.as_str() {
         "png" => {
@@ -5705,100 +5709,213 @@ fn raster_size(path: &Path) -> Option<(u32, u32)> {
             }
         }
         "ico" => {
-            if bytes.len() >= 8 {
-                let w = if bytes[6] == 0 { 256 } else { bytes[6] as u32 };
-                let h = if bytes[7] == 0 { 256 } else { bytes[7] as u32 };
-                Some((w, h))
-            } else {
-                None
+            if bytes.len() < 6 {
+                return None;
             }
+            let count = u16::from_le_bytes(bytes[4..6].try_into().ok()?) as usize;
+            let mut largest: Option<(u32, u32)> = None;
+            for i in 0..count {
+                let at = 6 + i * 16;
+                if at + 2 > bytes.len() {
+                    break;
+                }
+                let w = if bytes[at] == 0 {
+                    256
+                } else {
+                    bytes[at] as u32
+                };
+                let h = if bytes[at + 1] == 0 {
+                    256
+                } else {
+                    bytes[at + 1] as u32
+                };
+                if largest.is_none_or(|(lw, lh)| w * h > lw * lh) {
+                    largest = Some((w, h));
+                }
+            }
+            largest
         }
         _ => None,
     }
 }
 
-/// A sizes list from yaml, or the fallback when absent or empty.
-fn sizes_list(v: Option<&Value>, fallback: &[u32]) -> Vec<u32> {
-    v.and_then(Value::as_sequence)
-        .map(|xs| {
-            xs.iter()
-                .filter_map(Value::as_u64)
-                .map(|x| x as u32)
-                .collect::<Vec<_>>()
-        })
-        .filter(|xs| !xs.is_empty())
-        .unwrap_or_else(|| fallback.to_vec())
+/// A sizes list from yaml, or the fallback when absent or empty. Entries that are no
+/// whole number from 1 to 1024 are left out and named in the returned problem lines.
+fn sizes_list(v: Option<&Value>, fallback: &[u32], field: &str) -> (Vec<u32>, Vec<String>) {
+    let mut problems = Vec::new();
+    let sizes = match v {
+        Some(Value::Sequence(xs)) => {
+            let mut sizes = Vec::new();
+            for x in xs {
+                match x.as_u64() {
+                    Some(n) if (1..=1024).contains(&n) => sizes.push(n as u32),
+                    _ => problems.push(format!(
+                        "{field}: not a whole size from 1 to 1024: {}",
+                        value_string(x)
+                    )),
+                }
+            }
+            sizes
+        }
+        Some(x) => {
+            problems.push(format!("{field}: not a list of sizes: {}", value_string(x)));
+            Vec::new()
+        }
+        None => Vec::new(),
+    };
+    let sizes = if sizes.is_empty() {
+        fallback.to_vec()
+    } else {
+        sizes
+    };
+    (sizes, problems)
 }
 
-/// The Icons part: one row per file, the icon at each size on a light and a dark ground.
+/// The Icons part: one row per file, the icon at each size on a light strip and a dark strip.
 fn icons_part(ctx: &BuildCache, dir: &Path, out: &Path, icons: &Mapping) -> String {
-    let part_sizes = sizes_list(icons.get(yaml_key("sizes")), &[16, 24, 32, 60, 120]);
+    let (part_sizes, part_problems) = sizes_list(
+        icons.get(yaml_key("sizes")),
+        &[16, 24, 32, 60, 120],
+        "parts.icons.sizes",
+    );
+    ctx.note_site_problems(&part_problems);
     let mut html = String::new();
+    for line in &part_problems {
+        html.push_str(&format!("<p class=\"note\">{}</p>", e(line)));
+    }
     let sets = icons
         .get(yaml_key("sets"))
         .and_then(Value::as_sequence)
         .cloned()
         .unwrap_or_default();
+    if sets.is_empty() {
+        let line = "parts.icons.sets: no sets".to_string();
+        ctx.note_site_problems(&[line.clone()]);
+        html.push_str(&format!("<p class=\"note\">{}</p>", e(line)));
+        return html;
+    }
+    struct Set {
+        title: String,
+        slug: String,
+        note: Option<String>,
+        sizes: Vec<u32>,
+        problems: Vec<String>,
+        files: Vec<PathBuf>,
+    }
+    let mut parsed = Vec::new();
     for (si, set) in sets.iter().enumerate() {
         let m = obj(Some(set));
         let title = m
             .and_then(|m| opt_string(m.get(yaml_key("title"))))
             .unwrap_or_else(|| format!("Set {}", si + 1));
-        html.push_str(&format!("<h2 class=\"g\">{}</h2>", e(&title)));
-        if let Some(note) = m.and_then(|m| opt_string(m.get(yaml_key("note")))) {
+        let mut problems = Vec::new();
+        let entries: Vec<String> = match m.and_then(|m| m.get(yaml_key("files"))) {
+            Some(Value::Sequence(xs)) => xs.iter().filter_map(|x| opt_string(Some(x))).collect(),
+            Some(Value::String(s)) => vec![s.clone()],
+            _ => Vec::new(),
+        };
+        let mut files: Vec<PathBuf> = Vec::new();
+        for entry in &entries {
+            let matched: Vec<PathBuf> = ctx
+                .scan_files(dir, Some(&Value::String(entry.clone())), true)
+                .into_iter()
+                .filter(|f| {
+                    matches!(
+                        f.extension()
+                            .and_then(|x| x.to_str())
+                            .map(|x| x.to_lowercase())
+                            .as_deref(),
+                        Some("svg" | "png" | "jpg" | "jpeg" | "webp" | "ico")
+                    )
+                })
+                .collect();
+            if matched.is_empty() {
+                problems.push(format!("parts.icons.sets.files: no match: {entry}"));
+            }
+            for f in matched {
+                if !files.contains(&f) {
+                    files.push(f);
+                }
+            }
+        }
+        if entries.is_empty() {
+            problems.push(format!("parts.icons.sets: no files in \"{title}\""));
+        }
+        let (sizes, size_problems) = sizes_list(
+            m.and_then(|m| m.get(yaml_key("sizes"))),
+            &part_sizes,
+            "parts.icons.sets.sizes",
+        );
+        problems.extend(size_problems);
+        ctx.note_site_problems(&problems);
+        parsed.push(Set {
+            slug: file_slug(&title),
+            title,
+            note: m.and_then(|m| opt_string(m.get(yaml_key("note")))),
+            sizes,
+            problems,
+            files,
+        });
+    }
+    html.push_str(&format!(
+        "<div class=\"nav\">{}</div>",
+        parsed
+            .iter()
+            .map(|set| format!("<a href=\"#ic-{}\">{}</a>", e(&set.slug), e(&set.title)))
+            .join("")
+    ));
+    for set in &parsed {
+        html.push_str(&format!(
+            "<h2 class=\"g\" id=\"ic-{}\">{}</h2>",
+            e(&set.slug),
+            e(&set.title)
+        ));
+        if let Some(note) = &set.note {
             html.push_str(&format!("<p class=\"note\">{}</p>", e(note)));
         }
-        let sizes = sizes_list(m.and_then(|m| m.get(yaml_key("sizes"))), &part_sizes);
-        let files = ctx
-            .scan_files(dir, m.and_then(|m| m.get(yaml_key("files"))), true)
-            .into_iter()
-            .filter(|f| {
-                matches!(
-                    f.extension()
-                        .and_then(|x| x.to_str())
-                        .map(|x| x.to_lowercase())
-                        .as_deref(),
-                    Some("svg" | "png" | "jpg" | "jpeg" | "webp" | "ico")
-                )
-            })
-            .collect::<Vec<_>>();
-        if files.is_empty() {
-            html.push_str(&format!(
-                "<p class=\"note\">parts.icons.sets: no files in \"{}\".</p>",
-                e(&title)
-            ));
-            continue;
+        for line in &set.problems {
+            html.push_str(&format!("<p class=\"note\">{}</p>", e(line)));
         }
-        for (fi, f) in files.iter().enumerate() {
+        for f in &set.files {
             let name = f.file_name().and_then(|x| x.to_str()).unwrap_or("");
             let ext = f
                 .extension()
                 .and_then(|x| x.to_str())
                 .map(|x| x.to_lowercase())
                 .unwrap_or_default();
-            let raster = if ext == "svg" {
+            let pixels = if ext == "svg" {
                 None
             } else {
                 Some(raster_size(f))
             };
             let src = e(ctx.rel_media(out, f));
-            let mut cells = String::new();
-            for size in &sizes {
-                let mark = match raster {
-                    Some(Some((w, h))) if w < *size || h < *size => {
-                        format!(" · Smaller than {size} px")
-                    }
-                    _ => String::new(),
-                };
-                for (cls, ground) in [("icg-l", "light"), ("icg-d", "dark")] {
+            let key = f
+                .strip_prefix(dir)
+                .unwrap_or(f)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let mut strips = String::new();
+            for (cls, ground) in [("icg-l", "Light"), ("icg-d", "Dark")] {
+                let mut cells = String::new();
+                for size in &set.sizes {
+                    let mark = match pixels {
+                        Some(Some((w, h))) if w < *size && h < *size => {
+                            format!(" · Smaller than {size} px")
+                        }
+                        _ => String::new(),
+                    };
                     cells.push_str(&format!(
-                        "<div class=\"iccell\"><div class=\"icg {cls}\"><img src=\"{src}\" alt=\"{}\" style=\"width:{size}px;height:{size}px\"></div><div class=\"iccap\">{size} px · {ground}{mark}</div></div>",
+                        "<div class=\"iccell\"><img src=\"{src}\" alt=\"{}\" style=\"width:{size}px;height:{size}px\"><div class=\"iccap\">{size} px{mark}</div></div>",
                         e(name)
                     ));
                 }
+                strips.push_str(&format!(
+                    "<div class=\"icstrip {cls}\"><div class=\"icsn\">{ground}</div><div class=\"icsr\">{cells}</div></div>"
+                ));
             }
             html.push_str(&format!(
-                "<div class=\"row icrow\" data-l=\"*\" data-k=\"icon\" data-kinds=\"live board store ref\" data-key=\"icon-{si}-{fi}\"><h3>{}</h3><div class=\"fs\">{cells}</div></div>",
+                "<div class=\"row icrow\" data-l=\"*\" data-k=\"icon\" data-kinds=\"live board store ref\" data-key=\"icon-{}\"><h3>{}</h3>{strips}</div>",
+                e(&key),
                 e(name)
             ));
         }
@@ -6961,7 +7078,7 @@ input[type=radio]{position:absolute;opacity:0}.fb{position:sticky;top:0;z-index:
 .b .tn{position:relative;width:calc(390px*var(--s));height:calc(844px*var(--s));overflow:hidden;border-radius:14px;border:1px solid var(--hair);background:#fff}.tn img{display:block;max-width:none;position:relative}.tn:has(> img) .nc{visibility:hidden}.tn .nc{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:10px;font-size:12px;color:var(--muted);background:var(--surface)}.b .tn img{transform:scale(var(--s));transform-origin:0 0}.b .tn a{position:absolute;inset:0}.tn a.cap{position:absolute;inset:0;z-index:1;background:#fff}.tn a.cap img{width:100%;height:100%;object-fit:cover;object-position:top;transform:none;margin:0;left:0}.tn a.cap.fit img{object-fit:contain;background:var(--surface)}figure.c:not(:has(a.cap)) figcaption b::after{content:" · board"}.b .tn:hover{outline:2px solid var(--accent)}
 .tl{margin-top:4px;font-size:11px;line-height:1.4;color:var(--muted);max-width:min(448px,42vw)}.b .tl{max-width:calc(390px*var(--s))}h3.rs{font-size:17px;margin:26px 0 0}h4.sub,.row h4{font-size:13px;margin:16px 0 0;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}.pr .s.n .sh{width:150px;max-height:325px}.pr .s.w .sh{width:340px;max-height:260px}.pr .s.w figcaption{max-width:340px}.lv .tn{position:relative;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.lv,.lv .tn{max-width:100%}.lv .tn img[width]{width:100%;height:auto}.lv .tn a{position:absolute;inset:0}.lv figcaption a{color:var(--accent)}figcaption{margin-top:6px;font-size:12px;color:var(--muted);max-width:calc(390px*var(--s))}.xref{margin:4px 0 0;color:var(--muted);font-size:12px;line-height:1.4;overflow-wrap:anywhere}.row>p.xref{display:block;-webkit-line-clamp:unset;overflow:visible}.xref a{color:var(--accent);text-decoration:none}
 .s .sh{border-radius:12px;border:1px solid var(--hair);overflow:hidden;background:#fff}.s.n .sh{width:200px;max-height:440px;overflow-y:auto}.s.w .sh{width:min(560px,100%);max-height:380px;overflow-y:auto}.s img{display:block;width:100%}.s figcaption{max-width:min(560px,100%)}.s.n figcaption{max-width:200px}.s .xref{max-width:min(560px,100%)}.s.n .xref{max-width:200px}.s span{color:var(--muted)}
-bdi{unicode-bidi:isolate}.note{color:var(--muted)}.asf{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px;margin-top:8px}.asf img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc{display:grid;grid-template-columns:61fr 39fr;gap:12px;align-items:start;margin-top:12px}.asc img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc figcaption{max-width:none}@media (max-width:900px){.asc{grid-template-columns:1fr}.asf{grid-template-columns:repeat(3,minmax(0,1fr))}}.prow{width:100%}.prow .fs{flex-wrap:nowrap;align-items:center;overflow-x:auto;padding:2px 2px 8px}.prow .fs>*{flex:none}.pair.w .sh{width:min(440px,40vw);max-width:100%;max-height:280px}.pair.n .sh{width:180px;max-height:390px}.sh.none{display:flex;align-items:center;justify-content:center;height:180px;color:var(--muted);font-size:13px;background:var(--surface)}.arr{font-size:22px;color:var(--muted)}.icrow .fs{display:flex;flex-wrap:wrap;gap:14px;align-items:flex-end;margin-top:8px}.iccell{display:flex;flex-direction:column;gap:4px}.icg{display:flex;align-items:center;justify-content:center;padding:10px;border-radius:10px;border:1px solid var(--hair)}.icg-l{background:#fff}.icg-d{background:#14161a}.icg img{display:block;object-fit:contain}.iccap{font-size:11px;color:var(--muted)}.wb .tn{position:relative;width:min(448px,42vw);max-width:100%;aspect-ratio:1280/800;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.wb .tn img{transform:scale(.35);transform-origin:0 0}.wb .tn a{position:absolute;inset:0}.wb .tn img.ph{position:absolute;left:50%;margin-left:-195px;transform:scale(.33);transform-origin:50% 0}@media (max-width:900px){.prow .fs{flex-wrap:wrap}}
+bdi{unicode-bidi:isolate}.note{color:var(--muted)}.asf{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px;margin-top:8px}.asf img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc{display:grid;grid-template-columns:61fr 39fr;gap:12px;align-items:start;margin-top:12px}.asc img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc figcaption{max-width:none}@media (max-width:900px){.asc{grid-template-columns:1fr}.asf{grid-template-columns:repeat(3,minmax(0,1fr))}}.prow{width:100%}.prow .fs{flex-wrap:nowrap;align-items:center;overflow-x:auto;padding:2px 2px 8px}.prow .fs>*{flex:none}.pair.w .sh{width:min(440px,40vw);max-width:100%;max-height:280px}.pair.n .sh{width:180px;max-height:390px}.sh.none{display:flex;align-items:center;justify-content:center;height:180px;color:var(--muted);font-size:13px;background:var(--surface)}.arr{font-size:22px;color:var(--muted)}.icstrip{border-radius:10px;border:1px solid var(--hair);padding:10px 12px;margin-top:8px}.icg-l{background:#fff;color:#26272b}.icg-d{background:#14161a;color:#e6e7ea}.icsn{font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;opacity:.65;margin-bottom:8px}.icsr{display:flex;gap:14px;align-items:flex-end;overflow-x:auto;padding-bottom:4px}.iccell{display:flex;flex-direction:column;gap:4px;flex:none;align-items:center}.iccell img{display:block;object-fit:contain}.iccap{font-size:11px;opacity:.75}.wb .tn{position:relative;width:min(448px,42vw);max-width:100%;aspect-ratio:1280/800;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.wb .tn img{transform:scale(.35);transform-origin:0 0}.wb .tn a{position:absolute;inset:0}.wb .tn img.ph{position:absolute;left:50%;margin-left:-195px;transform:scale(.33);transform-origin:50% 0}@media (max-width:900px){.prow .fs{flex-wrap:wrap}}
 details.c>summary{list-style:none;cursor:pointer;display:flex;align-items:baseline;gap:8px}details.c>summary::-webkit-details-marker{display:none}details.c>summary::before{content:"";width:7px;height:7px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:translateY(-2px) rotate(-45deg);transition:transform .15s;flex:none;align-self:center}details.c[open]>summary::before{transform:translateY(-3px) rotate(45deg)}details.c>summary>*{margin-bottom:0}details.c>summary>h3,details.c>summary>h4.sub{margin:0}details.c.l2{margin-top:22px}details.c.l3{margin-top:14px}details.c.l1>summary{border-top:1px solid var(--hair);margin-top:40px;padding-top:8px}details.c.l1>summary>h2.g{border-top:0;margin:0;padding:0}.xa{display:flex;gap:8px;margin:14px 0 0}.xa button{font:600 12px/1 system-ui,sans-serif;color:var(--muted);background:var(--surface);border:1px solid var(--hair);border-radius:8px;padding:7px 10px;cursor:pointer}.jumped{outline:2px solid var(--accent);outline-offset:3px;animation:jumpmark 1.8s ease-out}@keyframes jumpmark{0%,70%{outline-color:var(--accent)}100%{outline-color:transparent}}@media (prefers-reduced-motion:reduce){details.c>summary::before{transition:none}.jumped{animation:none}}
 "##;
 
@@ -9897,7 +10014,7 @@ parts:
     }
 
     #[test]
-    fn icons_rows_show_each_size_on_a_light_and_a_dark_ground() {
+    fn icons_rows_show_each_size_on_a_light_and_a_dark_strip() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         png_file(&root.join("icons/app.png"), 128, 128);
@@ -9906,26 +10023,38 @@ parts:
             "    sizes: [16, 60]\n    sets:\n      - title: App icon\n        files: icons/*.png\n",
         );
         assert!(html.contains("<h3>app.png</h3>"), "the row names the file");
+        assert!(
+            html.contains("<div class=\"icsn\">Light</div>")
+                && html.contains("<div class=\"icsn\">Dark</div>"),
+            "each strip is named once"
+        );
+        assert_eq!(
+            html.matches("<div class=\"icsn\">Light</div>").count(),
+            1,
+            "one light strip per row"
+        );
         for size in [16, 60] {
-            for ground in ["light", "dark"] {
-                assert!(
-                    html.contains(&format!("{size} px · {ground}")),
-                    "missing {size} {ground} cell"
-                );
-            }
+            assert!(
+                html.contains(&format!("{size} px")),
+                "the size is under the icon"
+            );
             assert!(
                 html.contains(&format!("width:{size}px;height:{size}px")),
                 "the css size is the real size"
             );
         }
-        assert!(html.contains(".icg-l{background:#fff}"), "light ground css");
+        assert!(html.contains(".icg-l{background:#fff"), "light ground css");
         assert!(
-            html.contains(".icg-d{background:#14161a}"),
+            html.contains(".icg-d{background:#14161a"),
             "dark ground css"
         );
         assert!(html.contains("object-fit:contain"), "no scaling, no crop");
         assert!(
-            html.matches("<img src=\"../icons/app.png\"").count() >= 4,
+            html.contains("overflow-x:auto"),
+            "wide sizes scroll inside their strip"
+        );
+        assert!(
+            html.matches("<img src=\"../icons/app.png\"").count() == 4,
             "icons go through img and are never inlined"
         );
         assert!(!html.contains("<svg"), "no inlined svg");
@@ -9933,10 +10062,10 @@ parts:
             !html.contains("Smaller than"),
             "a 128 px raster is big enough at 60 px"
         );
-        let row = html
-            .find("data-key=\"icon-0-0\"")
-            .expect("rows carry a jump key");
-        let around = &html[row - 120..row];
+        let key = html
+            .find("data-key=\"icon-icons/app.png\"")
+            .expect("the row key comes from the file path");
+        let around = &html[key - 120..key];
         assert!(
             around.contains("data-l=\"*\""),
             "icons belong to no language"
@@ -9948,36 +10077,64 @@ parts:
     }
 
     #[test]
-    fn icons_smaller_raster_is_marked_but_svg_never_is() {
+    fn icons_sets_have_ids_and_the_part_a_section_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        png_file(&root.join("icons/app.png"), 32, 32);
+        let html = design_with_icons(
+            root,
+            "    sets:\n      - title: App icon\n        files: icons/app.png\n      - title: Tab bar\n        files: icons/app.png\n",
+        );
+        assert!(
+            html.contains("<h2 class=\"g\" id=\"ic-app-icon\">App icon</h2>"),
+            "the set has an id"
+        );
+        assert!(
+            html.contains("<a href=\"#ic-app-icon\">App icon</a>"),
+            "the section list links it"
+        );
+        assert!(
+            html.contains("<a href=\"#ic-tab-bar\">Tab bar</a>"),
+            "the second set is linked"
+        );
+    }
+
+    #[test]
+    fn icons_smaller_raster_is_marked_only_when_both_sides_are_smaller() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         png_file(&root.join("icons/small.png"), 16, 16);
+        png_file(&root.join("icons/wide.png"), 100, 30);
         write(&root.join("icons/vector.svg"), "<svg xmlns=\"x\"></svg>");
         write(&root.join("icons/broken.png"), "not a png at all");
         let html = design_with_icons(
             root,
             "    sizes: [60]\n    sets:\n      - title: T\n        files: icons/*\n",
         );
+        let row = |name: &str| {
+            let at = html
+                .find(&format!("<h3>{name}</h3>"))
+                .unwrap_or_else(|| panic!("{name} row"));
+            let end = html[at + 1..]
+                .find("<div class=\"row icrow\"")
+                .map(|x| at + 1 + x)
+                .unwrap_or(html.len());
+            &html[at..end]
+        };
         assert!(
-            html.contains("60 px · light · Smaller than 60 px"),
-            "the 16 px png shown at 60 px is marked"
+            row("small.png").contains("60 px · Smaller than 60 px"),
+            "16x16 at 60 px is marked"
         );
-        let svg_row = html.find("<h3>vector.svg</h3>").unwrap();
-        let svg_end = html[svg_row..]
-            .find("</div></div>")
-            .map(|x| svg_row + x)
-            .unwrap_or(html.len());
         assert!(
-            !html[svg_row..svg_end].contains("Smaller than"),
+            !row("wide.png").contains("Smaller than"),
+            "100x30 at 60 px is not enlarged: the larger side decides"
+        );
+        assert!(
+            !row("vector.svg").contains("Smaller than"),
             "svg is never marked"
         );
-        let broken_row = html.find("<h3>broken.png</h3>").unwrap();
-        let broken_end = html[broken_row..]
-            .find("</div></div>")
-            .map(|x| broken_row + x)
-            .unwrap_or(html.len());
         assert!(
-            !html[broken_row..broken_end].contains("Smaller than"),
+            !row("broken.png").contains("Smaller than"),
             "an unreadable file shows without the mark"
         );
     }
@@ -9991,31 +10148,61 @@ parts:
             root,
             "    sizes: [16, 120]\n    sets:\n      - title: Small\n        sizes: [29]\n        files: icons/*.png\n",
         );
-        assert!(html.contains("29 px · light"), "the set sizes win");
+        assert!(html.contains("29 px"), "the set sizes win");
         assert!(
-            !html.contains("16 px · light"),
+            !html.contains("16 px"),
             "part sizes do not apply to the set"
         );
         assert!(
-            !html.contains("120 px · light"),
+            !html.contains("120 px"),
             "part sizes do not apply to the set"
         );
     }
 
     #[test]
-    fn icons_set_without_files_names_the_yaml_field() {
+    fn icons_unmatched_entries_empty_sets_and_bad_sizes_are_named() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let html = design_with_icons(
-            root,
-            "    sets:\n      - title: Nothing here\n        files: icons/none-*.png\n",
-        );
+        png_file(&root.join("icons/app.png"), 32, 32);
+        let spec: Spec = serde_norway::from_str(
+            "app:\n  name: Demo\nparts:\n  icons:\n    sizes: [16, 0, 30.5]\n    sets:\n      - title: Mixed\n        files: [icons/app.png, icons/none-*.png]\n      - title: Empty\n        files: []\n",
+        )
+        .unwrap();
+        let report = build_report(&spec, root);
+        let html = fs::read_to_string(report.out.join("design.html")).unwrap();
+        for want in [
+            "parts.icons.sets.files: no match: icons/none-*.png",
+            "parts.icons.sets: no files in \"Empty\"",
+            "parts.icons.sizes: not a whole size from 1 to 1024: 0",
+            "parts.icons.sizes: not a whole size from 1 to 1024: 30.5",
+        ] {
+            assert!(
+                html.contains(&want.replace('"', "&#34;")),
+                "the book names: {want}"
+            );
+            assert!(
+                report.problems.iter().any(|x| x == want),
+                "the build problems carry: {want} — got {:?}",
+                report.problems
+            );
+        }
+        assert!(html.contains("16 px"), "valid sizes still apply");
         assert!(
-            html.contains("parts.icons.sets: no files in"),
-            "the empty set names the yaml field: {}",
-            &html[html.find("Nothing here").unwrap_or(0)
-                ..html.len().min(html.find("Nothing here").unwrap_or(0) + 400)]
+            html.contains("<h3>app.png</h3>"),
+            "matching entries still render"
         );
+        let bare: Spec =
+            serde_norway::from_str("app:\n  name: Demo\nparts:\n  icons: {}\n").unwrap();
+        let report = build_report(&bare, root);
+        let html = fs::read_to_string(report.out.join("design.html")).unwrap();
+        assert!(
+            html.contains("parts.icons.sets: no sets"),
+            "icons: {{}} gives one line"
+        );
+        assert!(report
+            .problems
+            .iter()
+            .any(|x| x == "parts.icons.sets: no sets"));
     }
 
     #[test]
@@ -10078,6 +10265,17 @@ parts:
             raster_size(&root.join("z.ico")),
             Some((256, 256)),
             "zero means 256"
+        );
+        let mut multi = vec![0u8, 0, 1, 0, 2, 0];
+        multi.extend_from_slice(&[16, 16]);
+        multi.extend_from_slice(&[0u8; 14]);
+        multi.extend_from_slice(&[48, 48]);
+        multi.extend_from_slice(&[0u8; 14]);
+        fs::write(root.join("multi.ico"), &multi).unwrap();
+        assert_eq!(
+            raster_size(&root.join("multi.ico")),
+            Some((48, 48)),
+            "the largest entry of the directory counts"
         );
         assert_eq!(raster_size(&root.join("missing.png")), None);
     }
