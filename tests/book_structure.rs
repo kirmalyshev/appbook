@@ -4285,13 +4285,13 @@ fn large_picture_view_links_filters_and_modified_clicks() {
     );
 
     let cmp_page = br.page(&format!(
-        "file://{}#part=compare&cmp=us-plate-hero",
+        "file://{}#part=compare&cmp=us-plate-hero&view=header",
         book.display()
     ));
     let compared = br.eval(
         &cmp_page,
         r##"(() => {
-          const a = document.querySelector('#cmpd .mk-shots a');
+          const a = document.querySelector('#cmpd .card-media');
           a.click();
           const d = document.querySelector('dialog.pv');
           return { open: !!d?.open, count: d?.querySelector('.pvcount').textContent ?? '', views: new URLSearchParams(location.hash.slice(1)).getAll('view') };
@@ -4307,7 +4307,7 @@ fn large_picture_view_links_filters_and_modified_clicks() {
     );
     assert_eq!(
         compared["views"][0],
-        json!("frames"),
+        json!("header"),
         "a compare card view survives beside the picture path: {compared}"
     );
     assert_eq!(
