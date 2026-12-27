@@ -190,7 +190,7 @@ parts:
     tokens: boards/board.css
     colours:
       - {name: Accent, light: "#1E6B3C", dark: "#4CA975", note: The Mealmark green, for actions and the plate ring}
-      - {name: Text muted, light: "#6A6F76", dark: "#A4A8AD"}
+      - {name: muted, note: Secondary text, values come from the token file}
     type:
       - {name: Title, family: Montserrat, size: 30, weight: 700, line: 1.15, sample: "Snap a plate"}
       - {name: Body, family: "Montserrat, system-ui, sans-serif", size: 16, weight: 500, line: 1.4, sample: "Lunch, logged in one tap"}
