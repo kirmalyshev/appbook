@@ -3911,6 +3911,12 @@ fn short_flow_rows_share_lines_level_pictures_and_wide_flows_scroll_inside() {
                     || short_b["right"].as_f64().unwrap() <= short_a["left"].as_f64().unwrap(),
                 "short rows stand beside each other at {width}: {f}"
             );
+            let flow_gap =
+                (short_b["left"].as_f64().unwrap() - short_a["right"].as_f64().unwrap()).abs();
+            assert!(
+                flow_gap >= 55.0,
+                "two flows on one line read as separate rows at {width}: {f}"
+            );
         } else {
             assert!(
                 rows[0]["top"].as_f64().unwrap() < rows[1]["top"].as_f64().unwrap()
@@ -3980,9 +3986,18 @@ fn store_frame_size_groups_keep_one_row_per_size_inside_the_window() {
           minWidth: Math.min(...items.map(x => x.w)),
         };
       });
+      const featureImg = en.querySelector(".asw img");
+      const featureGrid = featureImg?.closest(".asw");
+      const featureRect = featureImg?.getBoundingClientRect();
       return {
         heads: [...en.querySelectorAll("h4.sub")].map(h => h.textContent),
         cmp: [...en.querySelectorAll("button.cmpb")].map(b => b.dataset.cmp),
+        cmpPlaces: [...en.querySelectorAll(".cmp-act")].map(x => x.previousElementSibling?.textContent.trim() ?? ""),
+        feature: featureImg ? {
+          w: featureRect.width,
+          cls: featureGrid?.className ?? "",
+          cols: featureGrid ? getComputedStyle(featureGrid).gridTemplateColumns.split(" ").filter(Boolean).length : 0,
+        } : null,
         grids,
         overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
       };
@@ -4011,6 +4026,33 @@ fn store_frame_size_groups_keep_one_row_per_size_inside_the_window() {
             f["cmp"],
             json!(["store-en-180x390", "store-en-430x932"]),
             "one compare set per size at {width}"
+        );
+        assert_eq!(
+            f["cmpPlaces"],
+            json!(["Phone frames · 180×390", "Phone frames · 430×932"]),
+            "each compare button stands with its own size group at {width}"
+        );
+        let feature = &f["feature"];
+        assert_eq!(
+            feature["cls"],
+            json!("asw"),
+            "wide store grid at {width}: {f}"
+        );
+        assert_eq!(
+            feature["cols"],
+            json!(if width > 900 { 3 } else { 1 }),
+            "wide store grid columns at {width}: {f}"
+        );
+        let min_feature_width = if width == 1440 {
+            350.0
+        } else if width == 1000 {
+            250.0
+        } else {
+            300.0
+        };
+        assert!(
+            feature["w"].as_f64().unwrap_or(0.0) > min_feature_width,
+            "the feature graphic keeps a wide picture width at {width}: {f}"
         );
         assert!(
             f["overflow"].as_i64().unwrap_or(1) <= 0,
@@ -4053,6 +4095,35 @@ fn store_frame_size_groups_keep_one_row_per_size_inside_the_window() {
             );
         }
     }
+
+    let old_link = br.page(&format!(
+        "file://{}#part=store&cmp=store-en",
+        root.join("book/design.html").display()
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut opened = json!(null);
+    loop {
+        opened = br.eval(
+            &old_link,
+            r##"({
+              hidden: document.getElementById("cmpd")?.hidden,
+              sets: [...document.querySelectorAll("#cmpd .cw[data-set]")].map(c => c.dataset.set),
+            })"##,
+        );
+        if opened["hidden"] == json!(false) && !opened["sets"].as_array().unwrap().is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the old store compare link did not open within 5s: {opened}"
+        );
+        sleep(Duration::from_millis(30));
+    }
+    assert_eq!(
+        opened["sets"],
+        json!(["store-en-180x390"]),
+        "the old compare id opens the first size group"
+    );
 }
 
 #[test]

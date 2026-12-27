@@ -167,7 +167,7 @@ parts:
       - section: Onboarding
         heading: First run
         title: Welcome to goal
-        note: A short setup fragment, with a longer note so neighbouring rows prove their pictures still start level.
+        note: A short setup fragment that carries the first welcome message into the plate goal before the plan is built.
         boards: [boards/onboarding-1-welcome.html, boards/onboarding-2-goal.html]
       - section: Onboarding
         heading: First run

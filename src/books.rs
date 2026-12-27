@@ -5350,7 +5350,7 @@ fn board_rows(
                             )
                         })
                         .join("");
-                    format!("{}<div class=\"grp\">{rows_html}</div>", if heading.is_empty() { String::new() } else { format!("<h3 class=\"rs\">{}</h3>", e(heading)) })
+                    format!("{}<div class=\"grp flowgrp\">{rows_html}</div>", if heading.is_empty() { String::new() } else { format!("<h3 class=\"rs\">{}</h3>", e(heading)) })
                 })
                 .join("");
             let missing = format!(
@@ -7428,7 +7428,10 @@ fn store_size_id(size: Option<(u32, u32)>) -> String {
         .unwrap_or_else(|| "unknown-size".into())
 }
 
-fn store_grid_class(count: usize) -> &'static str {
+fn store_grid_class(count: usize, wide: bool) -> &'static str {
+    if wide {
+        return "asw";
+    }
     match count {
         7 => "asf asf7",
         8.. => "asf asf8",
@@ -7489,11 +7492,11 @@ fn store_part(
         };
         let name = format!("{plain_name}{suffix}");
         let frame_groups = store_size_groups(&frames.files_for(li));
+        let mut group_cmp_btns = Vec::new();
         let cmp_btn = if allow_compare && !frame_groups.is_empty() {
             let base_id = format!("store-{}", slug(loc));
             let several = frame_groups.len() > 1;
-            let mut buttons = String::new();
-            for (size, group) in &frame_groups {
+            for (group_index, (size, group)) in frame_groups.iter().enumerate() {
                 let set_id = if several {
                     format!("{}-{}", base_id, store_size_id(*size))
                 } else {
@@ -7517,19 +7520,23 @@ fn store_part(
                 };
                 panel_sets.push(PanelSet {
                     id: set_id.clone(),
-                    alias: None,
+                    alias: (several && group_index == 0).then(|| base_id.clone()),
                     label: label.clone(),
                     cc,
                     ad: false,
                     frames: expand_slices(group.iter().map(|tile| tile.file.clone()).collect(), 1),
                 });
-                buttons.push_str(&format!(
+                group_cmp_btns.push(format!(
                     "<button type=\"button\" class=\"cmpb\" data-cmp=\"{}\" aria-pressed=\"false\" aria-label=\"Compare {}\">+ Compare</button>",
                     e(&set_id),
                     e(&label)
                 ));
             }
-            format!("<div class=\"cmp-act\">{buttons}</div>")
+            if several {
+                String::new()
+            } else {
+                format!("<div class=\"cmp-act\">{}</div>", group_cmp_btns.join(""))
+            }
         } else {
             String::new()
         };
@@ -7596,13 +7603,18 @@ fn store_part(
             }
             let groups = store_size_groups(&mine);
             let several = groups.len() > 1;
-            for (size, group) in groups {
+            for (group_index, (size, group)) in groups.into_iter().enumerate() {
                 let size_note = if several {
                     store_size_note(size)
                 } else {
                     String::new()
                 };
                 secs.push_str(&format!("<h4 class=\"sub\">{heading}{size_note}</h4>"));
+                if kind == "frames" && several {
+                    if let Some(button) = group_cmp_btns.get(group_index) {
+                        secs.push_str(&format!("<div class=\"cmp-act\">{button}</div>"));
+                    }
+                }
                 let tiles_html = if kind == "play" {
                     group
                         .iter()
@@ -7633,9 +7645,10 @@ fn store_part(
                         .map(|tile| store_frame_tile(ctx, out, tile, loc, &plain_name, kind))
                         .join("")
                 };
+                let wide = size.is_some_and(|(w, h)| w > h);
                 secs.push_str(&format!(
                     "<div class=\"{}\">{tiles_html}</div>",
-                    store_grid_class(group.len())
+                    store_grid_class(group.len(), wide)
                 ));
             }
         }
@@ -8049,12 +8062,12 @@ const DESIGN_CSS_BASE: &str = r##"
 input[type=radio]{position:absolute;opacity:0}.fb{position:sticky;top:0;z-index:5;background:var(--bg);display:grid;gap:8px;margin:30px 0 0;padding:12px 0;border-bottom:1px solid var(--hair)}@media (max-width:700px){.fb{position:static}}
 .fb .f{display:flex;flex-wrap:wrap;gap:6px;align-items:center}.fb .f>span{width:100px;font-size:12px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}.fb label{padding:6px 14px;border-radius:10px;font-weight:600;font-size:13px;color:var(--muted);cursor:pointer;border:1px solid var(--hair)}.fb label:has(:checked){background:var(--ink);color:var(--bg);border-color:var(--ink)}.fb label:has(:focus-visible){outline:2px solid var(--accent)}
 .pane{display:none}body:has([name=part][value=landing]:checked) .pl,body:has([name=part][value=mobile]:checked) .pm,body:has([name=part][value=web]:checked) .pw,body:has([name=part][value=desktop]:checked) .pd,body:has([name=part][value=store]:checked) .pa,body:has([name=part][value=reference]:checked) .pr,body:has([name=part][value=icons]:checked) .pi,body:has([name=part][value=system]:checked) .ps{display:block}.wrap [hidden]{display:none!important}h2.g,h3.rs,h4.sub,.row,[data-key]{scroll-margin-top:calc(var(--barh,152px) + 8px)}
-.nav{display:flex;flex-wrap:wrap;gap:6px 16px;margin:14px 0 4px;font-size:13px;font-weight:600}.nav a{color:var(--accent);text-decoration:none}h2.g{font-size:22px;margin:40px 0 4px;padding-top:8px;border-top:1px solid var(--hair)}.grp{display:flex;flex-wrap:wrap;gap:28px 24px;align-items:flex-start;margin-top:16px}.grp .row{margin:0;max-width:100%}.row{margin-top:22px}.row h3{font-size:14px;margin:0;line-height:1.3}.row p{margin:4px 0 0;color:var(--muted);font-size:12px;line-height:1.4;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}.grp .row>:is(h3,p){width:0;min-width:100%}
+.nav{display:flex;flex-wrap:wrap;gap:6px 16px;margin:14px 0 4px;font-size:13px;font-weight:600}.nav a{color:var(--accent);text-decoration:none}h2.g{font-size:22px;margin:40px 0 4px;padding-top:8px;border-top:1px solid var(--hair)}.grp{display:flex;flex-wrap:wrap;gap:28px 24px;align-items:flex-start;margin-top:16px}.flowgrp{column-gap:56px}.grp .row{margin:0;max-width:100%}.row{margin-top:22px}.row h3{font-size:14px;margin:0;line-height:1.3}.row p{margin:4px 0 0;color:var(--muted);font-size:12px;line-height:1.4;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}.grp .row>:is(h3,p){width:0;min-width:100%}
 .fs{display:flex;gap:16px;flex-wrap:wrap;margin-top:12px;align-items:flex-start}figure{margin:0;position:relative}[data-k]{position:relative}.fl{display:none;unicode-bidi:isolate;position:absolute;z-index:4;top:5px;left:5px;padding:2px 6px;border-radius:6px;background:var(--ink);color:var(--bg);font:700 10px/1.2 system-ui,sans-serif;letter-spacing:.04em}.en-fallback>.fl{display:block}.old,h3 .tag{display:inline-block;margin-left:6px;padding:1px 5px;border:1px solid var(--hair);border-radius:5px;background:var(--surface);color:var(--muted);font-size:9px;font-weight:700;line-height:1.3;vertical-align:1px}
 .b .tn{position:relative;width:calc(390px*var(--s));height:calc(844px*var(--s));overflow:hidden;border-radius:14px;border:1px solid var(--hair);background:#fff}.tn img{display:block;max-width:none;position:relative}.tn:has(> img) .nc{visibility:hidden}.tn .nc{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:10px;font-size:12px;color:var(--muted);background:var(--surface)}.b .tn img{transform:scale(var(--s));transform-origin:0 0}.b .tn a{position:absolute;inset:0}.tn a.cap{position:absolute;inset:0;z-index:1;background:#fff}.tn a.cap img{width:100%;height:100%;object-fit:cover;object-position:top;transform:none;margin:0;left:0}.tn a.cap.fit img{object-fit:contain;background:var(--surface)}figure.c:not(:has(a.cap)) figcaption b::after{content:" · board"}.b .tn:hover{outline:2px solid var(--accent)}
 .tl{margin-top:4px;font-size:11px;line-height:1.4;color:var(--muted);max-width:min(448px,42vw)}.b .tl{max-width:calc(390px*var(--s))}h3.rs{font-size:17px;margin:26px 0 0}h4.sub,.row h4{font-size:13px;margin:16px 0 0;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}.pr .s.n .sh{width:150px;max-height:325px}.pr .s.w .sh{width:340px;max-height:260px}.pr .s.w figcaption{max-width:340px}.lv .tn{position:relative;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.lv,.lv .tn{max-width:100%}.lv .tn img[width]{width:100%;height:auto}.lv .tn a{position:absolute;inset:0}.lv figcaption a{color:var(--accent)}figcaption{margin-top:6px;font-size:12px;color:var(--muted);max-width:calc(390px*var(--s))}.xref{margin:4px 0 0;color:var(--muted);font-size:12px;line-height:1.4;overflow-wrap:anywhere}.row>p.xref{display:block;-webkit-line-clamp:unset;overflow:visible}.xref a{color:var(--accent);text-decoration:none}
 .s .sh{border-radius:12px;border:1px solid var(--hair);overflow:hidden;background:#fff}.s.n .sh{width:200px;max-height:440px;overflow-y:auto}.s.w .sh{width:min(560px,100%);max-height:380px;overflow-y:auto}.s img{display:block;width:100%}.s figcaption{max-width:min(560px,100%)}.s.n figcaption{max-width:200px}.s .xref{max-width:min(560px,100%)}.s.n .xref{max-width:200px}.s span{color:var(--muted)}
-bdi{unicode-bidi:isolate}.note{color:var(--muted)}.asf{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px;margin-top:8px}.asf7{grid-template-columns:repeat(7,minmax(0,1fr))}.asf8{grid-template-columns:repeat(8,minmax(0,1fr))}.asf img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc{display:grid;grid-template-columns:61fr 39fr;gap:12px;align-items:start;margin-top:12px}.asc img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc figcaption{max-width:none}@media (max-width:900px){.asc{grid-template-columns:1fr}.asf,.asf7,.asf8{grid-template-columns:repeat(3,minmax(0,1fr))}}.prow{width:100%}.flowrow{width:auto;min-width:0}.prow .fs{flex-wrap:nowrap;align-items:center;overflow-x:auto;padding:2px 2px 8px}.prow .fs>*{flex:none}.pair.w .sh{width:min(440px,40vw);max-width:100%;max-height:280px}.pair.n .sh{width:180px;max-height:390px}.sh.none{display:flex;align-items:center;justify-content:center;height:180px;color:var(--muted);font-size:13px;background:var(--surface)}.arr{font-size:22px;color:var(--muted)}.icstrip{border-radius:10px;border:1px solid var(--hair);padding:10px 12px;margin-top:8px}.icg-l{background:#fff;color:#26272b}.icg-d{background:#14161a;color:#e6e7ea}.icsn{font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;opacity:.65;margin-bottom:8px}.icsr{display:flex;gap:14px;align-items:flex-end;overflow-x:auto;padding-bottom:4px}.iccell{display:flex;flex-direction:column;gap:4px;flex:none;align-items:center}.iccell img{display:block;object-fit:contain}.iccap{font-size:11px;opacity:.75}.sysgrid{display:flex;flex-wrap:wrap;gap:16px;margin-top:8px}.sysgrid .syscrow{margin-top:0;flex:1 1 300px;max-width:700px;min-width:min(280px,100%)}.syscols{display:flex;gap:10px;margin-top:8px;flex-wrap:wrap}.syscell{flex:1 1 120px;max-width:320px;border:1px solid var(--hair);border-radius:10px;padding:10px;display:flex;flex-direction:column;gap:6px}.sysl{font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}.swatch{height:44px;border-radius:7px;border:1px solid var(--hair)}.sysv{font-size:12px;color:var(--muted)}.sysc{font-size:11px;color:var(--muted)}.sysample{margin-top:8px;overflow-wrap:anywhere}.wb .tn{position:relative;width:min(448px,42vw);max-width:100%;aspect-ratio:1280/800;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.wb .tn img{transform:scale(.35);transform-origin:0 0}.wb .tn a{position:absolute;inset:0}.wb .tn img.ph{position:absolute;left:50%;margin-left:-195px;transform:scale(.33);transform-origin:50% 0}@media (max-width:900px){.prow .fs{flex-wrap:wrap}.flowrow{width:100%}}
+bdi{unicode-bidi:isolate}.note{color:var(--muted)}.asf{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px;margin-top:8px}.asf7{grid-template-columns:repeat(7,minmax(0,1fr))}.asf8{grid-template-columns:repeat(8,minmax(0,1fr))}.asw{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:8px}.asf img,.asw img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc{display:grid;grid-template-columns:61fr 39fr;gap:12px;align-items:start;margin-top:12px}.asc img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc figcaption{max-width:none}@media (max-width:900px){.asc{grid-template-columns:1fr}.asf,.asf7,.asf8{grid-template-columns:repeat(3,minmax(0,1fr))}.asw{grid-template-columns:1fr}}.prow{width:100%}.flowrow{width:auto;min-width:0}.prow .fs{flex-wrap:nowrap;align-items:center;overflow-x:auto;padding:2px 2px 8px}.prow .fs>*{flex:none}.pair.w .sh{width:min(440px,40vw);max-width:100%;max-height:280px}.pair.n .sh{width:180px;max-height:390px}.sh.none{display:flex;align-items:center;justify-content:center;height:180px;color:var(--muted);font-size:13px;background:var(--surface)}.arr{font-size:22px;color:var(--muted)}.icstrip{border-radius:10px;border:1px solid var(--hair);padding:10px 12px;margin-top:8px}.icg-l{background:#fff;color:#26272b}.icg-d{background:#14161a;color:#e6e7ea}.icsn{font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;opacity:.65;margin-bottom:8px}.icsr{display:flex;gap:14px;align-items:flex-end;overflow-x:auto;padding-bottom:4px}.iccell{display:flex;flex-direction:column;gap:4px;flex:none;align-items:center}.iccell img{display:block;object-fit:contain}.iccap{font-size:11px;opacity:.75}.sysgrid{display:flex;flex-wrap:wrap;gap:16px;margin-top:8px}.sysgrid .syscrow{margin-top:0;flex:1 1 300px;max-width:700px;min-width:min(280px,100%)}.syscols{display:flex;gap:10px;margin-top:8px;flex-wrap:wrap}.syscell{flex:1 1 120px;max-width:320px;border:1px solid var(--hair);border-radius:10px;padding:10px;display:flex;flex-direction:column;gap:6px}.sysl{font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}.swatch{height:44px;border-radius:7px;border:1px solid var(--hair)}.sysv{font-size:12px;color:var(--muted)}.sysc{font-size:11px;color:var(--muted)}.sysample{margin-top:8px;overflow-wrap:anywhere}.wb .tn{position:relative;width:min(448px,42vw);max-width:100%;aspect-ratio:1280/800;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.wb .tn img{transform:scale(.35);transform-origin:0 0}.wb .tn a{position:absolute;inset:0}.wb .tn img.ph{position:absolute;left:50%;margin-left:-195px;transform:scale(.33);transform-origin:50% 0}@media (max-width:900px){.prow .fs{flex-wrap:wrap}.flowrow{width:100%}}
 details.c>summary{list-style:none;cursor:pointer;display:flex;align-items:baseline;gap:8px}details.c>summary::-webkit-details-marker{display:none}details.c>summary::before{content:"";width:7px;height:7px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:translateY(-2px) rotate(-45deg);transition:transform .15s;flex:none;align-self:center}details.c[open]>summary::before{transform:translateY(-3px) rotate(45deg)}details.c>summary>*{margin-bottom:0}details.c>summary>h3,details.c>summary>h4.sub{margin:0}details.c.l2{margin-top:22px}details.c.l3{margin-top:14px}details.c.l1>summary{border-top:1px solid var(--hair);margin-top:40px;padding-top:8px}details.c.l1>summary>h2.g{border-top:0;margin:0;padding:0}.xa{display:flex;gap:8px;margin:14px 0 0}.xa button{font:600 12px/1 system-ui,sans-serif;color:var(--muted);background:var(--surface);border:1px solid var(--hair);border-radius:8px;padding:7px 10px;cursor:pointer}.jumped{outline:2px solid var(--accent);outline-offset:3px;animation:jumpmark 1.8s ease-out}@keyframes jumpmark{0%,70%{outline-color:var(--accent)}100%{outline-color:transparent}}@media (prefers-reduced-motion:reduce){details.c>summary::before{transition:none}.jumped{animation:none}}
 "##;
 
@@ -10289,9 +10302,21 @@ competitors:
             d.contains("<h4 class=\"sub\">Phone frames</h4>"),
             "the unreadable group has no size"
         );
-        assert!(d.contains("data-cmp=\"store-en-100x200\""));
-        assert!(d.contains("data-cmp=\"store-en-90x200\""));
-        assert!(d.contains("data-cmp=\"store-en-unknown-size\""));
+        let wide_btn = at("data-cmp=\"store-en-100x200\"");
+        let narrow_btn = at("data-cmp=\"store-en-90x200\"");
+        let unread_btn = at("data-cmp=\"store-en-unknown-size\"");
+        assert!(
+            wide_head < wide_btn && wide_btn < first,
+            "the first size's compare button stands with its group"
+        );
+        assert!(
+            narrow_head < narrow_btn && narrow_btn < narrow,
+            "the second size's compare button stands with its group"
+        );
+        assert!(
+            unread_btn > narrow && unread_btn < unread,
+            "the unreadable group's compare button stands with its group"
+        );
         assert!(!d.contains("data-cmp=\"store-en\""));
 
         let marker = "<script type=\"application/json\" id=\"cmp-data\">";
@@ -10309,6 +10334,11 @@ competitors:
             serde_json::json!("Store · English · 100×200")
         );
         assert_eq!(
+            find_set("store-en-100x200")["alias"],
+            serde_json::json!("store-en")
+        );
+        assert!(find_set("store-en-90x200")["alias"].is_null());
+        assert_eq!(
             find_set("store-en-90x200")["label"],
             serde_json::json!("Store · English · 90×200")
         );
@@ -10323,10 +10353,11 @@ competitors:
                 .len(),
             2
         );
-        assert_eq!(store_grid_class(7), "asf asf7");
-        assert_eq!(store_grid_class(8), "asf asf8");
-        assert_eq!(store_grid_class(9), "asf asf8");
-        assert_eq!(store_grid_class(2), "asf");
+        assert_eq!(store_grid_class(7, false), "asf asf7");
+        assert_eq!(store_grid_class(8, false), "asf asf8");
+        assert_eq!(store_grid_class(9, false), "asf asf8");
+        assert_eq!(store_grid_class(2, false), "asf");
+        assert_eq!(store_grid_class(2, true), "asw");
     }
 
     #[test]
