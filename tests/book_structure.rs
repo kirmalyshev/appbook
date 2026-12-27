@@ -1102,16 +1102,14 @@ fn jump_links_clear_only_hiding_filter_keep_hash_and_back() {
             }})()"#,
             ),
         );
-        if late["loaded"] == json!(true) {
-            assert!(
-                (late["top"].as_f64().unwrap_or(-1000.0) - before_slow).abs() <= 2.0,
-                "late image moved the copied-link target: before {before_slow}, after {late}"
-            );
+        if late["loaded"] == json!(true)
+            && (late["top"].as_f64().unwrap_or(-1000.0) - before_slow).abs() <= 2.0
+        {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "slow image did not load within 5s: {late}"
+            "slow image did not load and settle on the copied-link target within 5s:              before {before_slow}, after {late}"
         );
         sleep(Duration::from_millis(30));
     }

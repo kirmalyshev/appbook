@@ -6621,7 +6621,7 @@ const DESIGN_SCRIPT: &str = r##"
   };
   // many sections open at once, many pictures load at once: one run per frame
   let frame = 0;
-  const soon = () => { frame ||= requestAnimationFrame(() => { frame = 0; level(); }); };
+  const soon = () => { frame ||= requestAnimationFrame(() => { frame = 0; level(); keepTo(); }); };
   addEventListener("resize", soon);
   document.addEventListener("toggle", soon, true);
   let keepTarget = null;
