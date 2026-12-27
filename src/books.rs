@@ -8090,11 +8090,14 @@ const DESIGN_SCRIPT: &str = r##"
   const updatePictureButtons = () => {
     const cur = currentPicture();
     if (!cur) return;
+    const activePrev = document.activeElement === pvButtons.prev;
+    const activeNext = document.activeElement === pvButtons.next;
     pvButtons.prev.disabled = cur.index === 0;
     pvButtons.next.disabled = cur.index === cur.items.length - 1;
-    if (document.activeElement?.disabled) {
-      (pvButtons.next.disabled ? pvButtons.prev : pvButtons.next).focus({ preventScroll: true });
-      if (document.activeElement?.disabled) pvButtons.full.focus({ preventScroll: true });
+    if (activePrev && pvButtons.prev.disabled) {
+      (pvButtons.next.disabled ? pvButtons.full : pvButtons.next).focus({ preventScroll: true });
+    } else if (activeNext && pvButtons.next.disabled) {
+      (pvButtons.prev.disabled ? pvButtons.full : pvButtons.prev).focus({ preventScroll: true });
     }
   };
   const fittedPictureWidth = () => {
@@ -8222,7 +8225,8 @@ const DESIGN_SCRIPT: &str = r##"
   const toggleFullPicture = ev => {
     if (!currentPicture()) return;
     const rect = pvImg.getBoundingClientRect();
-    const point = { x: ev?.clientX ?? rect.left + rect.width / 2, y: ev?.clientY ?? rect.top + rect.height / 2 };
+    const onPicture = ev && ev.clientX >= rect.left && ev.clientX <= rect.right && ev.clientY >= rect.top && ev.clientY <= rect.bottom;
+    const point = onPicture ? { x: ev.clientX, y: ev.clientY } : { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
     if (picture.phase === PIC.FITTED) {
       const before = pvImg.getBoundingClientRect();
       const moved = movePicture(picture, PIC.FULL);

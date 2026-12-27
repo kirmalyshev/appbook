@@ -4006,7 +4006,7 @@ fn large_picture_view_opens_moves_zooms_closes_and_restores() {
 
     br.eval(
         &page,
-        r#"document.querySelector('dialog.pv [data-pv="next"]').click(); true"#,
+        r#"const b = document.querySelector('dialog.pv [data-pv="next"]'); b.focus(); b.click(); true"#,
     );
     let moved = br.eval(
         &page,
@@ -4016,6 +4016,7 @@ fn large_picture_view_opens_moves_zooms_closes_and_restores() {
             count: d.querySelector('.pvcount').textContent,
             prev: d.querySelector('[data-pv="prev"]').disabled,
             next: d.querySelector('[data-pv="next"]').disabled,
+            focus: document.activeElement?.dataset?.pv ?? '',
           };
         })()"##,
     );
@@ -4026,6 +4027,11 @@ fn large_picture_view_opens_moves_zooms_closes_and_restores() {
     );
     assert_eq!(moved["prev"], json!(false));
     assert_eq!(moved["next"], json!(true), "no wrapping at the end");
+    assert_eq!(
+        moved["focus"],
+        json!("prev"),
+        "focus leaves the disabled end button"
+    );
     br.eval(
         &page,
         r#"document.querySelector('dialog.pv [data-pv="next"]').click(); true"#,
