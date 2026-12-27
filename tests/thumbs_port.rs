@@ -563,6 +563,43 @@ fn a_failed_site_page_does_not_hold_the_fullpage_stamp() {
 }
 
 #[test]
+fn a_failed_site_page_is_named_by_its_yaml_field_and_path_not_the_loopback_address() {
+    let _guard = test_lock();
+    let t = tmp();
+    let dir = t.path();
+    fs::create_dir_all(dir.join("site")).unwrap();
+    fs::write(
+        dir.join("site/pricing.html"),
+        "<script>document.documentElement.remove()</script>",
+    )
+    .unwrap();
+    let s = yaml(
+        "parts:
+  landing:
+    site: site
+",
+    );
+    let http = Mock(|_| HttpResponse {
+        status: 404,
+        body: vec![],
+    });
+    let lines = RefCell::new(vec![]);
+    let failed = collect(&lines, &s, dir, &http);
+    assert!(!failed.is_empty(), "no failure reported");
+    for line in &failed {
+        assert!(
+            line.starts_with("parts.landing.site/pricing.html (390px):")
+                || line.starts_with("parts.landing.site/pricing.html (1280px):"),
+            "failure does not name the yaml field and page path: {line}"
+        );
+        assert!(
+            !line.contains("127.0.0.1"),
+            "loopback address leaked: {line}"
+        );
+    }
+}
+
+#[test]
 fn built_site_default_pages_have_distinct_capture_names_and_stay_fresh() {
     let _guard = test_lock();
     let t = tmp();

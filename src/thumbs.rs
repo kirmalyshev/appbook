@@ -1644,7 +1644,9 @@ fn resolve_site_file(root: &Path, request_path: &str) -> Option<PathBuf> {
     }
     if candidate.is_dir() {
         let index = candidate.join("index.html");
-        return canonical_inside(root, &index).filter(|x| x.is_file());
+        if let Some(file) = canonical_inside(root, &index).filter(|x| x.is_file()) {
+            return Some(file);
+        }
     }
     if candidate.is_file() {
         return canonical_inside(root, &candidate).filter(|x| x.is_file());
@@ -1683,6 +1685,9 @@ fn site_content_type(path: &Path) -> &'static str {
 }
 
 fn serve_site_connection(mut stream: TcpStream, root: &Path) {
+    if stream.set_nonblocking(false).is_err() {
+        return;
+    }
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let mut buf = Vec::new();
@@ -2171,13 +2176,18 @@ fn thumbs_inner(
                 let _ = fs::create_dir_all(parent);
             }
             let _ = fs::write(&err_path, short_capture_reason(&errs));
+            let target = x
+                .site_rel
+                .as_ref()
+                .map(|rel| format!("parts.landing.site/{rel}"))
+                .unwrap_or_else(|| x.url.clone());
             let line = format!(
                 "{}{} ({}px): {}",
                 x.competitor
                     .as_ref()
                     .map(|c| format!("{c}: "))
                     .unwrap_or_default(),
-                x.url,
+                target,
                 x.w,
                 dedup_errors(errs).join(", then ")
             );
@@ -2493,6 +2503,82 @@ mod tests {
         assert!(
             post.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
             "{post}"
+        );
+    }
+
+    #[test]
+    fn site_server_waits_for_a_slow_client_and_serves_a_large_file_slowly_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("site");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("index.html"), "home").unwrap();
+        let big = vec![b'x'; 4 * 1024 * 1024];
+        fs::write(root.join("big.bin"), &big).unwrap();
+        let server = SiteServer::start(&root).unwrap();
+
+        // a client that connects but sends its request only after 100 ms
+        let mut slow = TcpStream::connect(server.addr).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        slow.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut out = String::new();
+        slow.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 200 OK\r\n"), "{out}");
+        assert!(out.ends_with("home"), "{out}");
+
+        // a large answer read in small pieces with pauses
+        let mut stream = TcpStream::connect(server.addr).unwrap();
+        stream
+            .write_all(b"GET /big.bin HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut got = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    got.extend_from_slice(&chunk[..n]);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => panic!("read failed: {e}"),
+            }
+        }
+        let text = String::from_utf8_lossy(&got);
+        assert!(
+            text.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{}",
+            &text[..text.len().min(80)]
+        );
+        let body_at = got.windows(4).position(|x| x == b"\r\n\r\n").unwrap() + 4;
+        assert_eq!(
+            got.len() - body_at,
+            big.len(),
+            "body cut off: {} of {}",
+            got.len() - body_at,
+            big.len()
+        );
+    }
+
+    #[test]
+    fn site_server_finds_the_html_file_beside_a_folder_without_index() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("site");
+        fs::create_dir_all(root.join("blog")).unwrap();
+        fs::write(root.join("blog.html"), "blog list").unwrap();
+        fs::write(root.join("blog/post.html"), "post").unwrap();
+        assert_eq!(
+            resolve_site_file(&root, "/blog").unwrap(),
+            fs::canonicalize(root.join("blog.html")).unwrap()
+        );
+        assert_eq!(
+            resolve_site_file(&root, "/blog/post.html").unwrap(),
+            fs::canonicalize(root.join("blog/post.html")).unwrap()
+        );
+        // a folder with its own index still wins
+        fs::write(root.join("blog/index.html"), "index").unwrap();
+        assert_eq!(
+            resolve_site_file(&root, "/blog").unwrap(),
+            fs::canonicalize(root.join("blog/index.html")).unwrap()
         );
     }
 
