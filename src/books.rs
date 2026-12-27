@@ -5923,6 +5923,249 @@ fn icons_part(ctx: &BuildCache, dir: &Path, out: &Path, icons: &Mapping) -> Stri
     html
 }
 
+/// WCAG 2 relative luminance of a hex colour.
+fn hex_luminance(hex: &str) -> Option<f64> {
+    let h = hex.trim().trim_start_matches('#');
+    let h: String = if h.len() == 3 || h.len() == 4 {
+        h.chars().flat_map(|c| [c, c]).collect()
+    } else {
+        h.to_string()
+    };
+    if h.len() != 6 && h.len() != 8 {
+        return None;
+    }
+    let channel = |at: usize| -> Option<f64> {
+        let v = u8::from_str_radix(h.get(at..at + 2)?, 16).ok()? as f64 / 255.0;
+        Some(if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        })
+    };
+    Some(0.2126 * channel(0)? + 0.7152 * channel(2)? + 0.0722 * channel(4)?)
+}
+
+/// The WCAG 2 contrast ratio of two hex colours.
+fn contrast_ratio(a: &str, b: &str) -> Option<f64> {
+    let la = hex_luminance(a)?;
+    let lb = hex_luminance(b)?;
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    Some((hi + 0.05) / (lo + 0.05))
+}
+
+/// The Design system part: colours as a swatch table, type styles in their own shape.
+/// With `system: {}` the answers of `direction.colours` and `direction.type` show, unnamed.
+fn system_part(s: &Spec, system: &Mapping) -> String {
+    let attrs = "data-l=\"*\" data-k=\"system\" data-kinds=\"live board store ref\"";
+    let mut html = String::new();
+    struct Colour {
+        name: String,
+        light: String,
+        dark: Option<String>,
+        note: Option<String>,
+    }
+    let colours_in = system
+        .get(yaml_key("colours"))
+        .and_then(Value::as_sequence)
+        .cloned()
+        .unwrap_or_default();
+    let mut colours: Vec<Colour> = colours_in
+        .iter()
+        .enumerate()
+        .map(|(ci, x)| {
+            let m = obj(Some(x));
+            Colour {
+                name: m
+                    .and_then(|m| opt_string(m.get(yaml_key("name"))))
+                    .unwrap_or_else(|| format!("Colour {}", ci + 1)),
+                light: m
+                    .and_then(|m| opt_string(m.get(yaml_key("light"))))
+                    .unwrap_or_default(),
+                dark: m.and_then(|m| opt_string(m.get(yaml_key("dark")))),
+                note: m.and_then(|m| opt_string(m.get(yaml_key("note")))),
+            }
+        })
+        .collect();
+    if colours.is_empty() {
+        for x in string_list(get(s, "direction.colours")) {
+            colours.push(Colour {
+                name: String::new(),
+                light: x,
+                dark: None,
+                note: None,
+            });
+        }
+    }
+    let type_in = system
+        .get(yaml_key("type"))
+        .and_then(Value::as_sequence)
+        .cloned()
+        .unwrap_or_default();
+    let direction_family = opt_string(get(s, "direction.type")).unwrap_or_default();
+    let mut navs = Vec::new();
+    if !colours.is_empty() {
+        navs.push("<a href=\"#sy-colours\">Colours</a>".to_string());
+    }
+    if !type_in.is_empty() || !direction_family.is_empty() {
+        navs.push("<a href=\"#sy-type\">Type</a>".to_string());
+    }
+    if !navs.is_empty() {
+        html.push_str(&format!("<div class=\"nav\">{}</div>", navs.join("")));
+    }
+    let background = colours
+        .iter()
+        .find(|c| c.name.eq_ignore_ascii_case("background"))
+        .map(|c| {
+            (
+                c.light.clone(),
+                c.dark.clone().unwrap_or_else(|| c.light.clone()),
+            )
+        });
+    if !colours.is_empty() {
+        html.push_str("<h2 class=\"g\" id=\"sy-colours\">Colours</h2>");
+        for (ci, c) in colours.iter().enumerate() {
+            let key = if c.name.is_empty() {
+                format!("system-colour-{ci}")
+            } else {
+                format!("system-colour-{}", file_slug(&c.name))
+            };
+            let wants_contrast = {
+                let n = c.name.to_lowercase();
+                (n.contains("text") || n.contains("ink")) && background.is_some()
+            };
+            let cell = |value: &str, bg: Option<&str>| {
+                let v = value.trim();
+                let swatch = if HEX_COLOR_RE.is_match(v) {
+                    format!("<div class=\"swatch\" style=\"background:{}\"></div>", e(v))
+                } else {
+                    String::new()
+                };
+                let ratio = if wants_contrast {
+                    bg.and_then(|bg| contrast_ratio(v, bg))
+                        .map(|r| format!("<div class=\"sysc\">{:.1}:1</div>", r))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                format!(
+                    "<div class=\"syscell\">{swatch}<div class=\"sysv\">{}</div>{ratio}</div>",
+                    e(v)
+                )
+            };
+            let light_cell = cell(
+                &c.light.clone(),
+                background.as_ref().map(|(l, _)| l.as_str()),
+            );
+            let dark_cell = match &c.dark {
+                Some(d) => cell(&d.clone(), background.as_ref().map(|(_, dd)| dd.as_str())),
+                None => {
+                    let ratio = if wants_contrast {
+                        background
+                            .as_ref()
+                            .and_then(|(_, dd)| contrast_ratio(c.light.trim(), dd))
+                            .map(|r| format!("<div class=\"sysc\">{:.1}:1</div>", r))
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    format!("<div class=\"syscell\"><div class=\"sysv\">same</div>{ratio}</div>")
+                }
+            };
+            let head = if c.name.is_empty() {
+                String::new()
+            } else {
+                format!("<h3>{}</h3>", e(&c.name))
+            };
+            let note = c
+                .note
+                .as_ref()
+                .map(|n| format!("<p>{}</p>", e(n)))
+                .unwrap_or_default();
+            html.push_str(&format!(
+                "<div class=\"row syscrow\" {attrs} data-key=\"{key}\">{head}{note}<div class=\"syscols\">{light_cell}{dark_cell}</div></div>"
+            ));
+        }
+    }
+    if !type_in.is_empty() || !direction_family.is_empty() {
+        html.push_str("<h2 class=\"g\" id=\"sy-type\">Type</h2>");
+        let clean_family = |raw: &str| {
+            raw.chars()
+                .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | ','))
+                .collect::<String>()
+                .trim()
+                .to_string()
+        };
+        let mut rows = String::new();
+        for (ti, x) in type_in.iter().enumerate() {
+            let m = obj(Some(x));
+            let name = m
+                .and_then(|m| opt_string(m.get(yaml_key("name"))))
+                .unwrap_or_else(|| format!("Style {}", ti + 1));
+            let family = m
+                .and_then(|m| opt_string(m.get(yaml_key("family"))))
+                .unwrap_or_default();
+            let size = m.and_then(|m| m.get(yaml_key("size"))).map(value_string);
+            let weight = m.and_then(|m| m.get(yaml_key("weight"))).map(value_string);
+            let line = m.and_then(|m| m.get(yaml_key("line"))).map(value_string);
+            let sample = m
+                .and_then(|m| opt_string(m.get(yaml_key("sample"))))
+                .unwrap_or_else(|| name.clone());
+            let mut values = Vec::new();
+            if !family.is_empty() {
+                values.push(family.clone());
+            }
+            if let Some(v) = &size {
+                values.push(format!("{v} px"));
+            }
+            if let Some(v) = &weight {
+                values.push(v.clone());
+            }
+            if let Some(v) = &line {
+                values.push(v.clone());
+            }
+            let mut style = String::new();
+            let cf = clean_family(&family);
+            if !cf.is_empty() {
+                style.push_str(&format!("font-family:'{cf}';"));
+            }
+            if let Some(v) = &size {
+                if v.parse::<f64>().is_ok() {
+                    style.push_str(&format!("font-size:{v}px;"));
+                }
+            }
+            if let Some(v) = &weight {
+                if v.parse::<u32>().is_ok() {
+                    style.push_str(&format!("font-weight:{v};"));
+                }
+            }
+            if let Some(v) = &line {
+                if v.parse::<f64>().is_ok() {
+                    style.push_str(&format!("line-height:{v};"));
+                }
+            }
+            rows.push_str(&format!(
+                "<div class=\"row systrow\" {attrs} data-key=\"system-type-{}\"><h3>{}</h3><div class=\"sysv\">{}</div><div class=\"sysample\" style=\"{}\">{}</div></div>",
+                file_slug(&name),
+                e(&name),
+                e(values.join(" · ")),
+                e(&style),
+                e(&sample)
+            ));
+        }
+        if type_in.is_empty() && !direction_family.is_empty() {
+            let cf = clean_family(&direction_family);
+            rows.push_str(&format!(
+                "<div class=\"row systrow\" {attrs} data-key=\"system-type-direction\"><div class=\"sysv\">{}</div><div class=\"sysample\" style=\"{}\">{}</div></div>",
+                e(&direction_family),
+                e(format!("font-family:'{cf}'")),
+                e(&direction_family)
+            ));
+        }
+        html.push_str(&rows);
+    }
+    html
+}
+
 fn landing_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, landing: &Mapping) -> String {
     let locales = string_list(get(s, "market.locales"));
     let dflt = first_locale(s);
@@ -6862,7 +7105,7 @@ const DESIGN_SCRIPT: &str = r##"
       b.onclick = () => pane.querySelectorAll("details.c").forEach(d => d.open = v); xa.appendChild(b); }
     pane.prepend(xa);
   }
-  const PART = { pl: "landing", pm: "mobile", pw: "web", pd: "desktop", pa: "store", pc: "compare", pr: "reference", pi: "icons" };
+  const PART = { pl: "landing", pm: "mobile", pw: "web", pd: "desktop", pa: "store", pc: "compare", pr: "reference", pi: "icons", ps: "system" };
   const pick = (n, v) => { const i = document.querySelector('input[name="' + CSS.escape(n) + '"][value="' + CSS.escape(v) + '"]'); if (i) i.checked = true; };
   const val = n => document.querySelector('input[name="' + n + '"]:checked')?.value ?? "all";
   const defLoc = val("loc");
@@ -7072,13 +7315,13 @@ const DESIGN_CSS_BASE: &str = r##"
 .wrap{max-width:1240px;margin:0 auto;padding:28px 16px 80px}h1{font-size:30px;letter-spacing:-.02em;margin:0}.lede{color:var(--muted);max-width:70ch;margin:10px 0 0}.links{display:flex;gap:10px;flex-wrap:wrap;margin-top:16px}.links a{background:var(--surface);border:1px solid var(--hair);border-radius:10px;padding:8px 14px;color:var(--ink);text-decoration:none;font-weight:600;font-size:14px}.brand{display:flex;gap:18px;align-items:center;margin-top:22px;flex-wrap:wrap}.brand figure{margin:0;text-align:center;font-size:12px;color:var(--muted)}.brand img{width:88px;height:88px;border-radius:20px;display:block;box-shadow:0 2px 10px rgba(0,0,0,.15);object-fit:contain}.brand img.mono{background:#E8EDE9}
 input[type=radio]{position:absolute;opacity:0}.fb{position:sticky;top:0;z-index:5;background:var(--bg);display:grid;gap:8px;margin:30px 0 0;padding:12px 0;border-bottom:1px solid var(--hair)}@media (max-width:700px){.fb{position:static}}
 .fb .f{display:flex;flex-wrap:wrap;gap:6px;align-items:center}.fb .f>span{width:100px;font-size:12px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}.fb label{padding:6px 14px;border-radius:10px;font-weight:600;font-size:13px;color:var(--muted);cursor:pointer;border:1px solid var(--hair)}.fb label:has(:checked){background:var(--ink);color:var(--bg);border-color:var(--ink)}.fb label:has(:focus-visible){outline:2px solid var(--accent)}
-.pane{display:none}body:has([name=part][value=landing]:checked) .pl,body:has([name=part][value=mobile]:checked) .pm,body:has([name=part][value=web]:checked) .pw,body:has([name=part][value=desktop]:checked) .pd,body:has([name=part][value=store]:checked) .pa,body:has([name=part][value=reference]:checked) .pr,body:has([name=part][value=icons]:checked) .pi{display:block}.wrap [hidden]{display:none!important}h2.g,h3.rs,h4.sub,.row,[data-key]{scroll-margin-top:160px}
+.pane{display:none}body:has([name=part][value=landing]:checked) .pl,body:has([name=part][value=mobile]:checked) .pm,body:has([name=part][value=web]:checked) .pw,body:has([name=part][value=desktop]:checked) .pd,body:has([name=part][value=store]:checked) .pa,body:has([name=part][value=reference]:checked) .pr,body:has([name=part][value=icons]:checked) .pi,body:has([name=part][value=system]:checked) .ps{display:block}.wrap [hidden]{display:none!important}h2.g,h3.rs,h4.sub,.row,[data-key]{scroll-margin-top:160px}
 .nav{display:flex;flex-wrap:wrap;gap:6px 16px;margin:14px 0 4px;font-size:13px;font-weight:600}.nav a{color:var(--accent);text-decoration:none}h2.g{font-size:22px;margin:40px 0 4px;padding-top:8px;border-top:1px solid var(--hair)}.grp{display:flex;flex-wrap:wrap;gap:28px 24px;align-items:flex-start;margin-top:16px}.grp .row{margin:0;max-width:100%}.row{margin-top:22px}.row h3{font-size:14px;margin:0;line-height:1.3}.row p{margin:4px 0 0;color:var(--muted);font-size:12px;line-height:1.4;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}.grp .row>:is(h3,p){width:0;min-width:100%}
 .fs{display:flex;gap:16px;flex-wrap:wrap;margin-top:12px;align-items:flex-start}figure{margin:0;position:relative}[data-k]{position:relative}.fl{display:none;unicode-bidi:isolate;position:absolute;z-index:4;top:5px;left:5px;padding:2px 6px;border-radius:6px;background:var(--ink);color:var(--bg);font:700 10px/1.2 system-ui,sans-serif;letter-spacing:.04em}.en-fallback>.fl{display:block}.old,h3 .tag{display:inline-block;margin-left:6px;padding:1px 5px;border:1px solid var(--hair);border-radius:5px;background:var(--surface);color:var(--muted);font-size:9px;font-weight:700;line-height:1.3;vertical-align:1px}
 .b .tn{position:relative;width:calc(390px*var(--s));height:calc(844px*var(--s));overflow:hidden;border-radius:14px;border:1px solid var(--hair);background:#fff}.tn img{display:block;max-width:none;position:relative}.tn:has(> img) .nc{visibility:hidden}.tn .nc{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:10px;font-size:12px;color:var(--muted);background:var(--surface)}.b .tn img{transform:scale(var(--s));transform-origin:0 0}.b .tn a{position:absolute;inset:0}.tn a.cap{position:absolute;inset:0;z-index:1;background:#fff}.tn a.cap img{width:100%;height:100%;object-fit:cover;object-position:top;transform:none;margin:0;left:0}.tn a.cap.fit img{object-fit:contain;background:var(--surface)}figure.c:not(:has(a.cap)) figcaption b::after{content:" · board"}.b .tn:hover{outline:2px solid var(--accent)}
 .tl{margin-top:4px;font-size:11px;line-height:1.4;color:var(--muted);max-width:min(448px,42vw)}.b .tl{max-width:calc(390px*var(--s))}h3.rs{font-size:17px;margin:26px 0 0}h4.sub,.row h4{font-size:13px;margin:16px 0 0;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}.pr .s.n .sh{width:150px;max-height:325px}.pr .s.w .sh{width:340px;max-height:260px}.pr .s.w figcaption{max-width:340px}.lv .tn{position:relative;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.lv,.lv .tn{max-width:100%}.lv .tn img[width]{width:100%;height:auto}.lv .tn a{position:absolute;inset:0}.lv figcaption a{color:var(--accent)}figcaption{margin-top:6px;font-size:12px;color:var(--muted);max-width:calc(390px*var(--s))}.xref{margin:4px 0 0;color:var(--muted);font-size:12px;line-height:1.4;overflow-wrap:anywhere}.row>p.xref{display:block;-webkit-line-clamp:unset;overflow:visible}.xref a{color:var(--accent);text-decoration:none}
 .s .sh{border-radius:12px;border:1px solid var(--hair);overflow:hidden;background:#fff}.s.n .sh{width:200px;max-height:440px;overflow-y:auto}.s.w .sh{width:min(560px,100%);max-height:380px;overflow-y:auto}.s img{display:block;width:100%}.s figcaption{max-width:min(560px,100%)}.s.n figcaption{max-width:200px}.s .xref{max-width:min(560px,100%)}.s.n .xref{max-width:200px}.s span{color:var(--muted)}
-bdi{unicode-bidi:isolate}.note{color:var(--muted)}.asf{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px;margin-top:8px}.asf img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc{display:grid;grid-template-columns:61fr 39fr;gap:12px;align-items:start;margin-top:12px}.asc img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc figcaption{max-width:none}@media (max-width:900px){.asc{grid-template-columns:1fr}.asf{grid-template-columns:repeat(3,minmax(0,1fr))}}.prow{width:100%}.prow .fs{flex-wrap:nowrap;align-items:center;overflow-x:auto;padding:2px 2px 8px}.prow .fs>*{flex:none}.pair.w .sh{width:min(440px,40vw);max-width:100%;max-height:280px}.pair.n .sh{width:180px;max-height:390px}.sh.none{display:flex;align-items:center;justify-content:center;height:180px;color:var(--muted);font-size:13px;background:var(--surface)}.arr{font-size:22px;color:var(--muted)}.icstrip{border-radius:10px;border:1px solid var(--hair);padding:10px 12px;margin-top:8px}.icg-l{background:#fff;color:#26272b}.icg-d{background:#14161a;color:#e6e7ea}.icsn{font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;opacity:.65;margin-bottom:8px}.icsr{display:flex;gap:14px;align-items:flex-end;overflow-x:auto;padding-bottom:4px}.iccell{display:flex;flex-direction:column;gap:4px;flex:none;align-items:center}.iccell img{display:block;object-fit:contain}.iccap{font-size:11px;opacity:.75}.wb .tn{position:relative;width:min(448px,42vw);max-width:100%;aspect-ratio:1280/800;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.wb .tn img{transform:scale(.35);transform-origin:0 0}.wb .tn a{position:absolute;inset:0}.wb .tn img.ph{position:absolute;left:50%;margin-left:-195px;transform:scale(.33);transform-origin:50% 0}@media (max-width:900px){.prow .fs{flex-wrap:wrap}}
+bdi{unicode-bidi:isolate}.note{color:var(--muted)}.asf{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px;margin-top:8px}.asf img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc{display:grid;grid-template-columns:61fr 39fr;gap:12px;align-items:start;margin-top:12px}.asc img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc figcaption{max-width:none}@media (max-width:900px){.asc{grid-template-columns:1fr}.asf{grid-template-columns:repeat(3,minmax(0,1fr))}}.prow{width:100%}.prow .fs{flex-wrap:nowrap;align-items:center;overflow-x:auto;padding:2px 2px 8px}.prow .fs>*{flex:none}.pair.w .sh{width:min(440px,40vw);max-width:100%;max-height:280px}.pair.n .sh{width:180px;max-height:390px}.sh.none{display:flex;align-items:center;justify-content:center;height:180px;color:var(--muted);font-size:13px;background:var(--surface)}.arr{font-size:22px;color:var(--muted)}.icstrip{border-radius:10px;border:1px solid var(--hair);padding:10px 12px;margin-top:8px}.icg-l{background:#fff;color:#26272b}.icg-d{background:#14161a;color:#e6e7ea}.icsn{font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;opacity:.65;margin-bottom:8px}.icsr{display:flex;gap:14px;align-items:flex-end;overflow-x:auto;padding-bottom:4px}.iccell{display:flex;flex-direction:column;gap:4px;flex:none;align-items:center}.iccell img{display:block;object-fit:contain}.iccap{font-size:11px;opacity:.75}.syscols{display:flex;gap:14px;margin-top:8px;flex-wrap:wrap}.syscell{flex:1;min-width:120px;border:1px solid var(--hair);border-radius:10px;padding:10px;display:flex;flex-direction:column;gap:6px}.swatch{height:44px;border-radius:7px;border:1px solid var(--hair)}.sysv{font-size:12px;color:var(--muted)}.sysc{font-size:11px;color:var(--muted)}.sysample{margin-top:8px;overflow-wrap:anywhere}.wb .tn{position:relative;width:min(448px,42vw);max-width:100%;aspect-ratio:1280/800;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.wb .tn img{transform:scale(.35);transform-origin:0 0}.wb .tn a{position:absolute;inset:0}.wb .tn img.ph{position:absolute;left:50%;margin-left:-195px;transform:scale(.33);transform-origin:50% 0}@media (max-width:900px){.prow .fs{flex-wrap:wrap}}
 details.c>summary{list-style:none;cursor:pointer;display:flex;align-items:baseline;gap:8px}details.c>summary::-webkit-details-marker{display:none}details.c>summary::before{content:"";width:7px;height:7px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:translateY(-2px) rotate(-45deg);transition:transform .15s;flex:none;align-self:center}details.c[open]>summary::before{transform:translateY(-3px) rotate(45deg)}details.c>summary>*{margin-bottom:0}details.c>summary>h3,details.c>summary>h4.sub{margin:0}details.c.l2{margin-top:22px}details.c.l3{margin-top:14px}details.c.l1>summary{border-top:1px solid var(--hair);margin-top:40px;padding-top:8px}details.c.l1>summary>h2.g{border-top:0;margin:0;padding:0}.xa{display:flex;gap:8px;margin:14px 0 0}.xa button{font:600 12px/1 system-ui,sans-serif;color:var(--muted);background:var(--surface);border:1px solid var(--hair);border-radius:8px;padding:7px 10px;cursor:pointer}.jumped{outline:2px solid var(--accent);outline-offset:3px;animation:jumpmark 1.8s ease-out}@keyframes jumpmark{0%,70%{outline-color:var(--accent)}100%{outline-color:transparent}}@media (prefers-reduced-motion:reduce){details.c>summary::before{transition:none}.jumped{animation:none}}
 "##;
 
@@ -7168,6 +7411,7 @@ fn design_book_with_cache(s: &Spec, dir: &Path, ctx: &BuildCache) -> String {
     let store = part_obj(s, "store");
     let reference = part_obj(s, "reference");
     let icons = part_obj(s, "icons");
+    let system = part_obj(s, "system");
     let mut legacy_mobile = None;
     if mobile.is_none() {
         if let Some(screens) = get(s, "screens")
@@ -7329,6 +7573,9 @@ fn design_book_with_cache(s: &Spec, dir: &Path, ctx: &BuildCache) -> String {
     if let Some(iconm) = icons {
         panes.insert("icons", icons_part(ctx, dir, &out, iconm));
     }
+    if let Some(sysm) = system {
+        panes.insert("system", system_part(s, sysm));
+    }
     let order: Vec<(&str, &str, &str)> = [
         ("landing", "Landing", "pl"),
         ("mobile", "Mobile app", "pm"),
@@ -7338,6 +7585,7 @@ fn design_book_with_cache(s: &Spec, dir: &Path, ctx: &BuildCache) -> String {
         ("compare", "Compare", "pc"),
         ("reference", "Reference", "pr"),
         ("icons", "Icons", "pi"),
+        ("system", "Design system", "ps"),
     ]
     .into_iter()
     .filter(|(k, _, _)| panes.contains_key(k))
@@ -10246,6 +10494,193 @@ parts:
         );
         assert!(!html.contains("<b>note</b>"), "the note is escaped");
         assert!(html.contains("&#60;script&#62;"), "escaped title present");
+    }
+
+    fn design_with_system(root: &Path, system_yaml: &str, extra: &str) -> String {
+        let yaml = if system_yaml.is_empty() {
+            format!("app:\n  name: Demo\n{extra}parts:\n  system: {{}}\n")
+        } else {
+            format!("app:\n  name: Demo\n{extra}parts:\n  system:\n{system_yaml}")
+        };
+        let spec: Spec = serde_norway::from_str(&yaml).unwrap();
+        let out = build(&spec, root);
+        fs::read_to_string(out.join("design.html")).unwrap()
+    }
+
+    #[test]
+    fn system_colours_show_light_and_dark_swatches_with_values_as_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let html = design_with_system(
+            root,
+            "    colours:\n      - {name: Background, light: \"#F7F6F2\", dark: \"#17191C\", note: Behind everything}\n      - {name: Accent, light: \"#1E6B3C\"}\n",
+            "",
+        );
+        assert!(
+            html.contains("background:#F7F6F2"),
+            "the light hex reaches the swatch style"
+        );
+        assert!(
+            html.contains("background:#17191C"),
+            "the dark hex reaches the swatch style"
+        );
+        assert!(html.contains(">#F7F6F2</div>"), "the light value is text");
+        assert!(html.contains(">#17191C</div>"), "the dark value is text");
+        assert!(html.contains("Behind everything"), "the note shows");
+        let accent = html.find(">Accent</h3>").expect("the accent row");
+        assert!(
+            html[accent..accent + 700].contains(">same</div>"),
+            "without a dark value the dark cell says same"
+        );
+    }
+
+    #[test]
+    fn system_colours_without_hex_are_text_without_a_swatch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let html = design_with_system(
+            root,
+            "    colours:\n      - {name: Odd, light: \"red;evil:1\"}\n",
+            "",
+        );
+        assert!(
+            !html.contains("background:red"),
+            "no style attribute for a non-hex"
+        );
+        assert!(html.contains("red;evil:1"), "the value is shown as text");
+        let row = html.find(">Odd</h3>").unwrap();
+        assert!(
+            !html[row..row + 400].contains("class=\"swatch\" style"),
+            "no swatch without a valid hex"
+        );
+    }
+
+    #[test]
+    fn system_text_colours_carry_the_wcag_contrast_ratio() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let html = design_with_system(
+            root,
+            "    colours:\n      - {name: Background, light: \"#FFFFFF\", dark: \"#000000\"}\n      - {name: Ink, light: \"#000000\", dark: \"#FFFFFF\"}\n      - {name: Accent, light: \"#1E6B3C\"}\n",
+            "",
+        );
+        let ink = html.find(">Ink</h3>").expect("the ink row");
+        let row = &html[ink..ink + 1500];
+        assert_eq!(
+            row.matches("21.0:1").count(),
+            2,
+            "black on white and white on black are 21.0"
+        );
+        let accent = html.find(">Accent</h3>").unwrap();
+        assert!(
+            !html[accent..accent + 700].contains(":1</div>"),
+            "colours without text or ink in the name carry no ratio"
+        );
+        let no_bg = design_with_system(
+            root,
+            "    colours:\n      - {name: Ink, light: \"#000000\"}\n",
+            "",
+        );
+        assert!(
+            !no_bg.contains(":1</div>"),
+            "no ratio without a background colour"
+        );
+    }
+
+    #[test]
+    fn system_type_styles_render_in_their_own_shape_with_values_as_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let html = design_with_system(
+            root,
+            "    type:\n      - {name: Title, family: Montserrat, size: 28, weight: 700, line: 1.2, sample: \"Snap a plate\"}\n",
+            "",
+        );
+        assert!(html.contains("font-size:28px"), "own size");
+        assert!(html.contains("font-weight:700"), "own weight");
+        assert!(html.contains("line-height:1.2"), "own line height");
+        assert!(
+            html.contains("font-family:&#39;Montserrat&#39;"),
+            "the family"
+        );
+        assert!(html.contains("Snap a plate"), "the sample");
+        assert!(
+            html.contains("Montserrat · 28 px · 700 · 1.2"),
+            "the values as text"
+        );
+        assert!(
+            !html.contains("fonts.googleapis"),
+            "no font is loaded from the network"
+        );
+    }
+
+    #[test]
+    fn system_empty_object_shows_the_direction_answers_unnamed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let html = design_with_system(
+            root,
+            "",
+            "direction:\n  colours: [\"#FFFFFF\", \"#EEEEEE\", \"#171717\"]\n  type: Montserrat\n",
+        );
+        assert!(
+            html.contains("background:#FFFFFF"),
+            "direction colours show"
+        );
+        assert!(!html.contains(">Background</h3>"), "they are unnamed");
+        assert!(
+            html.contains("font-family:&#39;Montserrat&#39;"),
+            "the direction type shows"
+        );
+        let bare: Spec = serde_norway::from_str("app:\n  name: Demo\n").unwrap();
+        let out = build(&bare, root);
+        let plain = fs::read_to_string(out.join("design.html")).unwrap();
+        assert!(
+            !plain.contains("value=\"system\""),
+            "no system radio without parts.system"
+        );
+        assert!(
+            html.contains("value=\"system\""),
+            "the radio is in the switch with parts.system"
+        );
+        assert!(
+            html.contains("ps: \"system\""),
+            "the part script knows the pane"
+        );
+    }
+
+    #[test]
+    fn system_text_is_escaped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let html = design_with_system(
+            root,
+            "    colours:\n      - {name: \"<script>x</script>\", light: \"#FFF\", note: \"<b>n</b>\"}\n",
+            "",
+        );
+        assert!(!html.contains("<script>x</script>"), "the name is escaped");
+        assert!(html.contains("&#60;script&#62;"), "escaped name present");
+    }
+
+    #[test]
+    fn contrast_ratio_follows_wcag_2() {
+        assert_eq!(
+            contrast_ratio("#000000", "#FFFFFF").map(|r| (r * 10.0).round() / 10.0),
+            Some(21.0)
+        );
+        assert_eq!(
+            contrast_ratio("#FFFFFF", "#FFFFFF").map(|r| (r * 10.0).round() / 10.0),
+            Some(1.0)
+        );
+        assert!(
+            contrast_ratio("red", "#FFFFFF").is_none(),
+            "non-hex gives nothing"
+        );
+        assert_eq!(
+            contrast_ratio("#000", "#FFF").map(|r| (r * 10.0).round() / 10.0),
+            Some(21.0),
+            "short hex works"
+        );
     }
 
     #[test]
