@@ -458,6 +458,27 @@ fn ids_and_part_answers_parse() {
         .and_then(|v| v.as_str()),
         Some("dist/client")
     );
+    let both = parse_part(
+        "parts.landing",
+        "site=dist/client; https://example.com; https://example.com/help",
+    )
+    .unwrap();
+    assert_eq!(
+        appbook::spec::get(&both, "site").and_then(|v| v.as_str()),
+        Some("dist/client")
+    );
+    assert_eq!(
+        appbook::spec::get(&both, "url.1").and_then(|v| v.as_str()),
+        Some("https://example.com/help")
+    );
+    let one_url = parse_part("parts.landing", "https://example.com; site=dist").unwrap();
+    assert_eq!(
+        appbook::spec::get(&one_url, "url").and_then(|v| v.as_str()),
+        Some("https://example.com")
+    );
+    assert!(parse_part("parts.landing", "site=a; site=b").is_none());
+    assert!(parse_part("parts.landing", "site=dist; landing/*.jpg").is_none());
+    assert!(parse_part("parts.landing", "site=").is_none());
     let desktop = parse_part(
         "parts.desktop",
         "Editor=desktop/editor.html; Settings=desktop/settings.html",
