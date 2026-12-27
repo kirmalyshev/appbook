@@ -7964,6 +7964,347 @@ const DESIGN_SCRIPT: &str = r##"
       history.replaceState(history.state, "", next);
     }
   };
+  const PIC = Object.freeze({ CLOSED: "closed", FITTED: "fitted", FULL: "full" });
+  const PIC_MOVES = Object.freeze({
+    [PIC.CLOSED]: Object.freeze([PIC.FITTED]),
+    [PIC.FITTED]: Object.freeze([PIC.FULL, PIC.CLOSED]),
+    [PIC.FULL]: Object.freeze([PIC.FITTED, PIC.CLOSED]),
+  });
+  const movePicture = (state, phase) => {
+    if (!PIC_MOVES[state.phase]?.includes(phase)) return null;
+    const open = state.fitted ?? state.full;
+    return {
+      phase,
+      attempt: state.attempt,
+      fitted: phase === PIC.FITTED ? open : null,
+      full: phase === PIC.FULL ? open : null,
+    };
+  };
+  let picture = { phase: PIC.CLOSED, attempt: 0, fitted: null, full: null };
+  const currentPicture = () => picture.fitted ?? picture.full;
+  const picDialog = document.createElement("dialog");
+  picDialog.className = "pv";
+  picDialog.setAttribute("aria-label", "Picture viewer");
+  picDialog.innerHTML = '<div class="pvbar"><div class="pvmeta"><b class="pvname"></b><span class="pvcount"></span></div><div class="pvbtns"><button type="button" data-pv="prev">Previous</button><button type="button" data-pv="next">Next</button><button type="button" data-pv="full">Full size</button><button type="button" data-pv="open">Open file</button><button type="button" data-pv="close">Close</button></div></div><div class="pvstage"><img alt=""></div>';
+  document.body.appendChild(picDialog);
+  const pvImg = picDialog.querySelector(".pvstage img");
+  const pvStage = picDialog.querySelector(".pvstage");
+  const pvName = picDialog.querySelector(".pvname");
+  const pvCount = picDialog.querySelector(".pvcount");
+  const pvButtons = Object.fromEntries([...picDialog.querySelectorAll("[data-pv]")].map(b => [b.dataset.pv, b]));
+  const picPathOf = img => (img.getAttribute("src") || "").replace(/^\.\//, "");
+  const picFileName = path => {
+    const tail = path.split("/").filter(Boolean).pop() || path;
+    try { return decodeURIComponent(tail); } catch { return tail; }
+  };
+  const COMPARE_VIEW_VALUES = new Set(["frames", "header", "search"]);
+  const fillHashFilters = p => {
+    p.set("loc", val("loc"));
+    p.set("type", val("type"));
+    p.set("part", val("part"));
+  };
+  const hashWithPicture = path => {
+    const p = hashParams();
+    fillHashFilters(p);
+    const compareView = p.getAll("view").find(v => COMPARE_VIEW_VALUES.has(v));
+    p.delete("view");
+    if (compareView) p.append("view", compareView);
+    if (path) p.append("view", path);
+    return "#" + p.toString().replace(/%2C/g, ",");
+  };
+  const replacePictureHash = path => {
+    const next = hashWithPicture(path);
+    if (location.hash === next) return;
+    history.replaceState({ ...(history.state || {}), picture: true }, "", next);
+  };
+  const pushPictureHash = path => {
+    const next = hashWithPicture(path);
+    if (location.hash === next) return false;
+    history.replaceState({ ...(history.state || {}), y: scrollY }, "");
+    history.pushState({ picture: true }, "", next);
+    return true;
+  };
+  const rebasePictureLink = path => {
+    const baseState = { ...(history.state || {}), y: scrollY };
+    delete baseState.picture;
+    history.replaceState(baseState, "", hashWithPicture(null));
+    history.pushState({ picture: true }, "", hashWithPicture(path));
+  };
+  const pictureLinkPath = () => {
+    if (!location.hash.includes("=")) return null;
+    return hashParams().getAll("view").find(v => !COMPARE_VIEW_VALUES.has(v))?.replace(/^\.\//, "") ?? null;
+  };
+  const visiblePicture = img => !img.closest(".pv") && !img.closest("[hidden]") && img.getClientRects().length > 0;
+  const PIC_ROWS = [".asf", ".asw", ".pano", ".mk-shots", ".mk-strip", ".asc", ".scards", ".icsr", ".row", ".srow", ".mk-row", ".brand", ".c", "figure"];
+  const pictureRow = img => {
+    for (const sel of PIC_ROWS) {
+      const row = img.closest(sel);
+      if (row) return row;
+    }
+    return img.parentElement;
+  };
+  const rowPictures = img => {
+    const row = pictureRow(img);
+    return row ? [...row.querySelectorAll("img")].filter(visiblePicture) : [img];
+  };
+  const hrefForPicture = img => {
+    const wrapping = img.closest("a[href]");
+    if (wrapping) return wrapping.href;
+    const tn = img.closest(".tn");
+    const overlay = tn && [...tn.querySelectorAll(":scope > a[href]")].find(a => !a.querySelector("img"));
+    return overlay?.href || img.currentSrc || img.src;
+  };
+  const triggerForPicture = img => {
+    const wrapping = img.closest("a[href]");
+    if (wrapping) return wrapping;
+    const overlay = img.closest(".tn")?.querySelector(":scope > a[href]");
+    return overlay ?? img;
+  };
+  const preparePicture = img => {
+    if (img.closest(".pv")) return;
+    if (!img.closest("a[href]") && !img.closest(".tn")) img.tabIndex = 0;
+  };
+  document.querySelectorAll("img").forEach(preparePicture);
+  new MutationObserver(records => {
+    for (const r of records) for (const n of r.addedNodes) {
+      if (n instanceof HTMLImageElement) preparePicture(n);
+      else if (n instanceof Element) n.querySelectorAll("img").forEach(preparePicture);
+    }
+  }).observe(document.body, { childList: true, subtree: true });
+  const pictureAt = target => {
+    if (!(target instanceof Element) || target.closest(".pv")) return null;
+    if (target instanceof HTMLImageElement) return { img: target, href: hrefForPicture(target), trigger: triggerForPicture(target) };
+    const a = target.closest("a[href]");
+    if (a) {
+      const own = a.querySelector("img");
+      if (own) return { img: own, href: a.href, trigger: a };
+      const tn = a.closest(".tn");
+      const base = tn?.querySelector(":scope > img") || tn?.querySelector("img");
+      if (base) return { img: base, href: a.href, trigger: a };
+    }
+    const cell = target.closest(".iccell, .mk-ic");
+    const img = cell?.querySelector("img");
+    return img ? { img, href: hrefForPicture(img), trigger: img } : null;
+  };
+  let picLoadAbort = null;
+  const updatePictureButtons = () => {
+    const cur = currentPicture();
+    if (!cur) return;
+    pvButtons.prev.disabled = cur.index === 0;
+    pvButtons.next.disabled = cur.index === cur.items.length - 1;
+    if (document.activeElement?.disabled) {
+      (pvButtons.next.disabled ? pvButtons.prev : pvButtons.next).focus({ preventScroll: true });
+      if (document.activeElement?.disabled) pvButtons.full.focus({ preventScroll: true });
+    }
+  };
+  const fittedPictureWidth = () => {
+    const cs = getComputedStyle(pvStage);
+    const maxW = Math.max(1, pvStage.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight));
+    const maxH = Math.max(1, pvStage.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom));
+    const nw = pvImg.naturalWidth || 0, nh = pvImg.naturalHeight || 0;
+    if (!nw || !nh) return Math.min(maxW, pvImg.getBoundingClientRect().width || maxW);
+    return Math.min(nw, maxW, maxH * nw / nh);
+  };
+  const sizeFullPicture = fitWidth => {
+    const cur = currentPicture();
+    const fitted = fitWidth ?? cur?.fitWidth ?? fittedPictureWidth();
+    if (cur) cur.fitWidth = fitted;
+    const width = Math.max(pvImg.naturalWidth || 0, fitted * 2);
+    if (width > 0) pvImg.style.width = width + "px";
+  };
+  const showPicture = () => {
+    const cur = currentPicture();
+    if (!cur) return;
+    const item = cur.items[cur.index];
+    cur.path = picPathOf(item);
+    cur.href = hrefForPicture(item);
+    cur.name = (item.getAttribute("alt") || "").trim() || picFileName(cur.path);
+    picture.attempt += 1;
+    const attempt = picture.attempt;
+    picLoadAbort?.abort();
+    picLoadAbort = new AbortController();
+    pvImg.addEventListener("load", () => {
+      if (picture.phase === PIC.CLOSED || picture.attempt !== attempt || currentPicture()?.path !== cur.path) return;
+      if (picture.phase === PIC.FULL) sizeFullPicture();
+    }, { signal: picLoadAbort.signal });
+    pvImg.style.width = "";
+    pvImg.alt = cur.name;
+    pvImg.removeAttribute("src");
+    pvImg.src = item.getAttribute("src");
+    pvName.textContent = cur.name;
+    pvCount.textContent = (cur.index + 1) + " of " + cur.items.length;
+    picDialog.classList.toggle("full", picture.phase === PIC.FULL);
+    pvStage.scrollTo(0, 0);
+    if (picture.phase === PIC.FULL && pvImg.naturalWidth) sizeFullPicture(fittedPictureWidth());
+    updatePictureButtons();
+  };
+  const openPicture = (found, push) => {
+    const img = found.img ?? found;
+    let items = rowPictures(img);
+    if (!items.includes(img)) items = [img];
+    const index = items.indexOf(img);
+    if (index < 0) return false;
+    const session = {
+      items,
+      index,
+      origin: found.trigger ?? triggerForPicture(img),
+      href: found.href ?? hrefForPicture(img),
+      path: picPathOf(img),
+      pushed: false,
+    };
+    if (picture.phase === PIC.CLOSED) {
+      const moved = movePicture(picture, PIC.FITTED);
+      if (!moved) return false;
+      picture = moved;
+      picture.fitted = session;
+    } else {
+      const slot = picture.phase === PIC.FULL ? "full" : "fitted";
+      picture[slot] = session;
+    }
+    showPicture();
+    if (!picDialog.open) picDialog.showModal();
+    if (push) {
+      session.pushed = pushPictureHash(session.path);
+    } else if (history.state?.picture) {
+      session.pushed = true;
+    } else {
+      rebasePictureLink(session.path);
+      session.pushed = true;
+    }
+    pvButtons.close.focus({ preventScroll: true });
+    return true;
+  };
+  const closePicture = navigate => {
+    const cur = currentPicture();
+    if (!cur) return;
+    const origin = cur.origin;
+    const pushed = cur.pushed;
+    const moved = movePicture(picture, PIC.CLOSED);
+    if (!moved) return;
+    picture = moved;
+    picLoadAbort?.abort();
+    pvImg.removeAttribute("src");
+    if (picDialog.open) picDialog.close();
+    const path = cur.path;
+    setTimeout(() => {
+      let back = origin?.isConnected && origin.checkVisibility() ? origin : null;
+      if (!back && path) {
+        const img = [...document.querySelectorAll("img")].find(x => !x.closest(".pv") && picPathOf(x) === path && visiblePicture(x));
+        if (img) back = triggerForPicture(img);
+      }
+      if (back?.isConnected && back.checkVisibility()) back.focus({ preventScroll: true });
+    }, 0);
+    if (!navigate) return;
+    if (pushed) history.back();
+    else {
+      const state = { ...(history.state || {}) };
+      delete state.picture;
+      history.replaceState(state, "", hashWithPicture(null));
+    }
+  };
+  const moveInPicture = delta => {
+    const cur = currentPicture();
+    if (!cur) return;
+    const next = cur.index + delta;
+    if (next < 0 || next >= cur.items.length) return;
+    cur.index = next;
+    showPicture();
+    replacePictureHash(cur.path);
+    updatePictureButtons();
+  };
+  const keepClickedPoint = (point, before) => {
+    const fx = before.width ? (point.x - before.left) / before.width : .5;
+    const fy = before.height ? (point.y - before.top) / before.height : .5;
+    const after = pvImg.getBoundingClientRect();
+    pvStage.scrollLeft += (after.left + fx * after.width) - point.x;
+    pvStage.scrollTop += (after.top + fy * after.height) - point.y;
+  };
+  const toggleFullPicture = ev => {
+    if (!currentPicture()) return;
+    const rect = pvImg.getBoundingClientRect();
+    const point = { x: ev?.clientX ?? rect.left + rect.width / 2, y: ev?.clientY ?? rect.top + rect.height / 2 };
+    if (picture.phase === PIC.FITTED) {
+      const before = pvImg.getBoundingClientRect();
+      const moved = movePicture(picture, PIC.FULL);
+      if (!moved) return;
+      picture = moved;
+      picDialog.classList.add("full");
+      sizeFullPicture(before.width);
+      keepClickedPoint(point, before);
+    } else if (picture.phase === PIC.FULL) {
+      const moved = movePicture(picture, PIC.FITTED);
+      if (!moved) return;
+      picture = moved;
+      pvImg.style.width = "";
+      picDialog.classList.remove("full");
+      pvStage.scrollTo(0, 0);
+    }
+  };
+  document.addEventListener("click", e => {
+    if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+    const found = pictureAt(e.target);
+    if (!found || !visiblePicture(found.img)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    openPicture(found, true);
+  });
+  document.addEventListener("keydown", e => {
+    if (picture.phase !== PIC.CLOSED || !(e.key === "Enter" || e.key === " ")) return;
+    if (!(e.target instanceof HTMLImageElement) || e.target.closest(".pv") || !visiblePicture(e.target)) return;
+    e.preventDefault();
+    openPicture({ img: e.target, href: hrefForPicture(e.target), trigger: triggerForPicture(e.target) }, true);
+  });
+  picDialog.addEventListener("cancel", e => {
+    e.preventDefault();
+    closePicture(true);
+  });
+  picDialog.addEventListener("close", () => {
+    if (picture.phase !== PIC.CLOSED) closePicture(true);
+  });
+  picDialog.addEventListener("click", e => {
+    const act = e.target.closest("[data-pv]")?.dataset.pv;
+    if (act === "prev") moveInPicture(-1);
+    else if (act === "next") moveInPicture(1);
+    else if (act === "full") toggleFullPicture(e);
+    else if (act === "open") { const cur = currentPicture(); if (cur) window.open(cur.href, "_blank", "noopener"); }
+    else if (act === "close") closePicture(true);
+  });
+  pvImg.addEventListener("click", e => toggleFullPicture(e));
+  picDialog.addEventListener("keydown", e => {
+    if (e.key === "ArrowLeft") { e.preventDefault(); moveInPicture(-1); }
+    else if (e.key === "ArrowRight") { e.preventDefault(); moveInPicture(1); }
+  });
+  let picTouch = null;
+  pvStage.addEventListener("touchstart", e => {
+    const t = e.changedTouches[0];
+    picTouch = { x: t.clientX, y: t.clientY };
+  }, { passive: true });
+  pvStage.addEventListener("touchend", e => {
+    if (!picTouch || picture.phase !== PIC.FITTED) return;
+    const t = e.changedTouches[0];
+    const dx = t.clientX - picTouch.x, dy = t.clientY - picTouch.y;
+    picTouch = null;
+    if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.2) moveInPicture(dx < 0 ? 1 : -1);
+  }, { passive: true });
+  let pictureLinkTries = 0, pictureLinkLast = null, pictureLinkTimer = 0;
+  const syncPictureLink = () => {
+    clearTimeout(pictureLinkTimer);
+    const path = pictureLinkPath();
+    if (path !== pictureLinkLast) { pictureLinkLast = path; pictureLinkTries = 0; }
+    if (!path) {
+      if (picture.phase !== PIC.CLOSED) closePicture(false);
+      return;
+    }
+    if (currentPicture()?.path === path) return;
+    const img = [...document.querySelectorAll("img")].find(x => !x.closest(".pv") && picPathOf(x) === path);
+    if (img) {
+      pictureLinkTries = 0;
+      openPicture({ img, href: hrefForPicture(img) }, false);
+      return;
+    }
+    if (pictureLinkTries++ < 12) pictureLinkTimer = setTimeout(syncPictureLink, 50);
+    else if (picture.phase !== PIC.CLOSED) closePicture(false);
+  };
   let scrollWrite = 0;
   addEventListener("scroll", () => {
     if (selfScrolling()) return;
@@ -8045,6 +8386,7 @@ const DESIGN_SCRIPT: &str = r##"
     const y = typeof history.state?.y === "number" ? history.state.y : null;
     if (target && y == null && jump(target, true)) writeHash(target, false);
     else if (y != null) { markSelfScroll(); scrollTo(0, y); }
+    syncPictureLink();
   };
   document.querySelector(".fb").addEventListener("change", () => {
     apply();
@@ -8068,6 +8410,7 @@ input[type=radio]{position:absolute;opacity:0}.fb{position:sticky;top:0;z-index:
 .tl{margin-top:4px;font-size:11px;line-height:1.4;color:var(--muted);max-width:min(448px,42vw)}.b .tl{max-width:calc(390px*var(--s))}h3.rs{font-size:17px;margin:26px 0 0}h4.sub,.row h4{font-size:13px;margin:16px 0 0;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}.pr .s.n .sh{width:150px;max-height:325px}.pr .s.w .sh{width:340px;max-height:260px}.pr .s.w figcaption{max-width:340px}.lv .tn{position:relative;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.lv,.lv .tn{max-width:100%}.lv .tn img[width]{width:100%;height:auto}.lv .tn a{position:absolute;inset:0}.lv figcaption a{color:var(--accent)}figcaption{margin-top:6px;font-size:12px;color:var(--muted);max-width:calc(390px*var(--s))}.xref{margin:4px 0 0;color:var(--muted);font-size:12px;line-height:1.4;overflow-wrap:anywhere}.row>p.xref{display:block;-webkit-line-clamp:unset;overflow:visible}.xref a{color:var(--accent);text-decoration:none}
 .s .sh{border-radius:12px;border:1px solid var(--hair);overflow:hidden;background:#fff}.s.n .sh{width:200px;max-height:440px;overflow-y:auto}.s.w .sh{width:min(560px,100%);max-height:380px;overflow-y:auto}.s img{display:block;width:100%}.s figcaption{max-width:min(560px,100%)}.s.n figcaption{max-width:200px}.s .xref{max-width:min(560px,100%)}.s.n .xref{max-width:200px}.s span{color:var(--muted)}
 bdi{unicode-bidi:isolate}.note{color:var(--muted)}.asf{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px;margin-top:8px}.asf7{grid-template-columns:repeat(7,minmax(0,1fr))}.asf8{grid-template-columns:repeat(8,minmax(0,1fr))}.asw{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:8px}.asf img,.asw img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc{display:grid;grid-template-columns:61fr 39fr;gap:12px;align-items:start;margin-top:12px}.asc img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc figcaption{max-width:none}@media (max-width:900px){.asc{grid-template-columns:1fr}.asf,.asf7,.asf8{grid-template-columns:repeat(3,minmax(0,1fr))}.asw{grid-template-columns:1fr}}.prow{width:100%}.flowrow{width:auto;min-width:0}.prow .fs{flex-wrap:nowrap;align-items:center;overflow-x:auto;padding:2px 2px 8px}.prow .fs>*{flex:none}.pair.w .sh{width:min(440px,40vw);max-width:100%;max-height:280px}.pair.n .sh{width:180px;max-height:390px}.sh.none{display:flex;align-items:center;justify-content:center;height:180px;color:var(--muted);font-size:13px;background:var(--surface)}.arr{font-size:22px;color:var(--muted)}.icstrip{border-radius:10px;border:1px solid var(--hair);padding:10px 12px;margin-top:8px}.icg-l{background:#fff;color:#26272b}.icg-d{background:#14161a;color:#e6e7ea}.icsn{font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;opacity:.65;margin-bottom:8px}.icsr{display:flex;gap:14px;align-items:flex-end;overflow-x:auto;padding-bottom:4px}.iccell{display:flex;flex-direction:column;gap:4px;flex:none;align-items:center}.iccell img{display:block;object-fit:contain}.iccap{font-size:11px;opacity:.75}.sysgrid{display:flex;flex-wrap:wrap;gap:16px;margin-top:8px}.sysgrid .syscrow{margin-top:0;flex:1 1 300px;max-width:700px;min-width:min(280px,100%)}.syscols{display:flex;gap:10px;margin-top:8px;flex-wrap:wrap}.syscell{flex:1 1 120px;max-width:320px;border:1px solid var(--hair);border-radius:10px;padding:10px;display:flex;flex-direction:column;gap:6px}.sysl{font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}.swatch{height:44px;border-radius:7px;border:1px solid var(--hair)}.sysv{font-size:12px;color:var(--muted)}.sysc{font-size:11px;color:var(--muted)}.sysample{margin-top:8px;overflow-wrap:anywhere}.wb .tn{position:relative;width:min(448px,42vw);max-width:100%;aspect-ratio:1280/800;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.wb .tn img{transform:scale(.35);transform-origin:0 0}.wb .tn a{position:absolute;inset:0}.wb .tn img.ph{position:absolute;left:50%;margin-left:-195px;transform:scale(.33);transform-origin:50% 0}@media (max-width:900px){.prow .fs{flex-wrap:wrap}.flowrow{width:100%}}
+dialog.pv{position:fixed;inset:0;width:100vw;height:100vh;max-width:none;max-height:none;margin:0;padding:0;border:0;background:var(--bg);color:var(--ink);display:grid;grid-template-rows:auto 1fr;overflow:hidden}dialog.pv:not([open]){display:none}dialog.pv::backdrop{background:rgba(0,0,0,.58)}.pvbar{display:flex;gap:12px;align-items:center;justify-content:space-between;padding:10px 14px;border-bottom:1px solid var(--hair);background:var(--surface)}.pvmeta{display:flex;gap:10px;align-items:baseline;min-width:0}.pvname{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.pvcount{color:var(--muted);font-size:12px;white-space:nowrap}.pvbtns{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}.pvbtns button{font:600 13px/1 system-ui,sans-serif;color:var(--ink);background:var(--bg);border:1px solid var(--hair);border-radius:8px;padding:8px 10px;cursor:pointer}.pvbtns button:disabled{opacity:.42;cursor:default}.pvbtns button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.pvstage{min-height:0;display:flex;overflow:auto;padding:16px}.pvstage img{flex:none;margin:auto;max-width:100%;max-height:100%;object-fit:contain;cursor:zoom-in;background:var(--surface)}dialog.pv.full .pvstage img{max-width:none;max-height:none;cursor:zoom-out}.pane img{cursor:zoom-in}.pane a img{cursor:pointer}#cmpd img{cursor:zoom-in}#cmpd a img{cursor:pointer}@media (max-width:700px){.pvbar{align-items:flex-start;padding:8px}.pvbtns{gap:6px}.pvbtns button{padding:7px 8px;font-size:12px}.pvstage{padding:8px}}
 details.c>summary{list-style:none;cursor:pointer;display:flex;align-items:baseline;gap:8px}details.c>summary::-webkit-details-marker{display:none}details.c>summary::before{content:"";width:7px;height:7px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:translateY(-2px) rotate(-45deg);transition:transform .15s;flex:none;align-self:center}details.c[open]>summary::before{transform:translateY(-3px) rotate(45deg)}details.c>summary>*{margin-bottom:0}details.c>summary>h3,details.c>summary>h4.sub{margin:0}details.c.l2{margin-top:22px}details.c.l3{margin-top:14px}details.c.l1>summary{border-top:1px solid var(--hair);margin-top:40px;padding-top:8px}details.c.l1>summary>h2.g{border-top:0;margin:0;padding:0}.xa{display:flex;gap:8px;margin:14px 0 0}.xa button{font:600 12px/1 system-ui,sans-serif;color:var(--muted);background:var(--surface);border:1px solid var(--hair);border-radius:8px;padding:7px 10px;cursor:pointer}.jumped{outline:2px solid var(--accent);outline-offset:3px;animation:jumpmark 1.8s ease-out}@keyframes jumpmark{0%,70%{outline-color:var(--accent)}100%{outline-color:transparent}}@media (prefers-reduced-motion:reduce){details.c>summary::before{transition:none}.jumped{animation:none}}
 "##;
 

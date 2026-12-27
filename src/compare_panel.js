@@ -127,6 +127,13 @@
 
   const writeState = () => {
     const p = hashParams();
+    const pictureView = p.getAll("view").find(v => {
+      if (VIEW_STATES.has(v)) return false;
+      const want = v.replace(/^\.\//, "");
+      return [...document.querySelectorAll("img")].some(
+        img => (img.getAttribute("src") || "").replace(/^\.\//, "") === want
+      );
+    });
     for (const name of ["loc", "type", "part"]) {
       const v = checkedVal(name);
       if (v !== null) p.set(name, v);
@@ -144,6 +151,7 @@
     } else {
       for (const k of ["cmp", "order", "hide", "w", "view"]) p.delete(k);
     }
+    if (pictureView) p.append("view", pictureView);
     const next = p.size
       ? "#" + p.toString().replace(/%2C/g, ",")
       : location.pathname + location.search;

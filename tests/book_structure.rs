@@ -3793,7 +3793,7 @@ fn compare_panel_default_order_follows_primary_country_without_store_cards() {
 
     let mut br = Browser::launch();
     let page = br.page(&format!(
-        "file://{}#part=compare&cmp=us-plate-hero",
+        "file://{}#part=compare&cmp=us-plate-hero&view=frames",
         root.join("book/design.html").display()
     ));
     br.set_viewport(&page, 1440, 900, false);
@@ -3939,6 +3939,473 @@ fn short_flow_rows_share_lines_level_pictures_and_wide_flows_scroll_inside() {
     assert!(
         top_diff < 1.0 && left_diff < 1.0,
         "a hidden row leaves no gap: before {before_a}, after {after_b}"
+    );
+}
+
+#[test]
+fn large_picture_view_opens_moves_zooms_closes_and_restores() {
+    let _guard = test_lock();
+    let dir = mk();
+    let root = dir.path();
+    let s = load(&root.join("appbook.yaml"));
+    build(&s, root);
+
+    let mut br = Browser::launch();
+    let page = br.page(&format!(
+        "file://{}#part=store",
+        root.join("book/design.html").display()
+    ));
+    br.set_viewport(&page, 1440, 900, false);
+    br.eval(&page, "scrollTo(0, 420); true");
+    sleep(Duration::from_millis(180));
+    let first = br.eval(
+        &page,
+        r##"(() => {
+          const a = document.querySelector('.pa .asf a');
+          window.__pvFirst = a;
+          a.click();
+          return { src: a.querySelector('img').getAttribute('src'), y: scrollY };
+        })()"##,
+    );
+    let before_y = first["y"].as_f64().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if br.eval(&page, "!!document.querySelector('dialog.pv')?.open") == json!(true) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "picture dialog did not open");
+        sleep(Duration::from_millis(30));
+    }
+    let opened = br.eval(
+        &page,
+        r##"(() => {
+          const d = document.querySelector('dialog.pv');
+          const img = d.querySelector('.pvstage img');
+          return {
+            count: d.querySelector('.pvcount').textContent,
+            src: img.getAttribute('src'),
+            view: new URLSearchParams(location.hash.slice(1)).getAll('view').at(-1),
+            prev: d.querySelector('[data-pv="prev"]').disabled,
+            next: d.querySelector('[data-pv="next"]').disabled,
+            y: scrollY,
+          };
+        })()"##,
+    );
+    assert_eq!(opened["count"], json!("1 of 2"), "first size group opens");
+    assert_eq!(
+        opened["view"].as_str().unwrap(),
+        first["src"].as_str().unwrap().trim_start_matches("./"),
+        "the address carries the picture path"
+    );
+    assert_eq!(opened["prev"], json!(true));
+    assert_eq!(opened["next"], json!(false));
+    assert!(
+        (opened["y"].as_f64().unwrap() - before_y).abs() < 0.5,
+        "opening does not scroll"
+    );
+
+    br.eval(
+        &page,
+        r#"document.querySelector('dialog.pv [data-pv="next"]').click(); true"#,
+    );
+    let moved = br.eval(
+        &page,
+        r##"(() => {
+          const d = document.querySelector('dialog.pv');
+          return {
+            count: d.querySelector('.pvcount').textContent,
+            prev: d.querySelector('[data-pv="prev"]').disabled,
+            next: d.querySelector('[data-pv="next"]').disabled,
+          };
+        })()"##,
+    );
+    assert_eq!(
+        moved["count"],
+        json!("2 of 2"),
+        "next stays inside the size group"
+    );
+    assert_eq!(moved["prev"], json!(false));
+    assert_eq!(moved["next"], json!(true), "no wrapping at the end");
+    br.eval(
+        &page,
+        r#"document.querySelector('dialog.pv [data-pv="next"]').click(); true"#,
+    );
+    assert_eq!(
+        br.eval(
+            &page,
+            "document.querySelector('dialog.pv .pvcount').textContent"
+        ),
+        json!("2 of 2"),
+        "the disabled end does not wrap"
+    );
+    br.eval(
+        &page,
+        r#"document.querySelector('dialog.pv').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true })); true"#,
+    );
+    assert_eq!(
+        br.eval(
+            &page,
+            "document.querySelector('dialog.pv .pvcount').textContent"
+        ),
+        json!("1 of 2"),
+        "arrow keys move"
+    );
+    br.eval(
+        &page,
+        r#"document.querySelector('dialog.pv').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })); true"#,
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if br.eval(
+            &page,
+            "document.querySelector('dialog.pv .pvstage img').complete && document.querySelector('dialog.pv .pvstage img').naturalWidth > 0",
+        ) == json!(true)
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "large picture did not load");
+        sleep(Duration::from_millis(30));
+    }
+    let zoom = br.eval(
+        &page,
+        r##"(() => {
+          const d = document.querySelector('dialog.pv');
+          const img = d.querySelector('.pvstage img');
+          const fitted = img.getBoundingClientRect().width;
+          d.querySelector('[data-pv="full"]').click();
+          const full = img.getBoundingClientRect().width;
+          const inFull = d.classList.contains('full');
+          img.click();
+          return { fitted, full, inFull, fittedAgain: !d.classList.contains('full') };
+        })()"##,
+    );
+    assert!(
+        zoom["inFull"].as_bool().unwrap(),
+        "full size state is named"
+    );
+    assert!(
+        zoom["full"].as_f64().unwrap() >= zoom["fitted"].as_f64().unwrap() * 2.0 - 1.0,
+        "full size is at least twice the fitted width: {zoom}"
+    );
+    assert!(
+        zoom["fittedAgain"].as_bool().unwrap(),
+        "clicking the picture toggles back"
+    );
+    let opened_file = br.eval(
+        &page,
+        r##"(() => {
+          const d = document.querySelector('dialog.pv');
+          const src = d.querySelector('.pvstage img').getAttribute('src');
+          const a = [...document.querySelectorAll('.pa .asf a')].find(x => x.querySelector('img').getAttribute('src') === src);
+          window.__openedFile = null;
+          window.open = u => { window.__openedFile = u; return null; };
+          d.querySelector('[data-pv="open"]').click();
+          return { opened: window.__openedFile, expected: a.href };
+        })()"##,
+    );
+    assert_eq!(
+        opened_file["opened"], opened_file["expected"],
+        "Open file keeps the picture's old click destination"
+    );
+
+    for key_type in ["keyDown", "keyUp"] {
+        br.rpc(
+            "Input.dispatchKeyEvent",
+            json!({ "type": key_type, "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27, "nativeVirtualKeyCode": 27 }),
+            Some(&page),
+        );
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if br.eval(&page, "!document.querySelector('dialog.pv')?.open && !(new URLSearchParams(location.hash.slice(1)).getAll('view').at(-1) ?? null)") == json!(true) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Escape did not close the picture"
+        );
+        sleep(Duration::from_millis(30));
+    }
+    let closed = br.eval(
+        &page,
+        r##"(() => ({
+          focus: document.activeElement === window.__pvFirst,
+          view: new URLSearchParams(location.hash.slice(1)).getAll('view').at(-1) ?? null,
+          y: scrollY,
+        }))()"##,
+    );
+    assert_eq!(closed["focus"], json!(true), "focus returns to the picture");
+    assert_eq!(
+        closed["view"],
+        json!(null),
+        "closing removes the picture path"
+    );
+    assert!(
+        (closed["y"].as_f64().unwrap() - before_y).abs() < 2.0,
+        "the page behind keeps its scroll position: {closed}"
+    );
+
+    br.eval(&page, "window.__pvFirst.click(); true");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if br.eval(&page, "!!document.querySelector('dialog.pv')?.open") == json!(true) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "picture did not reopen");
+        sleep(Duration::from_millis(30));
+    }
+    br.eval(&page, "history.back(); true");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if br.eval_during_navigation(&page, "!document.querySelector('dialog.pv')?.open")
+            == json!(true)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "browser Back did not close the picture"
+        );
+        sleep(Duration::from_millis(30));
+    }
+    sleep(Duration::from_millis(120));
+    let after_back = br.eval(&page, "scrollY");
+    assert!(
+        (after_back.as_f64().unwrap() - before_y).abs() < 2.0,
+        "browser Back restores the scroll position: before {before_y}, after {after_back}"
+    );
+
+    let jumped = br.eval(
+        &page,
+        r##"(() => {
+          const a = [...document.querySelectorAll('.nav a[href^="#"]')].find(x => x.hash && !x.hash.includes('='));
+          if (!a) return { missing: true };
+          a.click();
+          return { hash: location.hash, jumped: !!document.querySelector('.jumped') };
+        })()"##,
+    );
+    assert_ne!(
+        jumped["missing"],
+        json!(true),
+        "a jump link exists after closing"
+    );
+    assert!(
+        jumped["hash"].as_str().unwrap().contains("to="),
+        "jump links still write their target: {jumped}"
+    );
+    assert_eq!(
+        jumped["jumped"],
+        json!(true),
+        "jump links still flash their target"
+    );
+}
+
+#[test]
+fn large_picture_view_links_filters_and_modified_clicks() {
+    let _guard = test_lock();
+    let dir = mk();
+    let root = dir.path();
+    let web_capture = root.join("book/shots/boards/web-home-1280.jpg");
+    fs::create_dir_all(web_capture.parent().unwrap()).unwrap();
+    fs::copy(root.join("web-shots/home-1280.jpg"), web_capture).unwrap();
+    let s = load(&root.join("appbook.yaml"));
+    build(&s, root);
+    let book = root.join("book/design.html");
+
+    let mut br = Browser::launch();
+    let page = br.page(&format!("file://{}#part=store", book.display()));
+    br.eval(
+        &page,
+        r##"(() => {
+          const a = document.querySelector('.pa .asf a');
+          a.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0, ctrlKey: true }));
+          return true;
+        })()"##,
+    );
+    sleep(Duration::from_millis(120));
+    assert_eq!(
+        br.eval(&page, "!!document.querySelector('dialog.pv')?.open"),
+        json!(false),
+        "a modified click keeps the old file opening"
+    );
+
+    br.set_viewport(&page, 390, 844, true);
+    br.eval(&page, "document.querySelector('.pa .asf a').click(); true");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if br.eval(&page, "!!document.querySelector('dialog.pv')?.open") == json!(true) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "picture did not open at 390px");
+        sleep(Duration::from_millis(30));
+    }
+    let mobile = br.eval(
+        &page,
+        r##"(() => {
+          const r = document.querySelector('dialog.pv').getBoundingClientRect();
+          return { w: r.width, overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth };
+        })()"##,
+    );
+    assert!(
+        (mobile["w"].as_f64().unwrap() - 390.0).abs() < 0.5,
+        "dialog fits the phone width"
+    );
+    assert!(
+        mobile["overflow"].as_i64().unwrap() <= 0,
+        "dialog does not widen the page"
+    );
+    br.eval(
+        &page,
+        "document.querySelector('dialog.pv [data-pv=\"close\"]').click(); true",
+    );
+    sleep(Duration::from_millis(120));
+
+    let filter_page = br.page(&format!("file://{}#part=web&type=live", book.display()));
+    let filtered = br.eval(
+        &filter_page,
+        r##"(() => {
+          const row = [...document.querySelectorAll('.pw .prow')].find(r => [...r.querySelectorAll('img')].some(x => !x.closest('[hidden]') && x.getClientRects().length));
+          const all = [...row.querySelectorAll('img')].length;
+          const visibleImgs = [...row.querySelectorAll('img')].filter(x => !x.closest('[hidden]') && x.getClientRects().length);
+          visibleImgs[0].click();
+          const d = document.querySelector('dialog.pv');
+          return { all, visible: visibleImgs.length, open: !!d?.open, count: d?.querySelector('.pvcount').textContent ?? '' };
+        })()"##,
+    );
+    assert!(filtered["open"].as_bool().unwrap(), "a live picture opens");
+    assert!(
+        filtered["visible"].as_u64().unwrap() < filtered["all"].as_u64().unwrap(),
+        "the live filter hides at least one row picture: {filtered}"
+    );
+    assert_eq!(
+        filtered["count"],
+        json!(format!("1 of {}", filtered["visible"].as_u64().unwrap())),
+        "hidden pictures are skipped in the count"
+    );
+
+    let cmp_page = br.page(&format!(
+        "file://{}#part=compare&cmp=us-plate-hero",
+        book.display()
+    ));
+    let compared = br.eval(
+        &cmp_page,
+        r##"(() => {
+          const a = document.querySelector('#cmpd .mk-shots a');
+          a.click();
+          const d = document.querySelector('dialog.pv');
+          return { open: !!d?.open, count: d?.querySelector('.pvcount').textContent ?? '', views: new URLSearchParams(location.hash.slice(1)).getAll('view') };
+        })()"##,
+    );
+    assert!(
+        compared["open"].as_bool().unwrap(),
+        "a Compare side-panel picture opens"
+    );
+    assert!(
+        compared["count"].as_str().unwrap().starts_with("1 of "),
+        "Compare pictures keep their own row count: {compared}"
+    );
+    assert_eq!(
+        compared["views"][0],
+        json!("frames"),
+        "a compare card view survives beside the picture path: {compared}"
+    );
+    assert_eq!(
+        compared["views"].as_array().unwrap().len(),
+        2,
+        "the picture path is the second view value: {compared}"
+    );
+
+    let icons_page = br.page(&format!("file://{}#part=icons", book.display()));
+    let keyed = br.eval(
+        &icons_page,
+        r##"(() => {
+          const img = [...document.querySelectorAll('.pi img')].find(x => x.getClientRects().length);
+          img.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+          return { open: !!document.querySelector('dialog.pv')?.open, tab: img.tabIndex };
+        })()"##,
+    );
+    assert_eq!(keyed["tab"], json!(0), "a direct picture is focusable");
+    assert_eq!(keyed["open"], json!(true), "Enter opens a direct picture");
+
+    let src = br
+        .eval(
+            &page,
+            "document.querySelector('.pa .asf img').getAttribute('src')",
+        )
+        .as_str()
+        .unwrap()
+        .trim_start_matches("./")
+        .to_string();
+    let direct = br.page(&format!("file://{}#part=store&view={src}", book.display()));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if br.eval(&direct, "!!document.querySelector('dialog.pv')?.open") == json!(true) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "direct picture link did not open"
+        );
+        sleep(Duration::from_millis(30));
+    }
+    let linked = br.eval(
+        &direct,
+        r##"(() => ({
+          src: document.querySelector('dialog.pv .pvstage img').getAttribute('src'),
+          state: !!(history.state && history.state.picture),
+        }))()"##,
+    );
+    assert_eq!(
+        linked["src"].as_str().unwrap().trim_start_matches("./"),
+        src
+    );
+    assert_eq!(
+        linked["state"],
+        json!(true),
+        "the link is rebased onto its own history entry"
+    );
+    br.eval(
+        &direct,
+        "document.querySelector('dialog.pv [data-pv=\"close\"]').click(); true",
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if br.eval_during_navigation(&direct, "!document.querySelector('dialog.pv')?.open && !(new URLSearchParams(location.hash.slice(1)).getAll('view').at(-1) ?? null)")
+            == json!(true)
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "direct link Close did not close");
+        sleep(Duration::from_millis(30));
+    }
+    assert_eq!(
+        br.eval(
+            &direct,
+            "new URLSearchParams(location.hash.slice(1)).getAll('view').at(-1) ?? null"
+        ),
+        json!(null),
+        "closing a direct link removes its view path"
+    );
+
+    let bad = br.page(&format!(
+        "file://{}#part=store&view=shots/not-there.jpg",
+        book.display()
+    ));
+    sleep(Duration::from_millis(700));
+    let unknown = br.eval(
+        &bad,
+        r##"(() => ({ open: !!document.querySelector('dialog.pv')?.open, filters: !!document.querySelector('.fb') }))()"##,
+    );
+    assert_eq!(
+        unknown["open"],
+        json!(false),
+        "an unknown path opens nothing"
+    );
+    assert_eq!(
+        unknown["filters"],
+        json!(true),
+        "an unknown path breaks nothing"
     );
 }
 

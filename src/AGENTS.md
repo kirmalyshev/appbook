@@ -21,6 +21,7 @@
   interview and the skill's `appbook missing` call pick it up.
 - Reviews are shown raw (lowest-rated below five stars, and five-star), never summarised; Creatives show `creatives/<slug>/` images, the http(s) `sources.creatives` and one Meta Ad Library search per country. A new library link needs a search URL verified to open without login.
 - Every value that reaches HTML goes through `e()`; a test fails on a raw `<` from a competitor name.
+- Pictures open in the book's own `<dialog>` viewer (row-local Previous/Next, fitted/full as one explicit state machine, `view=` in the hash); modified clicks keep the old direct file opening.
 - No part is wider than the window, at 390, 768 and 1440 px (`no_part_is_wider_than_the_window`): what cannot wrap scrolls inside its own row.
 - `captures.beside` uses the one beside index both ways: Reference-member captures add an Informed by jump under the board and Used in links under the Reference picture; outside captures stay linkless, Reference off means no links, and language/width variants collapse to one return screen.
 - A tile shows its own board's capture or none (`Captures` in `books.rs`): the exact file name, then the board's folders found in the capture's path inside the project, the nearest counting most, then the shortest way; another language's capture, a tie and a capture that fits another board of that name as well or better are refused. A capture index is built once per folder set, never searched per board.

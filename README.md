@@ -32,6 +32,8 @@ The agent installs appbook, asks you three questions, and builds both books.
 
 Links inside `design.html` may name a section id or a tile's logical key. Following one opens its part and collapsed sections, clears only Locale or Design type when one hides the target, marks the target briefly (without motion under reduced motion), and writes the target as `to=` in the hash, so Back returns and a copied link opens the same place. Bare `#section` links from older books still work.
 
+A plain click or Enter on a picture opens it large in a dialog on the same page, with Previous/Next inside its row, a full-size toggle, and its path in `view=` for a copied link. Ctrl/Cmd/Shift and middle clicks still open the file directly; Esc, Close, or Back returns to the page exactly where it was.
+
 ## Install details
 
 The no-agent install is one shell command:
