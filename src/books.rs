@@ -3804,21 +3804,52 @@ fn html_text(raw: &str) -> Option<String> {
 
 /// `title` without the app's name at its end, which counts as the app's only behind a separator: `Goal | Meal`, not
 /// `PreMeal`, not `Order a Meal`. None when nothing else is left.
-fn without_app_name(title: &str, app: &str) -> Option<String> {
-    let Some(before) = title.strip_suffix(app).filter(|_| !app.is_empty()) else {
-        return Some(title.to_string());
-    };
+const NAME_SEPARATORS: [char; 6] = ['|', '-', '–', '—', '·', '•'];
+
+fn app_name_at_end(title: &str, app: &str) -> Option<Option<String>> {
+    let before = title.strip_suffix(app)?;
     let own = before.trim_end();
     if own.is_empty() {
-        return None;
+        return Some(Some(String::new()));
     }
-    let bare = own.trim_end_matches(['|', '-', '\u{2013}', '\u{2014}', '\u{00b7}', '\u{2022}', ':']);
+    let bare = own.trim_end_matches(NAME_SEPARATORS);
     // a hyphen with no space on either side joins one word
     let apart = own.ends_with('|') || own.len() < before.len() || bare.ends_with(' ');
     if bare.len() == own.len() || !apart {
+        return None;
+    }
+    Some(Some(bare.trim_end().to_string()))
+}
+
+fn app_name_at_start(title: &str, app: &str) -> Option<Option<String>> {
+    let after = title.strip_prefix(app)?;
+    let rest = after.trim_start();
+    if rest.is_empty() {
+        return Some(Some(String::new()));
+    }
+    let bare = rest.trim_start_matches(NAME_SEPARATORS);
+    let apart = rest.starts_with('|') || rest.len() < after.len() || bare.starts_with(' ');
+    if bare.len() == rest.len() || !apart {
+        return None;
+    }
+    Some(Some(bare.trim_start().to_string()))
+}
+
+fn without_app_name(title: &str, app: &str) -> Option<String> {
+    if app.is_empty() {
         return Some(title.to_string());
     }
-    Some(bare.trim_end().to_string()).filter(|t| !t.is_empty())
+    let mut t = title.to_string();
+    if let Some(stripped) = app_name_at_start(title, app).flatten() {
+        t = stripped;
+    }
+    if let Some(stripped) = app_name_at_end(&t, app).flatten() {
+        t = stripped;
+    }
+    if t == title {
+        return Some(title.to_string());
+    }
+    Some(t).filter(|x| !x.is_empty())
 }
 
 /// What a board says about itself: its `<title>` without the app's name, and its `<meta name="description">`. Only the
