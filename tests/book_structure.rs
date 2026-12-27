@@ -716,7 +716,7 @@ fn freshness_marks_stale_board_captures_and_uses_the_shared_threshold() {
         shots.join("home-fresh-390.jpg"),
         root.join("custom/onboarding-2-goal-390.jpg"),
         root.join("custom/home-own-fresh-390.jpg"),
-        root.join("live/onboarding-1-welcome-390.jpg"),
+        root.join("live/home-live-390.jpg"),
     ] {
         fs::write(&file, "jpg").unwrap();
         set_mtime(&file, base);
@@ -749,6 +749,14 @@ fn freshness_marks_stale_board_captures_and_uses_the_shared_threshold() {
             .replace("<title>Today", "<title>Own fresh"),
     )
     .unwrap();
+    let live_board = root.join("boards/home-live.html");
+    fs::write(
+        &live_board,
+        home_html
+            .replace(r#"<link rel="stylesheet" href="board.css">"#, "")
+            .replace("<title>Today", "<title>Live"),
+    )
+    .unwrap();
     set_mtime(&fresh_board, base + 1);
     set_mtime(&own_fresh_board, base + 1);
 
@@ -770,7 +778,7 @@ fn freshness_marks_stale_board_captures_and_uses_the_shared_threshold() {
     assert!(fresh.contains("Older than its board"), "{fresh}");
     let own_fresh = figure_with_key(&html, "boards/home-own-fresh");
     assert!(!own_fresh.contains("Older than its board"), "{own_fresh}");
-    let live = figure_with_key(&html, "boards/onboarding-1-welcome");
+    let live = figure_with_key(&html, "boards/home-live");
     assert!(live.contains("class=\"cap\""), "{live}");
     assert!(!live.contains("Older than its board"), "{live}");
 
