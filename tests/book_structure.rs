@@ -2727,19 +2727,19 @@ fn compare_side_panel_review_fixes_anchor_order_focus_fallback_and_top_padding()
         json!({ "part": "compare", "sets": ["de-coach-chat"] })
     );
 
-    // Also from empty hash (open design.html -> switch to Store -> add store-en -> reload keeps Store).
+    // Also from empty hash (open design.html -> switch to Store -> add the first store-en size set -> reload keeps Store).
     let plain = br.page(&design_url);
     br.pick(&plain, "part", "store");
     br.eval(
         &plain,
-        r#"document.querySelector('.pa button[data-cmp="store-en"]').click()"#,
+        r#"document.querySelector('.pa button[data-cmp="store-en-180x390"]').click()"#,
     );
     let store_href = br
         .eval(&plain, "location.href")
         .as_str()
         .unwrap()
         .to_string();
-    assert!(store_href.contains("part=store") && store_href.contains("cmp=store-en"));
+    assert!(store_href.contains("part=store") && store_href.contains("cmp=store-en-180x390"));
 
     // 2. Reordering (buttons AND pointer drag) keeps hidden apps in their original places.
     let order_page = br.page(&format!(
@@ -3688,7 +3688,7 @@ fn compare_card_views_show_all_card_competitors_not_sold_fallback_and_country_cl
 
     // Card views size the panel by the number of country columns (3 US sets -> 1 country column = 340 px, not 760 px)
     let sized = br.page(&format!(
-        "{design_url}#part=compare&cmp=us-plate-hero,us-coach-chat,store-en"
+        "{design_url}#part=compare&cmp=us-plate-hero,us-coach-chat,store-en-180x390"
     ));
     br.set_viewport(&sized, 1440, 900, false);
     let frames_w = br
@@ -3805,6 +3805,117 @@ fn compare_panel_default_order_follows_primary_country_without_store_cards() {
 }
 
 #[test]
+fn short_flow_rows_share_lines_level_pictures_and_wide_flows_scroll_inside() {
+    let _guard = test_lock();
+    let dir = mk();
+    let root = dir.path();
+    let yaml_path = root.join("appbook.yaml");
+    let text = fs::read_to_string(&yaml_path).unwrap();
+    let short_list = "boards: [boards/onboarding-1-welcome.html, boards/onboarding-2-goal.html, boards/onboarding-3-plan.html, boards/en/paywall.html]";
+    let wide_list = "boards: [boards/onboarding-1-welcome.html, boards/onboarding-2-goal.html, boards/onboarding-3-plan.html, boards/en/paywall.html, boards/onboarding-1-welcome.html, boards/onboarding-2-goal.html, boards/en/paywall.html]";
+    assert!(text.contains(short_list), "demo flow list changed");
+    fs::write(&yaml_path, text.replace(short_list, wide_list)).unwrap();
+    let s = load(&yaml_path);
+    build(&s, root);
+
+    let mut br = Browser::launch();
+    let page = br.page(&format!(
+        "file://{}#part=mobile",
+        root.join("book/design.html").display()
+    ));
+    let facts_js = r##"(() => {
+      const rows = [...document.querySelectorAll(".pm .flowrow")].map(row => {
+        const r = row.getBoundingClientRect();
+        const fs = row.querySelector(".fs");
+        const f = fs.getBoundingClientRect();
+        return {
+          title: row.querySelector("h3")?.textContent ?? "",
+          left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width,
+          fsTop: f.top, fsScroll: fs.scrollWidth - fs.clientWidth,
+          hidden: row.hidden,
+        };
+      });
+      const overlap = (a, b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+      let overlaps = 0;
+      for (let i = 0; i < rows.length; i++) for (let j = i + 1; j < rows.length; j++) {
+        if (overlap(rows[i], rows[j])) overlaps++;
+      }
+      return {
+        rows,
+        overlaps,
+        overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      };
+    })()"##;
+
+    for (width, mobile) in [(1440, false), (1000, false), (390, true)] {
+        br.set_viewport(&page, width, 844, mobile);
+        sleep(Duration::from_millis(100));
+        let f = br.eval(&page, facts_js);
+        let rows = f["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 3, "three demo flows at {width}: {f}");
+        assert_eq!(f["overlaps"], json!(0), "flow rows overlap at {width}: {f}");
+        assert!(
+            f["overflow"].as_i64().unwrap_or(1) <= 0,
+            "page is no wider than {width}px: {f}"
+        );
+        if width > 900 {
+            let long = &rows[0];
+            let short_a = &rows[1];
+            let short_b = &rows[2];
+            assert!(
+                long["fsScroll"].as_i64().unwrap_or(0) > 0,
+                "the wide long flow scrolls inside its row at {width}: {long}"
+            );
+            assert!(
+                long["bottom"].as_f64().unwrap() <= short_a["top"].as_f64().unwrap() + 1.0,
+                "the wide long flow keeps its own line at {width}: {f}"
+            );
+            let row_top_diff =
+                (short_a["top"].as_f64().unwrap() - short_b["top"].as_f64().unwrap()).abs();
+            let fs_top_diff =
+                (short_a["fsTop"].as_f64().unwrap() - short_b["fsTop"].as_f64().unwrap()).abs();
+            assert!(
+                row_top_diff < 1.0,
+                "short rows share one line at {width}: {f}"
+            );
+            assert!(
+                fs_top_diff < 1.0,
+                "flow pictures start level at {width}: {f}"
+            );
+            assert!(
+                short_a["right"].as_f64().unwrap() <= short_b["left"].as_f64().unwrap()
+                    || short_b["right"].as_f64().unwrap() <= short_a["left"].as_f64().unwrap(),
+                "short rows stand beside each other at {width}: {f}"
+            );
+        } else {
+            assert!(
+                rows[0]["top"].as_f64().unwrap() < rows[1]["top"].as_f64().unwrap()
+                    && rows[1]["top"].as_f64().unwrap() < rows[2]["top"].as_f64().unwrap(),
+                "one flow per line at 390 px: {f}"
+            );
+        }
+    }
+
+    // A hidden flex item leaves no empty slot: the surviving short row takes its place.
+    br.set_viewport(&page, 1440, 844, false);
+    let before = br.eval(&page, facts_js);
+    br.eval(
+        &page,
+        r#"document.querySelectorAll(".pm .flowrow")[1].hidden = true; window.dispatchEvent(new Event("resize")); true"#,
+    );
+    sleep(Duration::from_millis(100));
+    let after = br.eval(&page, facts_js);
+    let before_a = &before["rows"][1];
+    let after_b = &after["rows"][2];
+    let top_diff = (before_a["top"].as_f64().unwrap() - after_b["top"].as_f64().unwrap()).abs();
+    let left_diff = (before_a["left"].as_f64().unwrap() - after_b["left"].as_f64().unwrap()).abs();
+    assert!(
+        top_diff < 1.0 && left_diff < 1.0,
+        "a hidden row leaves no gap: before {before_a}, after {after_b}"
+    );
+}
+
+#[test]
 fn store_frame_size_groups_keep_one_row_per_size_inside_the_window() {
     let _guard = test_lock();
     let dir = mk();
@@ -3817,11 +3928,6 @@ fn store_frame_size_groups_keep_one_row_per_size_inside_the_window() {
         )
         .unwrap();
     }
-    fs::copy(
-        root.join("store-large/en-US/01-plate-large.jpg"),
-        frames.join("zz-large.jpg"),
-    )
-    .unwrap();
     let s = load(&root.join("appbook.yaml"));
     build(&s, root);
 
