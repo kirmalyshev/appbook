@@ -5790,7 +5790,7 @@ fn icons_part(ctx: &BuildCache, dir: &Path, out: &Path, icons: &Mapping) -> Stri
         .unwrap_or_default();
     if sets.is_empty() {
         let line = "parts.icons.sets: no sets".to_string();
-        ctx.note_site_problems(&[line.clone()]);
+        ctx.note_site_problems(std::slice::from_ref(&line));
         html.push_str(&format!("<p class=\"note\">{}</p>", e(line)));
         return html;
     }
@@ -6043,7 +6043,8 @@ fn css_family_list(raw: &str) -> String {
 /// `--name: <hex>` in `:root` or `html`. Dark: the same names in
 /// `@media (prefers-color-scheme: dark)` for `:root`, or in `[data-theme=dark]` or `.dark`.
 /// Comments and strings are stripped first, so they cannot break the parse.
-fn css_custom_properties(css: &str) -> (Vec<(String, String)>, Vec<(String, String)>, usize) {
+type CssProps = (Vec<(String, String)>, Vec<(String, String)>, usize);
+fn css_custom_properties(css: &str) -> CssProps {
     let mut clean = String::with_capacity(css.len());
     let mut chars = css.chars().peekable();
     while let Some(c) = chars.next() {
