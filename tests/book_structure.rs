@@ -3827,11 +3827,11 @@ fn short_flow_rows_share_lines_level_pictures_and_wide_flows_scroll_inside() {
       const rows = [...document.querySelectorAll(".pm .flowrow")].map(row => {
         const r = row.getBoundingClientRect();
         const fs = row.querySelector(".fs");
-        const f = fs.getBoundingClientRect();
+        const pic = fs.querySelector("figure")?.getBoundingClientRect();
         return {
           title: row.querySelector("h3")?.textContent ?? "",
           left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width,
-          fsTop: f.top, fsScroll: fs.scrollWidth - fs.clientWidth,
+          fsTop: pic?.top ?? 0, fsScroll: fs.scrollWidth - fs.clientWidth,
           hidden: row.hidden,
         };
       });
