@@ -3964,7 +3964,7 @@ fn large_picture_view_opens_moves_zooms_closes_and_restores() {
           const a = document.querySelector('.pa .asf a');
           window.__pvFirst = a;
           a.click();
-          return { src: a.querySelector('img').getAttribute('src'), y: scrollY };
+          return { src: a.querySelector('img').getAttribute('src'), y: scrollY, clientwBefore: document.documentElement.clientWidth };
         })()"##,
     );
     let before_y = first["y"].as_f64().unwrap();
@@ -3988,10 +3988,26 @@ fn large_picture_view_opens_moves_zooms_closes_and_restores() {
             prev: d.querySelector('[data-pv="prev"]').disabled,
             next: d.querySelector('[data-pv="next"]').disabled,
             y: scrollY,
+            boxw: d.getBoundingClientRect().width,
+            clientw: document.documentElement.clientWidth,
+            rootOverflow: getComputedStyle(document.documentElement).overflow,
           };
         })()"##,
     );
     assert_eq!(opened["count"], json!("1 of 2"), "first size group opens");
+    assert!(
+        opened["boxw"].as_f64().unwrap() <= opened["clientw"].as_f64().unwrap() + 0.5,
+        "the dialog stays inside the window's scrollbar: {opened}"
+    );
+    assert_eq!(
+        opened["rootOverflow"],
+        json!("hidden"),
+        "the page behind is scroll-locked: {opened}"
+    );
+    assert_eq!(
+        opened["clientw"], first["clientwBefore"],
+        "locking the page does not move its layout: {opened}"
+    );
     assert_eq!(
         opened["view"].as_str().unwrap(),
         first["src"].as_str().unwrap().trim_start_matches("./"),
@@ -4056,6 +4072,23 @@ fn large_picture_view_opens_moves_zooms_closes_and_restores() {
         json!("1 of 2"),
         "arrow keys move"
     );
+    let alt_arrow = br.eval(
+        &page,
+        r##"(() => {
+          const ev = new KeyboardEvent('keydown', { key: 'ArrowLeft', altKey: true, bubbles: true, cancelable: true });
+          document.querySelector('dialog.pv').dispatchEvent(ev);
+          return {
+            count: document.querySelector('dialog.pv .pvcount').textContent,
+            prevented: ev.defaultPrevented,
+          };
+        })()"##,
+    );
+    assert_eq!(
+        alt_arrow["count"],
+        json!("1 of 2"),
+        "Alt+Left keeps the browser's own Back shortcut"
+    );
+    assert_eq!(alt_arrow["prevented"], json!(false));
     br.eval(
         &page,
         r#"document.querySelector('dialog.pv').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })); true"#,
@@ -4079,11 +4112,13 @@ fn large_picture_view_opens_moves_zooms_closes_and_restores() {
           const d = document.querySelector('dialog.pv');
           const img = d.querySelector('.pvstage img');
           const fitted = img.getBoundingClientRect().width;
+          const pressedBefore = d.querySelector('[data-pv="full"]').getAttribute('aria-pressed');
           d.querySelector('[data-pv="full"]').click();
           const full = img.getBoundingClientRect().width;
           const inFull = d.classList.contains('full');
+          const pressedFull = d.querySelector('[data-pv="full"]').getAttribute('aria-pressed');
           img.click();
-          return { fitted, full, inFull, fittedAgain: !d.classList.contains('full') };
+          return { fitted, full, inFull, pressedBefore, pressedFull, pressedAfter: d.querySelector('[data-pv="full"]').getAttribute('aria-pressed'), fittedAgain: !d.classList.contains('full') };
         })()"##,
     );
     assert!(
@@ -4098,6 +4133,13 @@ fn large_picture_view_opens_moves_zooms_closes_and_restores() {
         zoom["fittedAgain"].as_bool().unwrap(),
         "clicking the picture toggles back"
     );
+    assert_eq!(zoom["pressedBefore"], json!("false"));
+    assert_eq!(
+        zoom["pressedFull"],
+        json!("true"),
+        "Full size names its pressed state"
+    );
+    assert_eq!(zoom["pressedAfter"], json!("false"));
     let opened_file = br.eval(
         &page,
         r##"(() => {
@@ -4212,6 +4254,12 @@ fn large_picture_view_links_filters_and_modified_clicks() {
     let _guard = test_lock();
     let dir = mk();
     let root = dir.path();
+    let mut demo_yaml = fs::read_to_string(root.join("appbook.yaml")).unwrap();
+    demo_yaml = demo_yaml.replace(
+        "        boards/home: ref/nutrifaux/product/home-plan.png",
+        "        boards/home: ref/nutrifaux/appstore/02.png",
+    );
+    fs::write(root.join("appbook.yaml"), demo_yaml).unwrap();
     let web_capture = root.join("book/shots/boards/web-home-1280.jpg");
     fs::create_dir_all(web_capture.parent().unwrap()).unwrap();
     fs::copy(root.join("web-shots/home-1280.jpg"), web_capture).unwrap();
@@ -4261,6 +4309,26 @@ fn large_picture_view_links_filters_and_modified_clicks() {
         mobile["overflow"].as_i64().unwrap() <= 0,
         "dialog does not widen the page"
     );
+    let pinch = br.eval(
+        &page,
+        r##"(() => {
+          const stage = document.querySelector('dialog.pv .pvstage');
+          const before = document.querySelector('dialog.pv .pvcount').textContent;
+          if (typeof Touch !== 'function' || typeof TouchEvent !== 'function') return { available: false, before, after: before };
+          const touch = (id, x) => new Touch({ identifier: id, target: stage, clientX: x, clientY: 160 });
+          const one = touch(1, 100), two = touch(2, 250);
+          stage.dispatchEvent(new TouchEvent('touchstart', { touches: [one], changedTouches: [one], bubbles: true, cancelable: true }));
+          stage.dispatchEvent(new TouchEvent('touchstart', { touches: [one, two], changedTouches: [two], bubbles: true, cancelable: true }));
+          const lifted = touch(1, 60);
+          stage.dispatchEvent(new TouchEvent('touchend', { touches: [two], changedTouches: [lifted], bubbles: true, cancelable: true }));
+          return { available: true, before, after: document.querySelector('dialog.pv .pvcount').textContent };
+        })()"##,
+    );
+    assert_eq!(pinch["available"], json!(true), "touch events exist");
+    assert_eq!(
+        pinch["after"], pinch["before"],
+        "a pinch does not turn into a row swipe"
+    );
     br.eval(
         &page,
         "document.querySelector('dialog.pv [data-pv=\"close\"]').click(); true",
@@ -4290,6 +4358,68 @@ fn large_picture_view_links_filters_and_modified_clicks() {
         "hidden pictures are skipped in the count"
     );
 
+    br.eval(
+        &filter_page,
+        r##"(() => {
+          const p = new URLSearchParams(location.hash.slice(1));
+          p.set('type', 'all');
+          location.hash = '#' + p.toString();
+          return true;
+        })()"##,
+    );
+    let want_count = json!(format!("1 of {}", filtered["all"].as_u64().unwrap()));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if br.eval(
+            &filter_page,
+            "document.querySelector('dialog.pv .pvcount')?.textContent ?? ''",
+        ) == want_count
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "a filter change with the same picture did not rebuild its row"
+        );
+        sleep(Duration::from_millis(30));
+    }
+    br.eval(
+        &filter_page,
+        r##"(() => {
+          window.__pvHashSeen = 0;
+          window.__pvSettled = false;
+          addEventListener('hashchange', () => { window.__pvHashSeen += 1; setTimeout(() => { window.__pvSettled = true; }, 0); });
+          document.querySelector('dialog.pv [data-pv="close"]').click();
+          return true;
+        })()"##,
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if br.eval_during_navigation(&filter_page, "window.__pvSettled") == json!(true) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "closing after a filter change did not navigate"
+        );
+        sleep(Duration::from_millis(30));
+    }
+    let filter_closed = br.eval(
+        &filter_page,
+        r##"(() => ({
+          open: !!document.querySelector('dialog.pv')?.open,
+          view: new URLSearchParams(location.hash.slice(1)).getAll('view').at(-1) ?? null,
+          type: new URLSearchParams(location.hash.slice(1)).get('type'),
+        }))()"##,
+    );
+    assert_eq!(
+        filter_closed["open"],
+        json!(false),
+        "one Close closes a picture whose filters changed under it: {filter_closed}"
+    );
+    assert_eq!(filter_closed["view"], json!(null));
+    assert_eq!(filter_closed["type"], json!("all"));
+
     let cmp_page = br.page(&format!(
         "file://{}#part=compare&cmp=us-plate-hero&view=header",
         book.display()
@@ -4298,6 +4428,7 @@ fn large_picture_view_links_filters_and_modified_clicks() {
         &cmp_page,
         r##"(() => {
           const a = document.querySelector('#cmpd .card-media');
+          window.__pvCmpTrigger = a;
           a.click();
           const d = document.querySelector('dialog.pv');
           return { open: !!d?.open, count: d?.querySelector('.pvcount').textContent ?? '', views: new URLSearchParams(location.hash.slice(1)).getAll('view') };
@@ -4320,6 +4451,115 @@ fn large_picture_view_links_filters_and_modified_clicks() {
         compared["views"].as_array().unwrap().len(),
         2,
         "the picture path is the second view value: {compared}"
+    );
+    br.eval(
+        &cmp_page,
+        r##"(() => {
+          window.__pvCmpSettled = false;
+          addEventListener('hashchange', () => setTimeout(() => { window.__pvCmpSettled = true; }, 0));
+          document.querySelector('dialog.pv [data-pv="close"]').click();
+          return true;
+        })()"##,
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if br.eval_during_navigation(&cmp_page, "window.__pvCmpSettled") == json!(true) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "closing the Compare card picture did not settle"
+        );
+        sleep(Duration::from_millis(30));
+    }
+    let cmp_closed = br.eval(
+        &cmp_page,
+        r##"(() => ({
+          open: !!document.querySelector('dialog.pv')?.open,
+          focus: document.activeElement === window.__pvCmpTrigger,
+          connected: !!window.__pvCmpTrigger?.isConnected,
+        }))()"##,
+    );
+    assert_eq!(cmp_closed["open"], json!(false));
+    assert_eq!(
+        cmp_closed["focus"],
+        json!(true),
+        "focus returns to the Compare panel picture: {cmp_closed}"
+    );
+
+    let phone_cmp = br.page(&format!(
+        "file://{}#part=store&cmp=store-en",
+        book.display()
+    ));
+    br.set_viewport(&phone_cmp, 390, 844, true);
+    br.eval(
+        &phone_cmp,
+        r#"document.querySelector('#cmpd .bar button[aria-label="Back to page"]').click(); true"#,
+    );
+    assert_eq!(
+        br.eval(&phone_cmp, "document.getElementById('cmpd').hidden"),
+        json!(true),
+        "Back to sets closes the phone panel before the picture opens"
+    );
+    br.eval(
+        &phone_cmp,
+        r##"(() => {
+          const a = document.querySelector('.pa .asf a');
+          window.__pvPhoneTrigger = a;
+          a.click();
+          return true;
+        })()"##,
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if br.eval(&phone_cmp, "!!document.querySelector('dialog.pv')?.open") == json!(true) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "store picture did not open over the phone page"
+        );
+        sleep(Duration::from_millis(30));
+    }
+    br.eval(
+        &phone_cmp,
+        r##"(() => {
+          window.__pvPhoneHashSeen = 0;
+          window.__pvPhoneSettled = false;
+          addEventListener('hashchange', () => { window.__pvPhoneHashSeen += 1; setTimeout(() => { window.__pvPhoneSettled = true; }, 0); });
+          document.querySelector('dialog.pv [data-pv="close"]').click();
+          return true;
+        })()"##,
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if br.eval_during_navigation(&phone_cmp, "window.__pvPhoneSettled") == json!(true) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "closing the phone picture did not navigate back"
+        );
+        sleep(Duration::from_millis(30));
+    }
+    let phone_closed = br.eval(
+        &phone_cmp,
+        r##"(() => ({
+          open: !!document.querySelector('dialog.pv')?.open,
+          panel: document.getElementById('cmpd').hidden,
+          focus: document.activeElement === window.__pvPhoneTrigger,
+        }))()"##,
+    );
+    assert_eq!(phone_closed["open"], json!(false));
+    assert_eq!(
+        phone_closed["panel"],
+        json!(true),
+        "closing a picture must not reopen the phone Compare panel: {phone_closed}"
+    );
+    assert_eq!(
+        phone_closed["focus"],
+        json!(true),
+        "focus returns to the store picture: {phone_closed}"
     );
 
     let icons_page = br.page(&format!("file://{}#part=icons", book.display()));
@@ -4393,6 +4633,39 @@ fn large_picture_view_links_filters_and_modified_clicks() {
         json!(null),
         "closing a direct link removes its view path"
     );
+
+    let duplicate = br.page(&format!(
+        "file://{}#part=reference&view=../ref/nutrifaux/appstore/02.png",
+        book.display()
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if br.eval(&duplicate, "!!document.querySelector('dialog.pv')?.open") == json!(true) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "a duplicated Reference picture link did not open"
+        );
+        sleep(Duration::from_millis(30));
+    }
+    assert_eq!(
+        br.eval(
+            &duplicate,
+            "document.querySelector('dialog.pv .pvcount').textContent"
+        ),
+        json!("2 of 3"),
+        "a view link prefers the visible Reference copy and keeps its row"
+    );
+    let duplicate_moves = br.eval(
+        &duplicate,
+        r##"(() => ({
+          prev: document.querySelector('dialog.pv [data-pv="prev"]').disabled,
+          next: document.querySelector('dialog.pv [data-pv="next"]').disabled,
+        }))()"##,
+    );
+    assert_eq!(duplicate_moves["prev"], json!(false));
+    assert_eq!(duplicate_moves["next"], json!(false));
 
     let bad = br.page(&format!(
         "file://{}#part=store&view=shots/not-there.jpg",
