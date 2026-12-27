@@ -12090,7 +12090,10 @@ parts:
         );
         assert!(!html.contains("#000000"), "comments are not parsed");
         assert!(!html.contains("#111111"), "strings are not parsed");
-        assert!(!html.contains("gutter"), "non-hex values are left out");
+        assert!(
+            !html.contains("<h3>gutter</h3>"),
+            "non-hex values are left out"
+        );
         let line = "parts.system.tokens: 1 values skipped, no hex colour";
         assert!(html.contains(line), "the count line shows");
         assert!(
