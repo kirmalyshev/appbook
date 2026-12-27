@@ -7391,9 +7391,11 @@ fn store_kind_configured(input: Option<&Value>) -> bool {
     }
 }
 
+type StoreSizeGroup = (Option<(u32, u32)>, Vec<StoreTile>);
+
 /// One list of store files, grouped by raster size in the order each size first appears.
 /// Files whose headers cannot be read form one last group without a size.
-fn store_size_groups(tiles: &[StoreTile]) -> Vec<(Option<(u32, u32)>, Vec<StoreTile>)> {
+fn store_size_groups(tiles: &[StoreTile]) -> Vec<StoreSizeGroup> {
     let mut sized: Vec<((u32, u32), Vec<StoreTile>)> = Vec::new();
     let mut unread = Vec::new();
     for tile in tiles {
@@ -7407,7 +7409,7 @@ fn store_size_groups(tiles: &[StoreTile]) -> Vec<(Option<(u32, u32)>, Vec<StoreT
             unread.push(tile.clone());
         }
     }
-    let mut out: Vec<(Option<(u32, u32)>, Vec<StoreTile>)> = sized
+    let mut out: Vec<StoreSizeGroup> = sized
         .into_iter()
         .map(|(size, group)| (Some(size), group))
         .collect();

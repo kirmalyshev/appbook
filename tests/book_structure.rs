@@ -1798,7 +1798,7 @@ fn design_store_frames_in_locale_grids_and_reference_groups_by_area() {
     let tiles = facts["storeTiles"].as_array().unwrap();
     assert_eq!(
         tiles.iter().filter(|l| l.as_str() == Some("en")).count(),
-        8,
+        9,
         "en store tiles"
     );
     assert_eq!(
