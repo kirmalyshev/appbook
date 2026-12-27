@@ -7431,7 +7431,7 @@ fn store_size_id(size: Option<(u32, u32)>) -> String {
 fn store_grid_class(count: usize) -> &'static str {
     match count {
         7 => "asf asf7",
-        8 => "asf asf8",
+        8.. => "asf asf8",
         _ => "asf",
     }
 }
@@ -10322,6 +10322,7 @@ competitors:
         );
         assert_eq!(store_grid_class(7), "asf asf7");
         assert_eq!(store_grid_class(8), "asf asf8");
+        assert_eq!(store_grid_class(9), "asf asf8");
         assert_eq!(store_grid_class(2), "asf");
     }
 
