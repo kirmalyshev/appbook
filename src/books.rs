@@ -6115,23 +6115,22 @@ fn root_form(part: &str) -> RootForm {
     }
 }
 
-/// The theme one rule is read for, decided by its selector and the at-rules around it
-/// alone: `@layer` is neutral, exactly `(prefers-color-scheme: dark)` or `(light)` is the
-/// one media condition read, every other at-rule or condition refuses the rule.
-#[derive(PartialEq, Clone, Copy, Debug)]
-enum RuleTheme {
-    Light,
-    Dark,
-    NotRead,
-}
-
-fn rule_theme(chain: &[String]) -> RuleTheme {
-    let Some((selector, at_rules)) = chain.split_last() else {
-        return RuleTheme::NotRead;
-    };
-    let mut media = 0i8; // 0 none, 1 light, 2 dark
-    for at in at_rules {
-        let l = at.trim().to_lowercase();
+/// Which sides one rule is read for, decided by its selector and the blocks around it
+/// alone: exactly one block that is no at-rule may enclose the declaration — the selector —
+/// and the at-rules on the way are `@layer` or exactly one prefers-color-scheme media;
+/// anything else refuses the rule. A list with both roots gives the value to both sides.
+fn rule_theme(chain: &[String]) -> (bool, bool) {
+    let mut selector: Option<&str> = None;
+    let mut non_at = 0usize;
+    let mut media = 0i8; // 0 none, 1 light, 2 dark, -1 refused
+    for block in chain {
+        let t = block.trim();
+        if !t.starts_with('@') {
+            non_at += 1;
+            selector = Some(t);
+            continue;
+        }
+        let l = t.to_lowercase();
         if l.starts_with("@layer") {
             continue;
         }
@@ -6142,12 +6141,18 @@ fn rule_theme(chain: &[String]) -> RuleTheme {
             } else if flat == "(prefers-color-scheme:light)" {
                 media = 1;
             } else {
-                return RuleTheme::NotRead;
+                media = -1;
             }
-        } else if l.starts_with('@') {
-            return RuleTheme::NotRead;
+        } else {
+            media = -1;
         }
     }
+    if non_at != 1 || media == -1 {
+        return (false, false);
+    }
+    let Some(selector) = selector else {
+        return (false, false);
+    };
     let mut light = false;
     let mut dark = false;
     for part in selector.split(',') {
@@ -6168,18 +6173,14 @@ fn rule_theme(chain: &[String]) -> RuleTheme {
             RootForm::NotRoot => {}
         }
     }
-    match (light, dark) {
-        (true, false) => RuleTheme::Light,
-        (false, true) => RuleTheme::Dark,
-        _ => RuleTheme::NotRead,
-    }
+    (light, dark)
 }
 
 /// What one token file gives the Design system part.
 struct TokenRead {
     light: Vec<(String, String)>,
     dark: Vec<(String, String)>,
-    /// Non-hex custom properties in rules that were read.
+    /// Tokens that are no hex on every side they are declared; they are not shown.
     skipped: usize,
     /// Hex custom properties in rules that were not read.
     unread_hex: usize,
@@ -6301,25 +6302,42 @@ fn css_custom_properties(css: &str) -> TokenRead {
             list.push((name.to_string(), value.to_string()));
         }
     };
+    // the last declaration per token and side wins, hex or not
     for d in &decls {
-        let theme = rule_theme(&d.chain);
-        if theme == RuleTheme::Dark {
+        let (light, dark) = rule_theme(&d.chain);
+        if dark {
             read.dark_rules = true;
         }
-        if theme == RuleTheme::NotRead {
+        if !light && !dark {
             if hex_only(&d.value) {
                 read.unread_hex += 1;
             }
             continue;
         }
-        if !hex_only(&d.value) {
-            read.skipped += 1;
-            continue;
+        if light {
+            push(&mut read.light, &d.name, &d.value);
         }
-        match theme {
-            RuleTheme::Light => push(&mut read.light, &d.name, &d.value),
-            RuleTheme::Dark => push(&mut read.dark, &d.name, &d.value),
-            RuleTheme::NotRead => {}
+        if dark {
+            push(&mut read.dark, &d.name, &d.value);
+        }
+    }
+    // a token that is no hex on every side it is declared is not shown and is counted
+    let mut names: Vec<String> = read.light.iter().map(|(n, _)| n.clone()).collect();
+    for (n, _) in &read.dark {
+        if !names.contains(n) {
+            names.push(n.clone());
+        }
+    }
+    for name in names {
+        let hexed = read
+            .light
+            .iter()
+            .chain(read.dark.iter())
+            .any(|(n, v)| *n == name && hex_only(v));
+        if !hexed {
+            read.skipped += 1;
+            read.light.retain(|(n, _)| *n != name);
+            read.dark.retain(|(n, _)| *n != name);
         }
     }
     read
@@ -6331,28 +6349,54 @@ fn system_part(ctx: &BuildCache, s: &Spec, dir: &Path, system: &Mapping) -> Stri
     let attrs = "data-l=\"*\" data-k=\"system\" data-kinds=\"live board store ref\"";
     let mut html = String::new();
     let mut problems: Vec<String> = Vec::new();
+    /// What one side of one colour really is; cell, ratio and background all read this.
+    #[derive(Clone, Debug, PartialEq)]
+    enum SideVal {
+        /// A hex colour: swatch, value, ratio possible.
+        Hex(String),
+        /// Declared, but no hex (`var(--x)`, `rgb(…)`): text only, no swatch, no ratio.
+        Text(String),
+        /// The dark side when nothing declares it but the light value carries over.
+        Same,
+        /// The dark side of a token when no dark rule was read in the file.
+        Unknown,
+        /// The light side of a dark-only token.
+        NotSet,
+    }
+    let side_of = |v: &str| {
+        let v = v.trim();
+        if v.starts_with('#') && HEX_COLOR_RE.is_match(v) {
+            SideVal::Hex(v.to_string())
+        } else {
+            SideVal::Text(v.to_string())
+        }
+    };
     struct Colour {
         name: String,
-        light: Option<String>,
-        dark: Option<String>,
+        light_raw: Option<String>,
+        dark_raw: Option<String>,
         note: Option<String>,
         /// The values come from the token file, so a missing dark side means what the file means.
         token_values: bool,
+        light: SideVal,
+        dark: SideVal,
     }
-    let colours_in: Vec<Colour> = match system.get(yaml_key("colours")) {
+    let mut entries: Vec<Colour> = Vec::new();
+    match system.get(yaml_key("colours")) {
         Some(Value::Sequence(xs)) => {
-            let mut out = Vec::new();
             for (ci, x) in xs.iter().enumerate() {
                 match obj(Some(x)) {
                     Some(m) => {
                         let name = opt_string(m.get(yaml_key("name")))
                             .unwrap_or_else(|| format!("Colour {}", ci + 1));
-                        out.push(Colour {
+                        entries.push(Colour {
                             name,
-                            light: opt_string(m.get(yaml_key("light"))),
-                            dark: opt_string(m.get(yaml_key("dark"))),
+                            light_raw: opt_string(m.get(yaml_key("light"))),
+                            dark_raw: opt_string(m.get(yaml_key("dark"))),
                             note: opt_string(m.get(yaml_key("note"))),
                             token_values: false,
+                            light: SideVal::NotSet,
+                            dark: SideVal::NotSet,
                         });
                     }
                     None => problems.push(format!(
@@ -6361,14 +6405,12 @@ fn system_part(ctx: &BuildCache, s: &Spec, dir: &Path, system: &Mapping) -> Stri
                     )),
                 }
             }
-            out
         }
         Some(x) if !x.is_null() => {
             problems.push("parts.system.colours: not a list".to_string());
-            Vec::new()
         }
-        _ => Vec::new(),
-    };
+        _ => {}
+    }
     let type_entries: Vec<&Mapping> = match system.get(yaml_key("type")) {
         Some(Value::Sequence(xs)) => {
             let mut out = Vec::new();
@@ -6388,8 +6430,8 @@ fn system_part(ctx: &BuildCache, s: &Spec, dir: &Path, system: &Mapping) -> Stri
         }
         _ => Vec::new(),
     };
-    let mut colours = colours_in;
     let direction_family = opt_string(get(s, "direction.type")).unwrap_or_default();
+    let mut token_rows: Vec<Colour> = Vec::new();
     let mut tokens_dark_rules = false;
     if let Some(tokens) = opt_string(system.get(yaml_key("tokens"))) {
         match fs::read_to_string(dir.join(&tokens)) {
@@ -6408,36 +6450,31 @@ fn system_part(ctx: &BuildCache, s: &Spec, dir: &Path, system: &Mapping) -> Stri
                         read.unread_hex
                     ));
                 }
+                // tokens compare exactly; a yaml entry matches exact first, then without case
+                let find_in = |list: &[(String, String)], name: &str| -> Option<String> {
+                    list.iter()
+                        .find(|(n, _)| *n == name)
+                        .or_else(|| list.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)))
+                        .map(|(_, v)| v.clone())
+                };
                 // entries without light take the token's values of their name, or are a problem
-                let mut kept = Vec::new();
-                for c in colours.into_iter() {
-                    if c.light.is_none() {
-                        let tlight = read
-                            .light
-                            .iter()
-                            .find(|(n, _)| n.eq_ignore_ascii_case(&c.name))
-                            .map(|(_, v)| v.clone());
-                        let tdark = read
-                            .dark
-                            .iter()
-                            .find(|(n, _)| n.eq_ignore_ascii_case(&c.name))
-                            .map(|(_, v)| v.clone());
+                for c in entries.iter_mut() {
+                    if c.light_raw.is_none() {
+                        let tlight = find_in(&read.light, &c.name);
+                        let tdark = find_in(&read.dark, &c.name);
                         if tlight.is_some() || tdark.is_some() {
-                            kept.push(Colour {
-                                light: tlight,
-                                dark: if c.dark.is_some() { c.dark } else { tdark },
-                                token_values: true,
-                                ..c
-                            });
-                        } else {
-                            problems
-                                .push(format!("parts.system.colours: no light in \"{}\"", c.name));
+                            c.light_raw = tlight;
+                            if c.dark_raw.is_none() {
+                                c.dark_raw = tdark;
+                            }
+                            c.token_values = true;
                         }
-                    } else {
-                        kept.push(c);
                     }
                 }
-                colours = kept;
+                let entry_has = |name: &str| {
+                    entries.iter().any(|c| c.name == *name)
+                        || entries.iter().any(|c| c.name.eq_ignore_ascii_case(name))
+                };
                 let mut names: Vec<String> = read.light.iter().map(|(n, _)| n.clone()).collect();
                 for (n, _) in &read.dark {
                     if !names.contains(n) {
@@ -6445,16 +6482,16 @@ fn system_part(ctx: &BuildCache, s: &Spec, dir: &Path, system: &Mapping) -> Stri
                     }
                 }
                 for name in names {
-                    if colours.iter().any(|c| c.name.eq_ignore_ascii_case(&name)) {
+                    if entry_has(&name) {
                         continue;
                     }
-                    colours.push(Colour {
-                        light: read
+                    token_rows.push(Colour {
+                        light_raw: read
                             .light
                             .iter()
                             .find(|(n, _)| *n == name)
                             .map(|(_, v)| v.clone()),
-                        dark: read
+                        dark_raw: read
                             .dark
                             .iter()
                             .find(|(n, _)| *n == name)
@@ -6462,31 +6499,56 @@ fn system_part(ctx: &BuildCache, s: &Spec, dir: &Path, system: &Mapping) -> Stri
                         name,
                         note: None,
                         token_values: true,
+                        light: SideVal::NotSet,
+                        dark: SideVal::NotSet,
                     });
                 }
             }
             Err(_) => problems.push(format!("parts.system.tokens: file not found: {tokens}")),
         }
-    } else {
-        let mut kept = Vec::new();
-        for c in colours.into_iter() {
-            if c.light.is_none() {
-                problems.push(format!("parts.system.colours: no light in \"{}\"", c.name));
-            } else {
-                kept.push(c);
-            }
+    }
+    // any entry still without light, whatever the tokens outcome, is one named problem
+    for c in entries.iter() {
+        if c.light_raw.is_none() {
+            problems.push(format!("parts.system.colours: no light in \"{}\"", c.name));
         }
-        colours = kept;
+    }
+    entries.retain(|c| c.light_raw.is_some());
+    // one state per colour and side, decided once; everything downstream reads it
+    let finalize = |c: &mut Colour, dark_rules: bool| {
+        c.light = match &c.light_raw {
+            Some(v) => side_of(v),
+            None => SideVal::NotSet,
+        };
+        c.dark = match (&c.dark_raw, c.token_values) {
+            (Some(v), _) => side_of(v),
+            (None, true) => {
+                if dark_rules {
+                    SideVal::Same
+                } else {
+                    SideVal::Unknown
+                }
+            }
+            (None, false) => SideVal::Same,
+        };
+    };
+    let mut colours: Vec<Colour> = entries.into_iter().chain(token_rows).collect();
+    for c in colours.iter_mut() {
+        finalize(c, tokens_dark_rules);
     }
     if colours.is_empty() {
         for x in string_list(get(s, "direction.colours")) {
-            colours.push(Colour {
+            let mut c = Colour {
                 name: String::new(),
-                light: Some(x),
-                dark: None,
+                light_raw: Some(x),
+                dark_raw: None,
                 note: None,
                 token_values: false,
-            });
+                light: SideVal::NotSet,
+                dark: SideVal::NotSet,
+            };
+            finalize(&mut c, tokens_dark_rules);
+            colours.push(c);
         }
     }
     ctx.note_site_problems(&problems);
@@ -6503,19 +6565,29 @@ fn system_part(ctx: &BuildCache, s: &Spec, dir: &Path, system: &Mapping) -> Stri
     if !navs.is_empty() {
         html.push_str(&format!("<div class=\"nav\">{}</div>", navs.join("")));
     }
+    // the background is a colour like any other: its sides go through the same states
     let background = colours
         .iter()
         .find(|c| c.name.eq_ignore_ascii_case("background"))
-        .and_then(|c| {
-            c.light.clone().map(|l| {
-                let d = c.dark.clone().unwrap_or_else(|| l.clone());
-                (l, d)
-            })
-        });
+        .map(|c| (c.light.clone(), c.dark.clone()));
+    let opaque = |v: &str| {
+        v.trim().starts_with('#') && HEX_COLOR_RE.is_match(v.trim()) && !hex_has_alpha(v.trim())
+    };
+    // the hex one side resolves to, Same carrying the light value over; nothing else has one
+    let side_hex = |side: &SideVal, light: &SideVal| -> Option<String> {
+        match side {
+            SideVal::Hex(v) if opaque(v) => Some(v.trim().to_string()),
+            SideVal::Same => match light {
+                SideVal::Hex(v) if opaque(v) => Some(v.trim().to_string()),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
     if !colours.is_empty() {
         html.push_str("<h2 class=\"g\" id=\"sy-colours\">Colours</h2>");
-        if !tokens_dark_rules && colours.iter().any(|c| c.token_values) {
-            html.push_str("<p class=\"note\">no dark theme in this file</p>");
+        if colours.iter().any(|c| c.dark == SideVal::Unknown) {
+            html.push_str("<p class=\"note\">no dark rule was read in this file</p>");
         }
         html.push_str("<div class=\"sysgrid\">");
         let mut used_keys: Vec<String> = Vec::new();
@@ -6532,73 +6604,67 @@ fn system_part(ctx: &BuildCache, s: &Spec, dir: &Path, system: &Mapping) -> Stri
                 n += 1;
             }
             used_keys.push(key.clone());
+            // a ratio exists only when the colour and the background of that side both
+            // resolve to an opaque hex
             let wants_contrast = is_text_or_ink(&c.name) && background.is_some();
-            let ratio_for = |value: &str, bg: &str| {
-                if hex_has_alpha(value) || hex_has_alpha(bg) {
-                    return String::new();
-                }
-                contrast_ratio(value, bg)
-                    .map(|r| {
-                        format!(
-                            "<div class=\"sysc\">Contrast with background {:.1}:1</div>",
-                            (r * 10.0 + 1e-9).trunc() / 10.0
-                        )
-                    })
-                    .unwrap_or_default()
-            };
-            let swatch_for = |v: &str| {
-                if HEX_COLOR_RE.is_match(v.trim()) {
-                    format!(
-                        "<div class=\"swatch\" style=\"background:{}\"></div>",
-                        e(v.trim())
-                    )
-                } else {
-                    String::new()
-                }
-            };
-            let ratio_html = |v: &str, bg: Option<&str>| {
-                if !wants_contrast {
-                    return String::new();
-                }
-                bg.map(|bg| ratio_for(v.trim(), bg)).unwrap_or_default()
-            };
+            let ratio_html =
+                |side: &SideVal, bg_side: Option<&SideVal>, bg_light: Option<&SideVal>| {
+                    if !wants_contrast {
+                        return String::new();
+                    }
+                    let value = side_hex(side, &c.light);
+                    let bg = bg_side.and_then(|b| side_hex(b, bg_light.unwrap_or(b)));
+                    match (value, bg) {
+                        (Some(v), Some(bg)) => contrast_ratio(&v, &bg)
+                            .map(|r| {
+                                format!(
+                                    "<div class=\"sysc\">Contrast with background {:.1}:1</div>",
+                                    (r * 10.0 + 1e-9).trunc() / 10.0
+                                )
+                            })
+                            .unwrap_or_default(),
+                        _ => String::new(),
+                    }
+                };
             let cell = |label: &str, inner: String| {
                 format!("<div class=\"syscell\"><div class=\"sysl\">{label}</div>{inner}</div>")
             };
-            let lbg = background.as_ref().map(|(l, _)| l.as_str());
-            let dbg = background.as_ref().map(|(_, d)| d.as_str());
+            let bg_light = background.as_ref().map(|(l, _)| l);
+            let bg_dark = background.as_ref().map(|(_, d)| d);
             let light_cell = match &c.light {
-                Some(v) => cell(
+                SideVal::Hex(v) => cell(
                     "Light",
                     format!(
-                        "{}<div class=\"sysv\">{}</div>{}",
-                        swatch_for(v),
-                        e(v.trim()),
-                        ratio_html(v, lbg)
+                        "<div class=\"swatch\" style=\"background:{}\"></div><div class=\"sysv\">{}</div>{}",
+                        e(v),
+                        e(v),
+                        ratio_html(&c.light, bg_light, bg_light)
                     ),
                 ),
-                None => cell("Light", "<div class=\"sysv\">not set</div>".to_string()),
+                SideVal::Text(v) => cell("Light", format!("<div class=\"sysv\">{}</div>", e(v))),
+                SideVal::NotSet => cell("Light", "<div class=\"sysv\">not set</div>".to_string()),
+                _ => cell("Light", String::new()),
             };
-            let dark_cell = match (&c.dark, c.token_values && !tokens_dark_rules) {
-                (Some(d), _) => cell(
+            let dark_cell = match &c.dark {
+                SideVal::Hex(v) => cell(
                     "Dark",
                     format!(
-                        "{}<div class=\"sysv\">{}</div>{}",
-                        swatch_for(d),
-                        e(d.trim()),
-                        ratio_html(d, dbg)
+                        "<div class=\"swatch\" style=\"background:{}\"></div><div class=\"sysv\">{}</div>{}",
+                        e(v),
+                        e(v),
+                        ratio_html(&c.dark, bg_dark, bg_light)
                     ),
                 ),
-                (None, true) => cell("Dark", String::new()),
-                (None, false) => {
-                    // no dark of its own: the light value serves both sides
-                    let ratio = c
-                        .light
-                        .as_ref()
-                        .map(|v| ratio_html(v, dbg))
-                        .unwrap_or_default();
-                    cell("Dark", format!("<div class=\"sysv\">same</div>{ratio}"))
-                }
+                SideVal::Text(v) => cell("Dark", format!("<div class=\"sysv\">{}</div>", e(v))),
+                SideVal::Same => cell(
+                    "Dark",
+                    format!(
+                        "<div class=\"sysv\">same</div>{}",
+                        ratio_html(&SideVal::Same, bg_dark, bg_light)
+                    ),
+                ),
+                SideVal::Unknown => cell("Dark", String::new()),
+                SideVal::NotSet => cell("Dark", String::new()),
             };
             let head = if c.name.is_empty() {
                 String::new()
@@ -11552,58 +11618,74 @@ parts:
 
     #[test]
     fn token_rule_theme_table() {
-        use RuleTheme::{Dark as D, Light as L, NotRead as N};
-        let cases: &[(&str, &[&str], RuleTheme)] = &[
-            (":root", &[], L),
-            ("html", &[], L),
-            (":root, html", &[], L),
-            (".dark", &[], D),
-            (":root.dark", &[], D),
-            ("[data-theme=dark]", &[], D),
-            ("[data-theme=\"dark\"]", &[], D),
-            (":root[data-theme=dark]", &[], D),
-            ("html[data-theme=dark]", &[], D),
-            (":root", &["@media (prefers-color-scheme: dark)"], D),
+        let (l, d, b, n) = ((true, false), (false, true), (true, true), (false, false));
+        let cases: &[(&[&str], (bool, bool))] = &[
+            (&[":root"], l),
+            (&["html"], l),
+            (&[":root, html"], l),
+            (&[".dark"], d),
+            (&[":root.dark"], d),
+            (&["[data-theme=dark]"], d),
+            (&["[data-theme=\"dark\"]"], d),
+            (&[":root[data-theme=dark]"], d),
+            (&["html[data-theme=dark]"], d),
+            (&["@media (prefers-color-scheme: dark)", ":root"], d),
             (
-                ":root:not([data-theme=light])",
-                &["@media (prefers-color-scheme: dark)"],
-                D,
+                &[
+                    "@media (prefers-color-scheme: dark)",
+                    ":root:not([data-theme=light])",
+                ],
+                d,
             ),
             (
-                ":root:not(.light)",
-                &["@media (prefers-color-scheme: dark)"],
-                D,
+                &["@media (prefers-color-scheme: dark)", ":root:not(.light)"],
+                d,
             ),
-            (":root", &["@media (prefers-color-scheme: light)"], L),
-            (":root", &["@media print"], N),
-            (":root", &["@media (min-width: 500px)"], N),
-            (":root", &["@media (prefers-contrast: more)"], N),
+            (&["@media (prefers-color-scheme: light)", ":root"], l),
+            (&["@media print", ":root"], n),
+            (&["@media (min-width: 500px)", ":root"], n),
+            (&["@media (prefers-contrast: more)", ":root"], n),
             (
-                ":root",
-                &["@media (prefers-color-scheme: dark) and (min-width: 100px)"],
-                N,
+                &[
+                    "@media (prefers-color-scheme: dark) and (min-width: 100px)",
+                    ":root",
+                ],
+                n,
             ),
-            (":root", &["@supports (display: grid)"], N),
-            (":root", &["@layer tokens"], L),
+            (&["@supports (display: grid)", ":root"], n),
+            (&["@layer tokens", ":root"], l),
             (
-                ":root",
-                &["@layer tokens", "@media (prefers-color-scheme: dark)"],
-                D,
+                &[
+                    "@layer tokens",
+                    "@media (prefers-color-scheme: dark)",
+                    ":root",
+                ],
+                d,
             ),
-            (".dark .promo", &[], N),
-            (".promo", &[], N),
-            (".darkness", &[], N),
-            (":root:not([data-theme=light])", &[], N),
-            (":root:not([data-theme=\"dark\"])", &[], N),
-            (".dark", &["@media print"], N),
+            (&[".dark .promo"], n),
+            (&[".promo"], n),
+            (&[".darkness"], n),
+            (&[":root:not([data-theme=light])"], n),
+            (&[":root:not([data-theme=\"dark\"])"], n),
+            (&["@media print", ".dark"], n),
+            // a list with both roots gives the value to both sides
+            (&[":root, .dark"], b),
+            (&["html, :root[data-theme=dark]"], b),
+            // a rule nested in another selector is not read
+            (&[".promo", ":root"], n),
+            (&[".promo", ".dark"], n),
+            (
+                &[".promo", "@media (prefers-color-scheme: dark)", ":root"],
+                n,
+            ),
+            // the at-rule nested in the root itself is read as its media says
+            (&[":root", "@media (prefers-color-scheme: dark)"], d),
+            (&[":root", "@media (prefers-color-scheme: light)"], l),
+            (&[":root", "@media print"], n),
         ];
-        for (sel, ats, want) in cases {
-            let chain: Vec<String> = ats
-                .iter()
-                .map(|x| x.to_string())
-                .chain([sel.to_string()])
-                .collect();
-            assert_eq!(rule_theme(&chain), *want, "selector {sel} in {ats:?}");
+        for (chain, want) in cases {
+            let owned: Vec<String> = chain.iter().map(|x| x.to_string()).collect();
+            assert_eq!(rule_theme(&owned), *want, "chain {chain:?}");
         }
     }
 
@@ -11636,7 +11718,7 @@ parts:
         let report = build_report(&spec, root);
         let html = fs::read_to_string(report.out.join("design.html")).unwrap();
         assert_eq!(
-            html.matches("no dark theme in this file").count(),
+            html.matches("no dark rule was read in this file").count(),
             1,
             "the dark column says it once"
         );
@@ -11647,6 +11729,130 @@ parts:
         assert!(
             !html.contains("Contrast with background"),
             "no contrast is computed for a missing dark side"
+        );
+    }
+
+    #[test]
+    fn system_colour_states_table() {
+        // one state per colour and side: css text in, light cell / dark cell / ratio out
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let spec: Spec =
+            serde_norway::from_str("app:\n  name: Demo\nparts:\n  system:\n    tokens: b.css\n")
+                .unwrap();
+        let build = |css: &str| {
+            write(&root.join("b.css"), css);
+            let report = build_report(&spec, root);
+            fs::read_to_string(report.out.join("design.html")).unwrap()
+        };
+        let cell_of = |html: &str, token: &str| -> (String, String) {
+            // the row of one token: both cells, in order
+            let key = format!("system-colour-{token}");
+            let start = html
+                .find(&format!("data-key=\"{key}\""))
+                .unwrap_or_else(|| {
+                    panic!("no row for {token}:\n{}", &html[..html.len().min(2000)])
+                });
+            let row = &html[start..start + 4000.min(html.len() - start)];
+            (row.to_string(), row.to_string())
+        };
+
+        // Hex: both sides hex, ratio on both sides
+        let html = build(":root{--background:#ffffff;--ink:#111111}\n@media (prefers-color-scheme: dark){:root{--background:#000000;--ink:#eeeeee}}\n");
+        assert_eq!(
+            html.matches("Contrast with background").count(),
+            2,
+            "only text or ink words carry a ratio, here on both sides"
+        );
+        assert!(!html.contains(">same</div>"));
+
+        // Text: a declared non-hex wins for its side, no swatch, no ratio there
+        let html = build(":root{--background:#ffffff;--ink:#111111}\n.dark{--ink:rgb(0 0 0)}\n");
+        let (row, _) = cell_of(&html, "ink");
+        assert!(
+            row.contains(">rgb(0 0 0)</div>"),
+            "the dark side shows the declared text"
+        );
+        let dark = row.split("sysl\">Dark").nth(1).unwrap_or("");
+        assert!(
+            !dark.contains("swatch"),
+            "a text side has no swatch: {dark}"
+        );
+        assert!(
+            !dark.contains("Contrast with background"),
+            "a text side has no ratio"
+        );
+        let light = row.split("sysl\">Light").nth(1).unwrap();
+        let light = light.split("sysl\">Dark").next().unwrap();
+        assert!(
+            light.contains("Contrast with background"),
+            "the hex light side keeps its ratio"
+        );
+
+        // Same: dark rules read but none declares ink; the ratio uses the light value
+        let html = build(":root{--background:#ffffff;--ink:#111111}\n@media (prefers-color-scheme: dark){:root{--background:#000000}}\n");
+        let (row, _) = cell_of(&html, "ink");
+        assert!(row.contains(">same</div>"), "the dark cell says same");
+        let dark = row.split("sysl\">Dark").nth(1).unwrap_or("");
+        assert!(
+            dark.contains("Contrast with background"),
+            "same still carries a ratio from the light value"
+        );
+        // luminance of #111111 against #000000 truncates to 1.1:1
+        assert!(
+            dark.contains("1.1:1"),
+            "the same-side ratio is light value against dark background: {dark}"
+        );
+
+        // Unknown: no dark rule read at all; the dark cell stays empty and carries no ratio
+        let html = build(":root{--background:#ffffff;--ink:#111111}\n");
+        assert!(
+            html.contains("no dark rule was read in this file"),
+            "the file says it once"
+        );
+        let (row, _) = cell_of(&html, "ink");
+        let dark = row.split("sysl\">Dark").nth(1).unwrap_or("");
+        assert!(
+            !dark.contains("same") && !dark.contains("swatch") && !dark.contains("#111111"),
+            "the unknown dark cell is empty: {dark}"
+        );
+        assert!(
+            !dark.contains("Contrast with background"),
+            "no ratio for an unknown side"
+        );
+
+        // NotSet: a dark-only token's light cell says not set
+        let html = build(":root{--background:#ffffff}\n@media (prefers-color-scheme: dark){:root{--onlydark:#333333}}\n");
+        let (row, _) = cell_of(&html, "onlydark");
+        assert!(
+            row.contains("not set"),
+            "the light cell of a dark-only token"
+        );
+
+        // both-roots list feeds both sides
+        let html = build(":root, .dark{--background:#ffffff;--ink:#111111}\n");
+        let (row, _) = cell_of(&html, "ink");
+        assert!(!row.contains(">same</div>"), "both sides are truly set");
+        let dark = row.split("sysl\">Dark").nth(1).unwrap_or("");
+        assert!(
+            dark.contains("#111111"),
+            "the dark side has its own value: {dark}"
+        );
+
+        // the dark media nested inside :root itself is read as dark
+        let html = build(":root{--background:#ffffff;--ink:#111111;@media (prefers-color-scheme: dark){--ink:#eeeeee}}\n");
+        let (row, _) = cell_of(&html, "ink");
+        let dark = row.split("sysl\">Dark").nth(1).unwrap_or("");
+        assert!(
+            dark.contains("#eeeeee"),
+            "the nested dark media declares the dark side: {dark}"
+        );
+
+        // a token nested in another selector is not read anywhere
+        let html = build(":root{--background:#ffffff}\n.promo{:root{--ink:#111111}}\n");
+        assert!(
+            !html.contains("system-colour-ink"),
+            "ink inside another selector never lands"
         );
     }
 
