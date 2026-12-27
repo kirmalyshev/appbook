@@ -608,7 +608,16 @@ fn design_parts_kinds_locales_tagged_figures_and_collapse() {
     let facts = br.eval(&page, DESIGN_FACTS_JS);
     assert_eq!(
         facts["parts"],
-        json!(["landing", "mobile", "web", "store", "compare", "reference"])
+        json!([
+            "landing",
+            "mobile",
+            "web",
+            "store",
+            "compare",
+            "reference",
+            "icons",
+            "system"
+        ])
     );
     assert_eq!(facts["locales"], json!(["en", "de", "all"]));
     assert_eq!(
@@ -645,7 +654,7 @@ fn design_parts_kinds_locales_tagged_figures_and_collapse() {
         "collapse count {}",
         facts["collapse"]
     );
-    assert_eq!(facts["expanders"], json!(12));
+    assert_eq!(facts["expanders"], json!(16));
 }
 
 fn set_mtime(path: &Path, secs: u64) {
@@ -1866,7 +1875,9 @@ fn design_desktop_radio_shows_its_wide_pane() {
             "desktop",
             "store",
             "compare",
-            "reference"
+            "reference",
+            "icons",
+            "system"
         ])
     );
     assert_matches(
@@ -2233,7 +2244,7 @@ fn skipped_part_renders_neither_radio_nor_pane() {
     let facts = br.eval(&page, DESIGN_FACTS_JS);
     assert_eq!(
         facts["parts"],
-        json!(["landing", "web", "compare", "reference"])
+        json!(["landing", "web", "compare", "reference", "icons", "system"])
     );
     assert!(facts["panes"]["pm"].is_null(), "pm pane should be absent");
     assert!(facts["panes"]["pa"].is_null(), "pa pane should be absent");
@@ -2259,7 +2270,7 @@ fn one_country_one_locale_no_compare_filter_design_still_filters() {
         &d,
         r#"document.querySelectorAll('input[name="part"]').length"#,
     );
-    assert_eq!(parts, json!(6), "part radio count");
+    assert_eq!(parts, json!(8), "part radio count");
     let types = br.eval(
         &d,
         r#"document.querySelectorAll('input[name="type"]').length"#,
@@ -3790,5 +3801,41 @@ fn compare_panel_default_order_follows_primary_country_without_store_cards() {
         facts["usApps"],
         json!(["me", "rival", "c1", "c2", "c3"]),
         "primary country (US) decides default Frames app order even when DE sorts alphabetically first"
+    );
+}
+
+#[test]
+fn system_font_probe_claims_missing_fonts_and_cells_stay_bounded() {
+    let _guard = test_lock();
+    let dir = mk();
+    let mut s = load(&dir.path().join("appbook.yaml"));
+    set(
+        &mut s,
+        "parts.system.type",
+        yaml("- {name: Missing, family: Definitelynotafontappbook, size: 20}\n"),
+    );
+    build(&s, dir.path());
+    let mut br = Browser::launch();
+    let page = br.open_book(dir.path(), "design.html");
+    br.pick(&page, "part", "system");
+    let claims = br.eval(
+        &page,
+        r#"Array.from(document.querySelectorAll(".sysmiss")).map((d) => d.textContent)"#,
+    );
+    assert_eq!(
+        claims,
+        json!(["Definitelynotafontappbook is not installed here, shown in a substitute"]),
+        "a missing font is named once"
+    );
+    let over = br.eval(
+        &page,
+        r#"Array.from(document.querySelectorAll(".syscell")).filter((c) => c.getBoundingClientRect().width > 321).length"#,
+    );
+    assert_eq!(over, json!(0), "no swatch cell is wider than 320 px");
+    br.set_viewport(&page, 390, 844, true);
+    let width = br.eval(&page, "document.documentElement.scrollWidth");
+    assert!(
+        width.as_u64().unwrap_or(0) <= 390,
+        "nothing sticks out at 390 px: {width}"
     );
 }

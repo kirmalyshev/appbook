@@ -5,3 +5,24 @@ h1{font-size:30px;line-height:1.15;margin:0 0 24px;letter-spacing:-.02em}.m{colo
 .plate{width:240px;height:240px;border-radius:50%;margin:24px auto;background:radial-gradient(circle,#F7F6F2 55%,#E7E5E0 56%)}
 .big{font-size:56px;font-weight:700;letter-spacing:-.03em}.bar{height:10px;border-radius:5px;background:#E7E5E0;margin:8px 0 18px}.bar i{display:block;height:100%;border-radius:5px;background:#1E6B3C}
 .price{display:flex;justify-content:space-between;align-items:center}.badge{background:#1E6B3C;color:#fff;border-radius:8px;padding:2px 8px;font-size:12px}
+
+:root{
+  --background:#F7F6F2;
+  --surface:#FFFFFF;
+  --ink:#17191C;
+  --muted:#6A6F76;
+  --accent:#1E6B3C;
+  --hair:#E7E5E0;
+  --gutter:24px;
+  --shadow:0 2px 8px rgba(0,0,0,.08);
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --background:#17191C;
+    --surface:#1E2124;
+    --ink:#F7F6F2;
+    --muted:#A4A8AD;
+    --accent:#4CA975;
+    --hair:#2A2E33;
+  }
+}

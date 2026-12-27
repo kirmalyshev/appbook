@@ -44,7 +44,7 @@ static FLAT_GLOB_RE: LazyLock<Regex> =
 static FLAT_EXT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\*\.(jpe?g|png|webp)$").unwrap());
 static HEX_COLOR_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^#[0-9a-fA-F]{3,8}$").unwrap());
+    LazyLock::new(|| Regex::new(r"^#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$").unwrap());
 static CSS_LINK_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"<link[^>]+href=["']?([^"'\s>?#]+\.css)"#).unwrap());
 static DATA_L_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"data-l="([^"]+)""#).unwrap());
@@ -261,7 +261,16 @@ pub fn site_landing_inventory(landing: &Mapping, dir: &Path) -> SiteInventory {
         if pattern.is_empty() {
             continue;
         }
-        let Ok(glob) = glob::Pattern::new(pattern) else {
+        let bare = pattern
+            .trim_start_matches("./")
+            .trim_start_matches('/')
+            .to_string();
+        let bare = if bare.is_empty() {
+            pattern.to_string()
+        } else {
+            bare
+        };
+        let Ok(glob) = glob::Pattern::new(&bare) else {
             out.problems
                 .push(format!("parts.landing.pages: invalid pattern: {pattern}"));
             continue;
@@ -269,7 +278,7 @@ pub fn site_landing_inventory(landing: &Mapping, dir: &Path) -> SiteInventory {
         let mut eligible = 0;
         let options = glob::MatchOptions {
             require_literal_separator: true,
-            ..Default::default()
+            ..glob::MatchOptions::new()
         };
         for (rel_walked, file) in &walked {
             if !glob.matches_with(rel_walked, options) {
@@ -523,6 +532,7 @@ struct BuildCache {
     file_mtime_cache: RefCell<HashMap<ExactPath, u128>>,
     board_sources_cache: RefCell<HashMap<ExactPath, PathList>>,
     stale_marks: RefCell<HashSet<PathBuf>>,
+    site_problems: RefCell<Vec<String>>,
     names_cache: RefCell<Option<Rc<Names>>>,
     beside_cache: RefCell<Option<Rc<BesideMap>>>,
     stats: RefCell<BuildStats>,
@@ -548,6 +558,7 @@ impl BuildCache {
             file_mtime_cache: RefCell::new(HashMap::new()),
             board_sources_cache: RefCell::new(HashMap::new()),
             stale_marks: RefCell::new(HashSet::new()),
+            site_problems: RefCell::new(Vec::new()),
             names_cache: RefCell::new(None),
             beside_cache: RefCell::new(None),
             stats: RefCell::new(BuildStats::default()),
@@ -623,6 +634,15 @@ impl BuildCache {
 
     fn note_stale_mark(&self, capture: &Path) {
         self.stale_marks.borrow_mut().insert(capture.to_path_buf());
+    }
+
+    fn note_site_problems(&self, problems: &[String]) {
+        let mut mine = self.site_problems.borrow_mut();
+        for p in problems {
+            if !mine.contains(p) {
+                mine.push(p.clone());
+            }
+        }
     }
 
     fn stale_count(&self) -> usize {
@@ -1028,6 +1048,20 @@ fn part_obj<'a>(s: &'a Spec, key: &str) -> Option<&'a Mapping> {
     match get(s, &format!("parts.{key}")) {
         Some(Value::Mapping(m)) => Some(m),
         _ => None,
+    }
+}
+
+/// A part's mapping where `true` stands for the empty object; `false` and absent stay
+/// silent, every other shape is one named problem line.
+fn part_shape(s: &Spec, key: &str, ctx: &BuildCache) -> Option<Mapping> {
+    match get(s, &format!("parts.{key}")) {
+        Some(Value::Mapping(m)) => Some(m.clone()),
+        Some(Value::Bool(true)) => Some(Mapping::new()),
+        Some(Value::Bool(false)) | Some(Value::Null) | None => None,
+        Some(_) => {
+            ctx.note_site_problems(&[format!("parts.{key}: not a mapping")]);
+            None
+        }
     }
 }
 
@@ -5493,6 +5527,7 @@ fn landing_site_rows(
     landing: &Mapping,
 ) -> String {
     let inventory = site_landing_inventory(landing, dir);
+    ctx.note_site_problems(&inventory.problems);
     if inventory.pages.is_empty() {
         return String::new();
     }
@@ -5615,6 +5650,1166 @@ fn landing_site_rows(
             )
         })
         .join("")
+}
+
+/// Width and height of a png, jpg, webp or ico from its header. Unreadable files and other formats give nothing.
+fn raster_size(path: &Path) -> Option<(u32, u32)> {
+    let mut bytes = vec![0u8; 65536];
+    let read = std::fs::File::open(path)
+        .and_then(|mut f| std::io::Read::read(&mut f, &mut bytes))
+        .ok()?;
+    bytes.truncate(read);
+    let ext = path.extension().and_then(|x| x.to_str())?.to_lowercase();
+    match ext.as_str() {
+        "png" => {
+            if bytes.len() >= 24 && bytes[..8] == [137, 80, 78, 71, 13, 10, 26, 10] {
+                let w = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+                let h = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
+                Some((w, h))
+            } else {
+                None
+            }
+        }
+        "jpg" | "jpeg" => {
+            let mut at = 2usize;
+            while at + 9 < bytes.len() {
+                if bytes[at] != 0xff {
+                    at += 1;
+                    continue;
+                }
+                let marker = bytes[at + 1];
+                if (0xc0..=0xcf).contains(&marker)
+                    && marker != 0xc4
+                    && marker != 0xc8
+                    && marker != 0xcc
+                {
+                    let h = u16::from_be_bytes(bytes[at + 5..at + 7].try_into().ok()?) as u32;
+                    let w = u16::from_be_bytes(bytes[at + 7..at + 9].try_into().ok()?) as u32;
+                    return Some((w, h));
+                }
+                if marker == 0xd8 || marker == 0x01 || (0xd0..=0xd7).contains(&marker) {
+                    at += 2;
+                } else {
+                    at += 2 + u16::from_be_bytes(bytes[at + 2..at + 4].try_into().ok()?) as usize;
+                }
+            }
+            None
+        }
+        "webp" => {
+            if bytes.len() < 30 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+                return None;
+            }
+            match &bytes[12..16] {
+                b"VP8X" => {
+                    let w = 1 + u32::from_le_bytes([bytes[24], bytes[25], bytes[26], 0]);
+                    let h = 1 + u32::from_le_bytes([bytes[27], bytes[28], bytes[29], 0]);
+                    Some((w, h))
+                }
+                b"VP8 " => {
+                    let w = u16::from_le_bytes([bytes[26], bytes[27]]) as u32 & 0x3fff;
+                    let h = u16::from_le_bytes([bytes[28], bytes[29]]) as u32 & 0x3fff;
+                    Some((w, h))
+                }
+                b"VP8L" => {
+                    let b0 = bytes[21] as u32;
+                    let b1 = bytes[22] as u32;
+                    let b2 = bytes[23] as u32;
+                    let b3 = bytes[24] as u32;
+                    let w = 1 + (b0 | ((b1 & 0x3f) << 8));
+                    let h = 1 + (((b1 & 0xc0) >> 6) | (b2 << 2) | ((b3 & 0x0f) << 10));
+                    Some((w, h))
+                }
+                _ => None,
+            }
+        }
+        "ico" => {
+            if bytes.len() < 6 {
+                return None;
+            }
+            let count = u16::from_le_bytes(bytes[4..6].try_into().ok()?) as usize;
+            let mut largest: Option<(u32, u32)> = None;
+            for i in 0..count {
+                let at = 6 + i * 16;
+                if at + 2 > bytes.len() {
+                    break;
+                }
+                let w = if bytes[at] == 0 {
+                    256
+                } else {
+                    bytes[at] as u32
+                };
+                let h = if bytes[at + 1] == 0 {
+                    256
+                } else {
+                    bytes[at + 1] as u32
+                };
+                if largest.is_none_or(|(lw, lh)| w * h > lw * lh) {
+                    largest = Some((w, h));
+                }
+            }
+            largest
+        }
+        _ => None,
+    }
+}
+
+/// A sizes list from yaml, or the fallback when absent or empty. Entries that are no
+/// whole number from 1 to 1024 are left out and named in the returned problem lines.
+fn sizes_list(v: Option<&Value>, fallback: &[u32], field: &str) -> (Vec<u32>, Vec<String>) {
+    let mut problems = Vec::new();
+    let sizes = match v {
+        Some(Value::Sequence(xs)) => {
+            let mut sizes = Vec::new();
+            for x in xs {
+                match x.as_u64() {
+                    Some(n) if (1..=1024).contains(&n) => sizes.push(n as u32),
+                    _ => problems.push(format!(
+                        "{field}: not a whole size from 1 to 1024: {}",
+                        value_string(x)
+                    )),
+                }
+            }
+            sizes
+        }
+        Some(x) => {
+            problems.push(format!("{field}: not a list of sizes: {}", value_string(x)));
+            Vec::new()
+        }
+        None => Vec::new(),
+    };
+    let sizes = if sizes.is_empty() {
+        fallback.to_vec()
+    } else {
+        sizes
+    };
+    (sizes, problems)
+}
+
+/// The Icons part: one row per file, the icon at each size on a light strip and a dark strip.
+fn icons_part(ctx: &BuildCache, dir: &Path, out: &Path, icons: &Mapping) -> String {
+    let (part_sizes, part_problems) = sizes_list(
+        icons.get(yaml_key("sizes")),
+        &[16, 24, 32, 60, 120],
+        "parts.icons.sizes",
+    );
+    ctx.note_site_problems(&part_problems);
+    let mut html = String::new();
+    for line in &part_problems {
+        html.push_str(&format!("<p class=\"note\">{}</p>", e(line)));
+    }
+    let sets = icons
+        .get(yaml_key("sets"))
+        .and_then(Value::as_sequence)
+        .cloned()
+        .unwrap_or_default();
+    if sets.is_empty() {
+        let line = "parts.icons.sets: no sets".to_string();
+        ctx.note_site_problems(std::slice::from_ref(&line));
+        html.push_str(&format!("<p class=\"note\">{}</p>", e(line)));
+        return html;
+    }
+    struct Set {
+        title: String,
+        slug: String,
+        note: Option<String>,
+        sizes: Vec<u32>,
+        problems: Vec<String>,
+        files: Vec<PathBuf>,
+    }
+    let mut parsed = Vec::new();
+    for (si, set) in sets.iter().enumerate() {
+        let m = obj(Some(set));
+        let title = m
+            .and_then(|m| opt_string(m.get(yaml_key("title"))))
+            .unwrap_or_else(|| format!("Set {}", si + 1));
+        let mut problems = Vec::new();
+        let entries: Vec<String> = match m.and_then(|m| m.get(yaml_key("files"))) {
+            Some(Value::Sequence(xs)) => xs.iter().filter_map(|x| opt_string(Some(x))).collect(),
+            Some(Value::String(s)) => vec![s.clone()],
+            _ => Vec::new(),
+        };
+        let mut files: Vec<PathBuf> = Vec::new();
+        for entry in &entries {
+            let matched: Vec<PathBuf> = ctx
+                .scan_files(dir, Some(&Value::String(entry.clone())), true)
+                .into_iter()
+                .filter(|f| {
+                    matches!(
+                        f.extension()
+                            .and_then(|x| x.to_str())
+                            .map(|x| x.to_lowercase())
+                            .as_deref(),
+                        Some("svg" | "png" | "jpg" | "jpeg" | "webp" | "ico")
+                    )
+                })
+                .collect();
+            if matched.is_empty() {
+                problems.push(format!("parts.icons.sets.files: no match: {entry}"));
+            }
+            for f in matched {
+                if !files.contains(&f) {
+                    files.push(f);
+                }
+            }
+        }
+        if entries.is_empty() {
+            problems.push(format!("parts.icons.sets: no files in \"{title}\""));
+        }
+        let (sizes, size_problems) = sizes_list(
+            m.and_then(|m| m.get(yaml_key("sizes"))),
+            &part_sizes,
+            "parts.icons.sets.sizes",
+        );
+        problems.extend(size_problems);
+        ctx.note_site_problems(&problems);
+        let mut slug = file_slug(&title);
+        {
+            let mut n = 2;
+            while parsed.iter().any(|s: &Set| s.slug == slug) {
+                slug = format!("{}-{n}", file_slug(&title));
+                n += 1;
+            }
+        }
+        parsed.push(Set {
+            slug,
+            title,
+            note: m.and_then(|m| opt_string(m.get(yaml_key("note")))),
+            sizes,
+            problems,
+            files,
+        });
+    }
+    html.push_str(&format!(
+        "<div class=\"nav\">{}</div>",
+        parsed
+            .iter()
+            .map(|set| format!("<a href=\"#ic-{}\">{}</a>", e(&set.slug), e(&set.title)))
+            .join("")
+    ));
+    for set in &parsed {
+        html.push_str(&format!(
+            "<h2 class=\"g\" id=\"ic-{}\">{}</h2>",
+            e(&set.slug),
+            e(&set.title)
+        ));
+        if let Some(note) = &set.note {
+            html.push_str(&format!("<p class=\"note\">{}</p>", e(note)));
+        }
+        for line in &set.problems {
+            html.push_str(&format!("<p class=\"note\">{}</p>", e(line)));
+        }
+        for f in &set.files {
+            let name = f.file_name().and_then(|x| x.to_str()).unwrap_or("");
+            let ext = f
+                .extension()
+                .and_then(|x| x.to_str())
+                .map(|x| x.to_lowercase())
+                .unwrap_or_default();
+            let pixels = if ext == "svg" {
+                None
+            } else {
+                Some(raster_size(f))
+            };
+            let src = e(ctx.rel_media(out, f));
+            let key = f
+                .strip_prefix(dir)
+                .unwrap_or(f)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let mut strips = String::new();
+            for (cls, ground) in [("icg-l", "Light"), ("icg-d", "Dark")] {
+                let mut cells = String::new();
+                for size in &set.sizes {
+                    let mark = match pixels {
+                        Some(Some((w, h))) if w < *size && h < *size => {
+                            format!(" · Smaller than {size} px")
+                        }
+                        _ => String::new(),
+                    };
+                    cells.push_str(&format!(
+                        "<div class=\"iccell\"><img src=\"{src}\" alt=\"{}\" style=\"width:{size}px;height:{size}px\"><div class=\"iccap\">{size} px{mark}</div></div>",
+                        e(name)
+                    ));
+                }
+                strips.push_str(&format!(
+                    "<div class=\"icstrip {cls}\"><div class=\"icsn\">{ground}</div><div class=\"icsr\">{cells}</div></div>"
+                ));
+            }
+            html.push_str(&format!(
+                "<div class=\"row icrow\" data-l=\"*\" data-k=\"icon\" data-kinds=\"live board store ref\" data-key=\"icon-{}-{}\"><h3>{}</h3>{strips}</div>",
+                e(&set.slug),
+                e(&key),
+                e(name)
+            ));
+        }
+    }
+    html
+}
+
+/// WCAG 2 relative luminance of a hex colour.
+fn hex_luminance(hex: &str) -> Option<f64> {
+    let h = hex.trim().trim_start_matches('#');
+    let h: String = if h.len() == 3 || h.len() == 4 {
+        h.chars().flat_map(|c| [c, c]).collect()
+    } else {
+        h.to_string()
+    };
+    if h.len() != 6 && h.len() != 8 {
+        return None;
+    }
+    let channel = |at: usize| -> Option<f64> {
+        let v = u8::from_str_radix(h.get(at..at + 2)?, 16).ok()? as f64 / 255.0;
+        Some(if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        })
+    };
+    Some(0.2126 * channel(0)? + 0.7152 * channel(2)? + 0.0722 * channel(4)?)
+}
+
+/// The WCAG 2 contrast ratio of two hex colours.
+fn contrast_ratio(a: &str, b: &str) -> Option<f64> {
+    let la = hex_luminance(a)?;
+    let lb = hex_luminance(b)?;
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    Some((hi + 0.05) / (lo + 0.05))
+}
+
+/// The name split into words: at everything that is no letter or digit and at a
+/// change from lower to upper case. A trailing number is part of no word.
+fn name_words(name: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for c in name.chars() {
+        if c.is_alphanumeric() {
+            if c.is_uppercase() && prev_lower && !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            cur.push(c);
+            prev_lower = c.is_lowercase();
+        } else {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            prev_lower = false;
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+/// The name has the word `text` or `ink` (a trailing number is fine): "Text muted",
+/// "ink-2", "textMuted" count; Pink, Link and Context do not.
+fn is_text_or_ink(name: &str) -> bool {
+    name_words(name).iter().any(|w| {
+        let stem = w
+            .trim_end_matches(|c: char| c.is_ascii_digit())
+            .to_lowercase();
+        stem == "text" || stem == "ink"
+    })
+}
+
+/// The hex digits carry an alpha channel (#RGBA or #RRGGBBAA).
+fn hex_has_alpha(hex: &str) -> bool {
+    let h = hex.trim().trim_start_matches('#');
+    h.len() == 4 || h.len() == 8
+}
+
+/// One comma-separated font list as CSS: each name quoted, generic families bare.
+fn is_generic_family(name: &str) -> bool {
+    let l = name.to_lowercase();
+    matches!(
+        l.as_str(),
+        "serif"
+            | "sans-serif"
+            | "monospace"
+            | "system-ui"
+            | "cursive"
+            | "fantasy"
+            | "math"
+            | "emoji"
+            | "fangsong"
+    ) || l.starts_with("ui-")
+}
+
+/// The comma list as a css font-family value. Without a generic family at the end the
+/// reader's browser would fall back to a serif, so `system-ui, sans-serif` closes it.
+fn css_family_list(raw: &str) -> String {
+    let parts: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|f| !f.is_empty())
+        .map(|f| {
+            let clean: String = f
+                .chars()
+                .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-'))
+                .collect::<String>()
+                .trim()
+                .to_string();
+            if is_generic_family(&clean) || clean.is_empty() {
+                clean
+            } else {
+                format!("'{clean}'")
+            }
+        })
+        .collect();
+    let generic = raw
+        .split(',')
+        .map(str::trim)
+        .any(|f| is_generic_family(f.trim_matches(['\'', '"'])));
+    let list = parts.join(", ");
+    if !list.is_empty() && !generic {
+        format!("{list}, system-ui, sans-serif")
+    } else {
+        list
+    }
+}
+
+/// The first family of a list, when it is a concrete font the reader may not have.
+fn first_named_family(raw: &str) -> Option<String> {
+    let first = raw.split(',').next()?.trim().trim_matches(['\'', '"']);
+    if first.is_empty() || is_generic_family(first) {
+        None
+    } else {
+        Some(first.to_string())
+    }
+}
+
+/// One part of a selector list: the root in its plain, dark or dark-media form, or not read.
+#[derive(PartialEq, Clone, Copy, Debug)]
+enum RootForm {
+    Plain,
+    Dark,
+    DarkMedia,
+    NotRoot,
+}
+
+fn root_form(part: &str) -> RootForm {
+    let mut n = part.trim().to_lowercase().replace(['\'', '"'], "");
+    for around in ['[', ']', '(', ')', '=', ':'] {
+        n = n.replace(&format!(" {around}"), &around.to_string());
+        n = n.replace(&format!("{around} "), &around.to_string());
+    }
+    if n.contains(char::is_whitespace) || n.contains('>') || n.contains('+') || n.contains('~') {
+        return RootForm::NotRoot;
+    }
+    match n.as_str() {
+        ":root" | "html" => RootForm::Plain,
+        ".dark"
+        | "[data-theme=dark]"
+        | ":root.dark"
+        | "html.dark"
+        | ":root[data-theme=dark]"
+        | "html[data-theme=dark]"
+        | "[data-theme=dark]:root"
+        | "[data-theme=dark]html" => RootForm::Dark,
+        ":root:not([data-theme=light])"
+        | "html:not([data-theme=light])"
+        | ":root:not(.light)"
+        | "html:not(.light)" => RootForm::DarkMedia,
+        _ => RootForm::NotRoot,
+    }
+}
+
+/// Which sides one rule is read for, decided by its selector and the blocks around it
+/// alone: exactly one block that is no at-rule may enclose the declaration — the selector —
+/// and the at-rules on the way are `@layer` or exactly one prefers-color-scheme media;
+/// anything else refuses the rule. A list with both roots gives the value to both sides.
+fn rule_theme(chain: &[String]) -> (bool, bool) {
+    let mut selector: Option<&str> = None;
+    let mut non_at = 0usize;
+    let mut media = 0i8; // 0 none, 1 light, 2 dark, -1 refused
+    for block in chain {
+        let t = block.trim();
+        if !t.starts_with('@') {
+            non_at += 1;
+            selector = Some(t);
+            continue;
+        }
+        let l = t.to_lowercase();
+        if l.starts_with("@layer") {
+            continue;
+        }
+        if let Some(cond) = l.strip_prefix("@media") {
+            let flat: String = cond.chars().filter(|c| !c.is_whitespace()).collect();
+            let this = if flat == "(prefers-color-scheme:dark)" {
+                2
+            } else if flat == "(prefers-color-scheme:light)" {
+                1
+            } else {
+                return (false, false);
+            };
+            // light inside dark or dark inside light is a contradiction: not read
+            if media != 0 {
+                return (false, false);
+            }
+            media = this;
+        } else {
+            return (false, false);
+        }
+    }
+    if non_at != 1 {
+        return (false, false);
+    }
+    let Some(selector) = selector else {
+        return (false, false);
+    };
+    let mut light = false;
+    let mut dark = false;
+    for part in selector.split(',') {
+        match root_form(part) {
+            RootForm::Plain => {
+                if media == 2 {
+                    dark = true;
+                } else {
+                    light = true;
+                }
+            }
+            RootForm::Dark => dark = true,
+            RootForm::DarkMedia => {
+                if media == 2 {
+                    dark = true;
+                }
+            }
+            RootForm::NotRoot => {}
+        }
+    }
+    (light, dark)
+}
+
+/// What one token file gives the Design system part.
+struct TokenRead {
+    light: Vec<(String, String)>,
+    dark: Vec<(String, String)>,
+    /// Tokens that are no hex on every side they are declared; they are not shown.
+    skipped: usize,
+    /// Hex custom properties in rules that were not read.
+    unread_hex: usize,
+    /// The file holds at least one rule read as dark.
+    dark_rules: bool,
+}
+
+/// Custom properties of one CSS file, without a CSS library. Which rule counts for light,
+/// dark or not at all is `rule_theme`'s decision alone. Comments and strings are stripped
+/// first, so they cannot break the parse.
+fn css_custom_properties(css: &str) -> TokenRead {
+    let mut clean = String::with_capacity(css.len());
+    let mut chars = css.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '/' if chars.peek() == Some(&'*') => {
+                let mut prev = ' ';
+                for x in chars.by_ref() {
+                    if prev == '*' && x == '/' {
+                        break;
+                    }
+                    prev = x;
+                }
+            }
+            q @ ('\'' | '"') => {
+                clean.push(q);
+                let mut escaped = false;
+                for x in chars.by_ref() {
+                    if escaped {
+                        escaped = false;
+                        continue;
+                    }
+                    if x == '\\' {
+                        escaped = true;
+                        continue;
+                    }
+                    if x == q {
+                        clean.push(q);
+                        break;
+                    }
+                    clean.push(if matches!(x, '{' | '}' | ';' | ':') {
+                        ' '
+                    } else {
+                        x
+                    });
+                }
+            }
+            _ => clean.push(c),
+        }
+    }
+    struct Decl {
+        chain: Vec<String>,
+        name: String,
+        value: String,
+    }
+    let mut decls: Vec<Decl> = Vec::new();
+    let mut stack: Vec<String> = Vec::new();
+    let mut text = String::new();
+    let mut depth = String::new();
+    for c in clean.chars() {
+        match c {
+            '{' => {
+                stack.push(text.trim().to_string());
+                text.clear();
+                depth.push('{');
+            }
+            '}' => {
+                for part in text.split(';') {
+                    if let Some((n, v)) = part.split_once(':') {
+                        let n = n.trim();
+                        if n.starts_with("--") {
+                            decls.push(Decl {
+                                chain: stack.clone(),
+                                name: n.trim_start_matches('-').to_string(),
+                                value: v.trim().to_string(),
+                            });
+                        }
+                    }
+                }
+                text.clear();
+                stack.pop();
+                depth.pop();
+            }
+            ';' if stack.is_empty() => text.clear(),
+            ';' => {
+                for part in text.split(';').collect::<Vec<_>>() {
+                    if let Some((n, v)) = part.split_once(':') {
+                        let n = n.trim();
+                        if n.starts_with("--") {
+                            decls.push(Decl {
+                                chain: stack.clone(),
+                                name: n.trim_start_matches('-').to_string(),
+                                value: v.trim().to_string(),
+                            });
+                        }
+                    }
+                }
+                text.clear();
+            }
+            _ => text.push(c),
+        }
+    }
+    let _ = depth;
+    let hex_only = |v: &str| -> bool {
+        let v = v.trim();
+        v.starts_with('#') && HEX_COLOR_RE.is_match(v)
+    };
+    let mut read = TokenRead {
+        light: Vec::new(),
+        dark: Vec::new(),
+        skipped: 0,
+        unread_hex: 0,
+        dark_rules: false,
+    };
+    let push = |list: &mut Vec<(String, String)>, name: &str, value: &str| {
+        if let Some(x) = list.iter_mut().find(|(n, _)| n == name) {
+            x.1 = value.to_string();
+        } else {
+            list.push((name.to_string(), value.to_string()));
+        }
+    };
+    // the last declaration per token and side wins, hex or not
+    for d in &decls {
+        let (light, dark) = rule_theme(&d.chain);
+        if dark {
+            read.dark_rules = true;
+        }
+        if !light && !dark {
+            if hex_only(&d.value) {
+                read.unread_hex += 1;
+            }
+            continue;
+        }
+        if light {
+            push(&mut read.light, &d.name, &d.value);
+        }
+        if dark {
+            push(&mut read.dark, &d.name, &d.value);
+        }
+    }
+    // a token that is no hex on every side it is declared is not shown and is counted
+    let mut names: Vec<String> = read.light.iter().map(|(n, _)| n.clone()).collect();
+    for (n, _) in &read.dark {
+        if !names.contains(n) {
+            names.push(n.clone());
+        }
+    }
+    for name in names {
+        let hexed = read
+            .light
+            .iter()
+            .chain(read.dark.iter())
+            .any(|(n, v)| *n == name && hex_only(v));
+        if !hexed {
+            read.skipped += 1;
+            read.light.retain(|(n, _)| *n != name);
+            read.dark.retain(|(n, _)| *n != name);
+        }
+    }
+    read
+}
+
+/// The Design system part: colours as a swatch table, type styles in their own shape.
+/// With `system: {}` the answers of `direction.colours` and `direction.type` show, unnamed.
+fn system_part(ctx: &BuildCache, s: &Spec, dir: &Path, system: &Mapping) -> String {
+    let attrs = "data-l=\"*\" data-k=\"system\" data-kinds=\"live board store ref\"";
+    let mut html = String::new();
+    let mut problems: Vec<String> = Vec::new();
+    /// What one side of one colour really is; cell, ratio and background all read this.
+    #[derive(Clone, Debug, PartialEq)]
+    enum SideVal {
+        /// A hex colour: swatch, value, ratio possible.
+        Hex(String),
+        /// Declared, but no hex (`var(--x)`, `rgb(…)`): text only, no swatch, no ratio.
+        Text(String),
+        /// The dark side when nothing declares it but the light value carries over.
+        Same,
+        /// The dark side of a token when no dark rule was read in the file.
+        Unknown,
+        /// The light side of a dark-only token.
+        NotSet,
+    }
+    let side_of = |v: &str| {
+        let v = v.trim();
+        if v.starts_with('#') && HEX_COLOR_RE.is_match(v) {
+            SideVal::Hex(v.to_string())
+        } else {
+            SideVal::Text(v.to_string())
+        }
+    };
+    struct Colour {
+        name: String,
+        light_raw: Option<String>,
+        dark_raw: Option<String>,
+        note: Option<String>,
+        /// The values come from the token file, so a missing dark side means what the file means.
+        token_values: bool,
+        light: SideVal,
+        dark: SideVal,
+    }
+    let mut entries: Vec<Colour> = Vec::new();
+    match system.get(yaml_key("colours")) {
+        Some(Value::Sequence(xs)) => {
+            for (ci, x) in xs.iter().enumerate() {
+                match obj(Some(x)) {
+                    Some(m) => {
+                        let name = opt_string(m.get(yaml_key("name")))
+                            .unwrap_or_else(|| format!("Colour {}", ci + 1));
+                        entries.push(Colour {
+                            name,
+                            light_raw: opt_string(m.get(yaml_key("light"))),
+                            dark_raw: opt_string(m.get(yaml_key("dark"))),
+                            note: opt_string(m.get(yaml_key("note"))),
+                            token_values: false,
+                            light: SideVal::NotSet,
+                            dark: SideVal::NotSet,
+                        });
+                    }
+                    None => problems.push(format!(
+                        "parts.system.colours: entry {} is no mapping",
+                        ci + 1
+                    )),
+                }
+            }
+        }
+        Some(x) if !x.is_null() => {
+            problems.push("parts.system.colours: not a list".to_string());
+        }
+        _ => {}
+    }
+    let type_entries: Vec<&Mapping> = match system.get(yaml_key("type")) {
+        Some(Value::Sequence(xs)) => {
+            let mut out = Vec::new();
+            for (ti, x) in xs.iter().enumerate() {
+                match obj(Some(x)) {
+                    Some(m) => out.push(m),
+                    None => {
+                        problems.push(format!("parts.system.type: entry {} is no mapping", ti + 1))
+                    }
+                }
+            }
+            out
+        }
+        Some(x) if !x.is_null() => {
+            problems.push("parts.system.type: not a list".to_string());
+            Vec::new()
+        }
+        _ => Vec::new(),
+    };
+    let direction_family = opt_string(get(s, "direction.type")).unwrap_or_default();
+    let mut token_rows: Vec<Colour> = Vec::new();
+    let mut tokens_dark_rules = false;
+    if let Some(tokens) = opt_string(system.get(yaml_key("tokens"))) {
+        match fs::read_to_string(dir.join(&tokens)) {
+            Ok(css) => {
+                let read = css_custom_properties(&css);
+                tokens_dark_rules = read.dark_rules;
+                if read.skipped > 0 {
+                    problems.push(format!(
+                        "parts.system.tokens: {} values skipped, no hex colour",
+                        read.skipped
+                    ));
+                }
+                if read.unread_hex > 0 {
+                    problems.push(format!(
+                        "parts.system.tokens: {} hex values in rules that are not read",
+                        read.unread_hex
+                    ));
+                }
+                // one token name per entry: the exact match first, else the first
+                // without case; both sides come from that one token
+                let mut names: Vec<String> = read.light.iter().map(|(n, _)| n.clone()).collect();
+                for (n, _) in &read.dark {
+                    if !names.contains(n) {
+                        names.push(n.clone());
+                    }
+                }
+                let one_token = |name: &str| -> Option<String> {
+                    names
+                        .iter()
+                        .find(|n| **n == name)
+                        .or_else(|| names.iter().find(|n| n.eq_ignore_ascii_case(name)))
+                        .cloned()
+                };
+                let exact_in = |list: &[(String, String)], name: &str| -> Option<String> {
+                    list.iter()
+                        .find(|(n, _)| *n == name)
+                        .map(|(_, v)| v.clone())
+                };
+                // entries without light take both sides of their one token, or are a problem
+                for c in entries.iter_mut() {
+                    if c.light_raw.is_none() {
+                        if let Some(token) = one_token(&c.name) {
+                            c.light_raw = exact_in(&read.light, &token);
+                            if c.dark_raw.is_none() {
+                                c.dark_raw = exact_in(&read.dark, &token);
+                            }
+                            c.token_values = true;
+                        }
+                    }
+                }
+                // only the one token an entry names is hidden, no other casing of it
+                let mut claimed: Vec<String> = Vec::new();
+                for c in entries.iter() {
+                    if let Some(token) = one_token(&c.name) {
+                        if !claimed.contains(&token) {
+                            claimed.push(token);
+                        }
+                    }
+                }
+                for name in names {
+                    if claimed.contains(&name) {
+                        continue;
+                    }
+                    token_rows.push(Colour {
+                        light_raw: read
+                            .light
+                            .iter()
+                            .find(|(n, _)| *n == name)
+                            .map(|(_, v)| v.clone()),
+                        dark_raw: read
+                            .dark
+                            .iter()
+                            .find(|(n, _)| *n == name)
+                            .map(|(_, v)| v.clone()),
+                        name,
+                        note: None,
+                        token_values: true,
+                        light: SideVal::NotSet,
+                        dark: SideVal::NotSet,
+                    });
+                }
+            }
+            Err(_) => problems.push(format!("parts.system.tokens: file not found: {tokens}")),
+        }
+    }
+    // an entry is reported and dropped only when it has no light and took nothing
+    // from a token; a dark-only inheritance keeps the row with a not-set light
+    for c in entries.iter() {
+        if c.light_raw.is_none() && !c.token_values {
+            problems.push(format!("parts.system.colours: no light in \"{}\"", c.name));
+        }
+    }
+    entries.retain(|c| c.light_raw.is_some() || c.token_values);
+    // one state per colour and side, decided once; everything downstream reads it
+    let finalize = |c: &mut Colour, dark_rules: bool| {
+        c.light = match &c.light_raw {
+            Some(v) => side_of(v),
+            None => SideVal::NotSet,
+        };
+        c.dark = match (&c.dark_raw, c.token_values) {
+            (Some(v), _) => side_of(v),
+            (None, true) => {
+                if dark_rules {
+                    SideVal::Same
+                } else {
+                    SideVal::Unknown
+                }
+            }
+            (None, false) => SideVal::Same,
+        };
+    };
+    let mut colours: Vec<Colour> = entries.into_iter().chain(token_rows).collect();
+    for c in colours.iter_mut() {
+        finalize(c, tokens_dark_rules);
+    }
+    if colours.is_empty() {
+        for x in string_list(get(s, "direction.colours")) {
+            let mut c = Colour {
+                name: String::new(),
+                light_raw: Some(x),
+                dark_raw: None,
+                note: None,
+                token_values: false,
+                light: SideVal::NotSet,
+                dark: SideVal::NotSet,
+            };
+            finalize(&mut c, tokens_dark_rules);
+            colours.push(c);
+        }
+    }
+    ctx.note_site_problems(&problems);
+    for line in &problems {
+        html.push_str(&format!("<p class=\"note\">{}</p>", e(line)));
+    }
+    let mut navs = Vec::new();
+    if !colours.is_empty() {
+        navs.push("<a href=\"#sy-colours\">Colours</a>".to_string());
+    }
+    if !type_entries.is_empty() || !direction_family.is_empty() {
+        navs.push("<a href=\"#sy-type\">Type</a>".to_string());
+    }
+    if !navs.is_empty() {
+        html.push_str(&format!("<div class=\"nav\">{}</div>", navs.join("")));
+    }
+    // the background is a colour like any other: its sides go through the same states
+    let background = colours
+        .iter()
+        .find(|c| c.name == "background")
+        .or_else(|| {
+            colours
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case("background"))
+        })
+        .map(|c| (c.light.clone(), c.dark.clone()));
+    let opaque = |v: &str| {
+        v.trim().starts_with('#') && HEX_COLOR_RE.is_match(v.trim()) && !hex_has_alpha(v.trim())
+    };
+    // the hex one side resolves to, Same carrying the light value over; nothing else has one
+    let side_hex = |side: &SideVal, light: &SideVal| -> Option<String> {
+        match side {
+            SideVal::Hex(v) if opaque(v) => Some(v.trim().to_string()),
+            SideVal::Same => match light {
+                SideVal::Hex(v) if opaque(v) => Some(v.trim().to_string()),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    if !colours.is_empty() {
+        html.push_str("<h2 class=\"g\" id=\"sy-colours\">Colours</h2>");
+        if colours.iter().any(|c| c.dark == SideVal::Unknown) {
+            html.push_str("<p class=\"note\">no dark rule was read in this file</p>");
+        }
+        html.push_str("<div class=\"sysgrid\">");
+        let mut used_keys: Vec<String> = Vec::new();
+        for (ci, c) in colours.iter().enumerate() {
+            let base = if c.name.is_empty() {
+                format!("system-colour-n{ci}")
+            } else {
+                format!("system-colour-{}", file_slug(&c.name))
+            };
+            let mut key = base.clone();
+            let mut n = 2;
+            while used_keys.contains(&key) {
+                key = format!("{base}-{n}");
+                n += 1;
+            }
+            used_keys.push(key.clone());
+            // a ratio exists only when the colour and the background of that side both
+            // resolve to an opaque hex
+            let wants_contrast = is_text_or_ink(&c.name) && background.is_some();
+            let ratio_html =
+                |side: &SideVal, bg_side: Option<&SideVal>, bg_light: Option<&SideVal>| {
+                    if !wants_contrast {
+                        return String::new();
+                    }
+                    let value = side_hex(side, &c.light);
+                    let bg = bg_side.and_then(|b| side_hex(b, bg_light.unwrap_or(b)));
+                    match (value, bg) {
+                        (Some(v), Some(bg)) => contrast_ratio(&v, &bg)
+                            .map(|r| {
+                                format!(
+                                    "<div class=\"sysc\">Contrast with background {:.1}:1</div>",
+                                    (r * 10.0 + 1e-9).trunc() / 10.0
+                                )
+                            })
+                            .unwrap_or_default(),
+                        _ => String::new(),
+                    }
+                };
+            let cell = |label: &str, inner: String| {
+                format!("<div class=\"syscell\"><div class=\"sysl\">{label}</div>{inner}</div>")
+            };
+            let bg_light = background.as_ref().map(|(l, _)| l);
+            let bg_dark = background.as_ref().map(|(_, d)| d);
+            let light_cell = match &c.light {
+                SideVal::Hex(v) => cell(
+                    "Light",
+                    format!(
+                        "<div class=\"swatch\" style=\"background:{}\"></div><div class=\"sysv\">{}</div>{}",
+                        e(v),
+                        e(v),
+                        ratio_html(&c.light, bg_light, bg_light)
+                    ),
+                ),
+                SideVal::Text(v) => cell("Light", format!("<div class=\"sysv\">{}</div>", e(v))),
+                SideVal::NotSet => cell("Light", "<div class=\"sysv\">not set</div>".to_string()),
+                _ => cell("Light", String::new()),
+            };
+            let dark_cell = match &c.dark {
+                SideVal::Hex(v) => cell(
+                    "Dark",
+                    format!(
+                        "<div class=\"swatch\" style=\"background:{}\"></div><div class=\"sysv\">{}</div>{}",
+                        e(v),
+                        e(v),
+                        ratio_html(&c.dark, bg_dark, bg_light)
+                    ),
+                ),
+                SideVal::Text(v) => cell("Dark", format!("<div class=\"sysv\">{}</div>", e(v))),
+                SideVal::Same => cell(
+                    "Dark",
+                    format!(
+                        "<div class=\"sysv\">same</div>{}",
+                        ratio_html(&SideVal::Same, bg_dark, bg_light)
+                    ),
+                ),
+                SideVal::Unknown => cell("Dark", String::new()),
+                SideVal::NotSet => cell("Dark", String::new()),
+            };
+            let head = if c.name.is_empty() {
+                String::new()
+            } else {
+                format!("<h3>{}</h3>", e(&c.name))
+            };
+            let note = c
+                .note
+                .as_ref()
+                .map(|n| format!("<p>{}</p>", e(n)))
+                .unwrap_or_default();
+            html.push_str(&format!(
+                "<div class=\"row syscrow\" {attrs} data-key=\"{}\">{head}{note}<div class=\"syscols\">{light_cell}{dark_cell}</div></div>",
+                e(&key)
+            ));
+        }
+        html.push_str("</div>");
+    }
+    if !type_entries.is_empty() || !direction_family.is_empty() {
+        html.push_str("<h2 class=\"g\" id=\"sy-type\">Type</h2>");
+        let mut rows = String::new();
+        let mut used_keys: Vec<String> = Vec::new();
+        let mut type_problems: Vec<String> = Vec::new();
+        for (ti, m) in type_entries.iter().enumerate() {
+            let name =
+                opt_string(m.get(yaml_key("name"))).unwrap_or_else(|| format!("Style {}", ti + 1));
+            let family = opt_string(m.get(yaml_key("family"))).unwrap_or_default();
+            let mut number = |field: &str, lo: f64, hi: f64, open_lo: bool| -> Option<String> {
+                match m.get(yaml_key(field)) {
+                    None => None,
+                    Some(v) => {
+                        let n = v.as_f64();
+                        let valid = n
+                            .map(|n| {
+                                n.is_finite() && n <= hi && if open_lo { n > lo } else { n >= lo }
+                            })
+                            .unwrap_or(false);
+                        if valid {
+                            Some(value_string(v))
+                        } else {
+                            type_problems.push(format!(
+                                "parts.system.type.{field}: not a number in range: {}",
+                                value_string(v)
+                            ));
+                            None
+                        }
+                    }
+                }
+            };
+            let size_raw = m.get(yaml_key("size")).map(value_string);
+            let weight_raw = m.get(yaml_key("weight")).map(value_string);
+            let line_raw = m.get(yaml_key("line")).map(value_string);
+            let size = number("size", 1.0, 400.0, false);
+            let weight = number("weight", 1.0, 1000.0, false);
+            let line = number("line", 0.0, 5.0, true);
+            let sample = opt_string(m.get(yaml_key("sample"))).unwrap_or_else(|| name.clone());
+            let mut values = Vec::new();
+            if !family.is_empty() {
+                values.push(family.clone());
+            }
+            if let Some(v) = &size_raw {
+                values.push(format!("{v} px"));
+            }
+            if let Some(v) = &weight_raw {
+                values.push(v.clone());
+            }
+            if let Some(v) = &line_raw {
+                values.push(v.clone());
+            }
+            let mut style = String::new();
+            let families = css_family_list(&family);
+            if !families.is_empty() {
+                style.push_str(&format!("font-family:{families};"));
+            }
+            if let Some(v) = &size {
+                style.push_str(&format!("font-size:{v}px;"));
+            }
+            if let Some(v) = &weight {
+                style.push_str(&format!("font-weight:{v};"));
+            }
+            if let Some(v) = &line {
+                style.push_str(&format!("line-height:{v};"));
+            }
+            let base = format!("system-type-{}", file_slug(&name));
+            let mut key = base.clone();
+            let mut n = 2;
+            while used_keys.contains(&key) {
+                key = format!("{base}-{n}");
+                n += 1;
+            }
+            used_keys.push(key.clone());
+            let data_font = first_named_family(&family)
+                .map(|f| format!(" data-font=\"{}\"", e(&f)))
+                .unwrap_or_default();
+            rows.push_str(&format!(
+                "<div class=\"row systrow\" {attrs} data-key=\"{}\"><h3>{}</h3><div class=\"sysv\">{}</div><div class=\"sysample\"{data_font} style=\"{}\">{}</div></div>",
+                e(&key),
+                e(&name),
+                e(values.join(" · ")),
+                e(&style),
+                e(&sample)
+            ));
+        }
+        if !type_problems.is_empty() {
+            ctx.note_site_problems(&type_problems);
+            for line in &type_problems {
+                rows = format!("<p class=\"note\">{}</p>", e(line)) + &rows;
+            }
+        }
+        if type_entries.is_empty() && !direction_family.is_empty() {
+            let cf = css_family_list(&direction_family);
+            let data_font = first_named_family(&direction_family)
+                .map(|f| format!(" data-font=\"{}\"", e(&f)))
+                .unwrap_or_default();
+            rows.push_str(&format!(
+                "<div class=\"row systrow\" {attrs} data-key=\"system-type-direction\"><div class=\"sysv\">{}</div><div class=\"sysample\"{data_font} style=\"{}\">{}</div></div>",
+                e(&direction_family),
+                e(format!("font-family:{cf}")),
+                e(&direction_family)
+            ));
+        }
+        html.push_str(&rows);
+    }
+    html
 }
 
 fn landing_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, landing: &Mapping) -> String {
@@ -6556,7 +7751,7 @@ const DESIGN_SCRIPT: &str = r##"
       b.onclick = () => pane.querySelectorAll("details.c").forEach(d => d.open = v); xa.appendChild(b); }
     pane.prepend(xa);
   }
-  const PART = { pl: "landing", pm: "mobile", pw: "web", pd: "desktop", pa: "store", pc: "compare", pr: "reference" };
+  const PART = { pl: "landing", pm: "mobile", pw: "web", pd: "desktop", pa: "store", pc: "compare", pr: "reference", pi: "icons", ps: "system" };
   const pick = (n, v) => { const i = document.querySelector('input[name="' + CSS.escape(n) + '"][value="' + CSS.escape(v) + '"]'); if (i) i.checked = true; };
   const val = n => document.querySelector('input[name="' + n + '"]:checked')?.value ?? "all";
   const defLoc = val("loc");
@@ -6653,6 +7848,25 @@ const DESIGN_SCRIPT: &str = r##"
   for (const n of ["wheel", "touchstart", "keydown", "mousedown"]) addEventListener(n, () => { keepTarget = null; readerMoveAt = performance.now(); }, { passive: true, capture: true });
   document.addEventListener("load", () => { soon(); keepTo(); }, true);
   document.fonts?.ready.then(() => { soon(); keepTo(); });
+  const fb = document.querySelector(".fb");
+  if (fb) new ResizeObserver(() => {
+    const h = getComputedStyle(fb).position === "sticky" ? Math.ceil(fb.getBoundingClientRect().height) : 0;
+    document.documentElement.style.setProperty("--barh", h + "px");
+    keepTo();
+  }).observe(fb);
+  // a type sample claims "not installed" only when its width matches both generic
+  // fallbacks: one coincidence is possible, two different-width ones are not
+  for (const el of document.querySelectorAll(".sysample[data-font]")) {
+    const fam = el.dataset.font;
+    const probe = ff => { const p = document.createElement("span"); p.textContent = el.textContent; p.style.cssText = "position:absolute;visibility:hidden;white-space:pre;font-size:" + getComputedStyle(el).fontSize + ";font-family:" + ff; document.body.appendChild(p); const w = p.getBoundingClientRect().width; p.remove(); return w; };
+    const q = '"' + fam.replace(/"/g, "") + '"';
+    if (probe(q + ",monospace") === probe("monospace") && probe(q + ",serif") === probe("serif")) {
+      const d = document.createElement("div");
+      d.className = "sysv sysmiss";
+      d.textContent = fam + " is not installed here, shown in a substitute";
+      el.after(d);
+    }
+  }
   const hashParams = () => new URLSearchParams(location.hash.includes("=") ? location.hash.slice(1) : "");
   const writeHash = (target, push, y) => {
     const p = hashParams();
@@ -6766,13 +7980,13 @@ const DESIGN_CSS_BASE: &str = r##"
 .wrap{max-width:1240px;margin:0 auto;padding:28px 16px 80px}h1{font-size:30px;letter-spacing:-.02em;margin:0}.lede{color:var(--muted);max-width:70ch;margin:10px 0 0}.links{display:flex;gap:10px;flex-wrap:wrap;margin-top:16px}.links a{background:var(--surface);border:1px solid var(--hair);border-radius:10px;padding:8px 14px;color:var(--ink);text-decoration:none;font-weight:600;font-size:14px}.brand{display:flex;gap:18px;align-items:center;margin-top:22px;flex-wrap:wrap}.brand figure{margin:0;text-align:center;font-size:12px;color:var(--muted)}.brand img{width:88px;height:88px;border-radius:20px;display:block;box-shadow:0 2px 10px rgba(0,0,0,.15);object-fit:contain}.brand img.mono{background:#E8EDE9}
 input[type=radio]{position:absolute;opacity:0}.fb{position:sticky;top:0;z-index:5;background:var(--bg);display:grid;gap:8px;margin:30px 0 0;padding:12px 0;border-bottom:1px solid var(--hair)}@media (max-width:700px){.fb{position:static}}
 .fb .f{display:flex;flex-wrap:wrap;gap:6px;align-items:center}.fb .f>span{width:100px;font-size:12px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}.fb label{padding:6px 14px;border-radius:10px;font-weight:600;font-size:13px;color:var(--muted);cursor:pointer;border:1px solid var(--hair)}.fb label:has(:checked){background:var(--ink);color:var(--bg);border-color:var(--ink)}.fb label:has(:focus-visible){outline:2px solid var(--accent)}
-.pane{display:none}body:has([name=part][value=landing]:checked) .pl,body:has([name=part][value=mobile]:checked) .pm,body:has([name=part][value=web]:checked) .pw,body:has([name=part][value=desktop]:checked) .pd,body:has([name=part][value=store]:checked) .pa,body:has([name=part][value=reference]:checked) .pr{display:block}.wrap [hidden]{display:none!important}h2.g,h3.rs,h4.sub,.row,[data-key]{scroll-margin-top:160px}
+.pane{display:none}body:has([name=part][value=landing]:checked) .pl,body:has([name=part][value=mobile]:checked) .pm,body:has([name=part][value=web]:checked) .pw,body:has([name=part][value=desktop]:checked) .pd,body:has([name=part][value=store]:checked) .pa,body:has([name=part][value=reference]:checked) .pr,body:has([name=part][value=icons]:checked) .pi,body:has([name=part][value=system]:checked) .ps{display:block}.wrap [hidden]{display:none!important}h2.g,h3.rs,h4.sub,.row,[data-key]{scroll-margin-top:calc(var(--barh,152px) + 8px)}
 .nav{display:flex;flex-wrap:wrap;gap:6px 16px;margin:14px 0 4px;font-size:13px;font-weight:600}.nav a{color:var(--accent);text-decoration:none}h2.g{font-size:22px;margin:40px 0 4px;padding-top:8px;border-top:1px solid var(--hair)}.grp{display:flex;flex-wrap:wrap;gap:28px 24px;align-items:flex-start;margin-top:16px}.grp .row{margin:0;max-width:100%}.row{margin-top:22px}.row h3{font-size:14px;margin:0;line-height:1.3}.row p{margin:4px 0 0;color:var(--muted);font-size:12px;line-height:1.4;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}.grp .row>:is(h3,p){width:0;min-width:100%}
 .fs{display:flex;gap:16px;flex-wrap:wrap;margin-top:12px;align-items:flex-start}figure{margin:0;position:relative}[data-k]{position:relative}.fl{display:none;unicode-bidi:isolate;position:absolute;z-index:4;top:5px;left:5px;padding:2px 6px;border-radius:6px;background:var(--ink);color:var(--bg);font:700 10px/1.2 system-ui,sans-serif;letter-spacing:.04em}.en-fallback>.fl{display:block}.old,h3 .tag{display:inline-block;margin-left:6px;padding:1px 5px;border:1px solid var(--hair);border-radius:5px;background:var(--surface);color:var(--muted);font-size:9px;font-weight:700;line-height:1.3;vertical-align:1px}
 .b .tn{position:relative;width:calc(390px*var(--s));height:calc(844px*var(--s));overflow:hidden;border-radius:14px;border:1px solid var(--hair);background:#fff}.tn img{display:block;max-width:none;position:relative}.tn:has(> img) .nc{visibility:hidden}.tn .nc{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:10px;font-size:12px;color:var(--muted);background:var(--surface)}.b .tn img{transform:scale(var(--s));transform-origin:0 0}.b .tn a{position:absolute;inset:0}.tn a.cap{position:absolute;inset:0;z-index:1;background:#fff}.tn a.cap img{width:100%;height:100%;object-fit:cover;object-position:top;transform:none;margin:0;left:0}.tn a.cap.fit img{object-fit:contain;background:var(--surface)}figure.c:not(:has(a.cap)) figcaption b::after{content:" · board"}.b .tn:hover{outline:2px solid var(--accent)}
 .tl{margin-top:4px;font-size:11px;line-height:1.4;color:var(--muted);max-width:min(448px,42vw)}.b .tl{max-width:calc(390px*var(--s))}h3.rs{font-size:17px;margin:26px 0 0}h4.sub,.row h4{font-size:13px;margin:16px 0 0;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}.pr .s.n .sh{width:150px;max-height:325px}.pr .s.w .sh{width:340px;max-height:260px}.pr .s.w figcaption{max-width:340px}.lv .tn{position:relative;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.lv,.lv .tn{max-width:100%}.lv .tn img[width]{width:100%;height:auto}.lv .tn a{position:absolute;inset:0}.lv figcaption a{color:var(--accent)}figcaption{margin-top:6px;font-size:12px;color:var(--muted);max-width:calc(390px*var(--s))}.xref{margin:4px 0 0;color:var(--muted);font-size:12px;line-height:1.4;overflow-wrap:anywhere}.row>p.xref{display:block;-webkit-line-clamp:unset;overflow:visible}.xref a{color:var(--accent);text-decoration:none}
 .s .sh{border-radius:12px;border:1px solid var(--hair);overflow:hidden;background:#fff}.s.n .sh{width:200px;max-height:440px;overflow-y:auto}.s.w .sh{width:min(560px,100%);max-height:380px;overflow-y:auto}.s img{display:block;width:100%}.s figcaption{max-width:min(560px,100%)}.s.n figcaption{max-width:200px}.s .xref{max-width:min(560px,100%)}.s.n .xref{max-width:200px}.s span{color:var(--muted)}
-bdi{unicode-bidi:isolate}.note{color:var(--muted)}.asf{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px;margin-top:8px}.asf img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc{display:grid;grid-template-columns:61fr 39fr;gap:12px;align-items:start;margin-top:12px}.asc img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc figcaption{max-width:none}@media (max-width:900px){.asc{grid-template-columns:1fr}.asf{grid-template-columns:repeat(3,minmax(0,1fr))}}.prow{width:100%}.prow .fs{flex-wrap:nowrap;align-items:center;overflow-x:auto;padding:2px 2px 8px}.prow .fs>*{flex:none}.pair.w .sh{width:min(440px,40vw);max-width:100%;max-height:280px}.pair.n .sh{width:180px;max-height:390px}.sh.none{display:flex;align-items:center;justify-content:center;height:180px;color:var(--muted);font-size:13px;background:var(--surface)}.arr{font-size:22px;color:var(--muted)}.wb .tn{position:relative;width:min(448px,42vw);max-width:100%;aspect-ratio:1280/800;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.wb .tn img{transform:scale(.35);transform-origin:0 0}.wb .tn a{position:absolute;inset:0}.wb .tn img.ph{position:absolute;left:50%;margin-left:-195px;transform:scale(.33);transform-origin:50% 0}@media (max-width:900px){.prow .fs{flex-wrap:wrap}}
+bdi{unicode-bidi:isolate}.note{color:var(--muted)}.asf{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px;margin-top:8px}.asf img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc{display:grid;grid-template-columns:61fr 39fr;gap:12px;align-items:start;margin-top:12px}.asc img{width:100%;display:block;border-radius:14px;border:1px solid var(--hair)}.asc figcaption{max-width:none}@media (max-width:900px){.asc{grid-template-columns:1fr}.asf{grid-template-columns:repeat(3,minmax(0,1fr))}}.prow{width:100%}.prow .fs{flex-wrap:nowrap;align-items:center;overflow-x:auto;padding:2px 2px 8px}.prow .fs>*{flex:none}.pair.w .sh{width:min(440px,40vw);max-width:100%;max-height:280px}.pair.n .sh{width:180px;max-height:390px}.sh.none{display:flex;align-items:center;justify-content:center;height:180px;color:var(--muted);font-size:13px;background:var(--surface)}.arr{font-size:22px;color:var(--muted)}.icstrip{border-radius:10px;border:1px solid var(--hair);padding:10px 12px;margin-top:8px}.icg-l{background:#fff;color:#26272b}.icg-d{background:#14161a;color:#e6e7ea}.icsn{font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;opacity:.65;margin-bottom:8px}.icsr{display:flex;gap:14px;align-items:flex-end;overflow-x:auto;padding-bottom:4px}.iccell{display:flex;flex-direction:column;gap:4px;flex:none;align-items:center}.iccell img{display:block;object-fit:contain}.iccap{font-size:11px;opacity:.75}.sysgrid{display:flex;flex-wrap:wrap;gap:16px;margin-top:8px}.sysgrid .syscrow{margin-top:0;flex:1 1 300px;max-width:700px;min-width:min(280px,100%)}.syscols{display:flex;gap:10px;margin-top:8px;flex-wrap:wrap}.syscell{flex:1 1 120px;max-width:320px;border:1px solid var(--hair);border-radius:10px;padding:10px;display:flex;flex-direction:column;gap:6px}.sysl{font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}.swatch{height:44px;border-radius:7px;border:1px solid var(--hair)}.sysv{font-size:12px;color:var(--muted)}.sysc{font-size:11px;color:var(--muted)}.sysample{margin-top:8px;overflow-wrap:anywhere}.wb .tn{position:relative;width:min(448px,42vw);max-width:100%;aspect-ratio:1280/800;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.wb .tn img{transform:scale(.35);transform-origin:0 0}.wb .tn a{position:absolute;inset:0}.wb .tn img.ph{position:absolute;left:50%;margin-left:-195px;transform:scale(.33);transform-origin:50% 0}@media (max-width:900px){.prow .fs{flex-wrap:wrap}}
 details.c>summary{list-style:none;cursor:pointer;display:flex;align-items:baseline;gap:8px}details.c>summary::-webkit-details-marker{display:none}details.c>summary::before{content:"";width:7px;height:7px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);transform:translateY(-2px) rotate(-45deg);transition:transform .15s;flex:none;align-self:center}details.c[open]>summary::before{transform:translateY(-3px) rotate(45deg)}details.c>summary>*{margin-bottom:0}details.c>summary>h3,details.c>summary>h4.sub{margin:0}details.c.l2{margin-top:22px}details.c.l3{margin-top:14px}details.c.l1>summary{border-top:1px solid var(--hair);margin-top:40px;padding-top:8px}details.c.l1>summary>h2.g{border-top:0;margin:0;padding:0}.xa{display:flex;gap:8px;margin:14px 0 0}.xa button{font:600 12px/1 system-ui,sans-serif;color:var(--muted);background:var(--surface);border:1px solid var(--hair);border-radius:8px;padding:7px 10px;cursor:pointer}.jumped{outline:2px solid var(--accent);outline-offset:3px;animation:jumpmark 1.8s ease-out}@keyframes jumpmark{0%,70%{outline-color:var(--accent)}100%{outline-color:transparent}}@media (prefers-reduced-motion:reduce){details.c>summary::before{transition:none}.jumped{animation:none}}
 "##;
 
@@ -6861,6 +8075,8 @@ fn design_book_with_cache(s: &Spec, dir: &Path, ctx: &BuildCache) -> String {
     let desktop = part_obj(s, "desktop");
     let store = part_obj(s, "store");
     let reference = part_obj(s, "reference");
+    let icons = part_shape(s, "icons", ctx);
+    let system = part_shape(s, "system", ctx);
     let mut legacy_mobile = None;
     if mobile.is_none() {
         if let Some(screens) = get(s, "screens")
@@ -7019,6 +8235,12 @@ fn design_book_with_cache(s: &Spec, dir: &Path, ctx: &BuildCache) -> String {
             },
         );
     }
+    if let Some(iconm) = icons.as_ref() {
+        panes.insert("icons", icons_part(ctx, dir, &out, iconm));
+    }
+    if let Some(sysm) = system.as_ref() {
+        panes.insert("system", system_part(ctx, s, dir, sysm));
+    }
     let order: Vec<(&str, &str, &str)> = [
         ("landing", "Landing", "pl"),
         ("mobile", "Mobile app", "pm"),
@@ -7027,6 +8249,8 @@ fn design_book_with_cache(s: &Spec, dir: &Path, ctx: &BuildCache) -> String {
         ("store", "App Store & Play", "pa"),
         ("compare", "Compare", "pc"),
         ("reference", "Reference", "pr"),
+        ("icons", "Icons", "pi"),
+        ("system", "Design system", "ps"),
     ]
     .into_iter()
     .filter(|(k, _, _)| panes.contains_key(k))
@@ -7185,6 +8409,7 @@ pub fn design_book(s: &Spec, dir: &Path) -> String {
 pub struct BuildReport {
     pub out: PathBuf,
     pub older_than_board: usize,
+    pub problems: Vec<String>,
 }
 
 pub fn older_than_board_line(count: usize) -> String {
@@ -7204,9 +8429,11 @@ pub fn build_report(s: &Spec, dir: &Path) -> BuildReport {
         out.join("design.html"),
         design_book_with_cache(s, dir, &ctx),
     );
+    let problems = ctx.site_problems.borrow().clone();
     BuildReport {
         out,
         older_than_board: ctx.stale_count(),
+        problems,
     }
 }
 
@@ -8194,6 +9421,38 @@ pages:
         );
         assert!(d.contains("src=\"./shots/site/index.html-390.jpg\""));
         assert!(d.contains("src=\"./shots/landing/pricing-390.jpg\""));
+    }
+
+    #[test]
+    fn build_report_carries_the_landing_problems() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(&root.join("site/index.html"), "<!doctype html><p>x</p>");
+        let spec: Spec = serde_norway::from_str(
+            "app:\n  name: Demo\nparts:\n  landing:\n    site: site\n    pages: [prcing/*.html]\n",
+        )
+        .unwrap();
+        let report = build_report(&spec, root);
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|x| x == "parts.landing.pages: no match: prcing/*.html"),
+            "build does not surface the pages problem: {:?}",
+            report.problems
+        );
+        let missing: Spec =
+            serde_norway::from_str("app:\n  name: Demo\nparts:\n  landing:\n    site: nowhere\n")
+                .unwrap();
+        let report = build_report(&missing, root);
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|x| x.contains("parts.landing.site: folder not found")),
+            "{:?}",
+            report.problems
+        );
     }
 
     #[test]
@@ -9643,6 +10902,1297 @@ parts:
         assert_eq!(
             uncached_delta, 77,
             "uncached build visits all 77 card file mentions"
+        );
+    }
+    fn png_file(path: &Path, w: u32, h: u32) {
+        let mut bytes = vec![
+            137u8, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+        ];
+        bytes.extend_from_slice(&w.to_be_bytes());
+        bytes.extend_from_slice(&h.to_be_bytes());
+        bytes.extend_from_slice(&[8, 6, 0, 0, 0]);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, bytes).unwrap();
+    }
+
+    fn design_with_icons(root: &Path, icons_yaml: &str) -> String {
+        let spec: Spec = serde_norway::from_str(&format!(
+            "app:\n  name: Demo\nparts:\n  icons:\n{icons_yaml}"
+        ))
+        .unwrap();
+        let out = build(&spec, root);
+        fs::read_to_string(out.join("design.html")).unwrap()
+    }
+
+    #[test]
+    fn icons_rows_show_each_size_on_a_light_and_a_dark_strip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        png_file(&root.join("icons/app.png"), 128, 128);
+        let html = design_with_icons(
+            root,
+            "    sizes: [16, 60]\n    sets:\n      - title: App icon\n        files: icons/*.png\n",
+        );
+        assert!(html.contains("<h3>app.png</h3>"), "the row names the file");
+        assert!(
+            html.contains("<div class=\"icsn\">Light</div>")
+                && html.contains("<div class=\"icsn\">Dark</div>"),
+            "each strip is named once"
+        );
+        assert_eq!(
+            html.matches("<div class=\"icsn\">Light</div>").count(),
+            1,
+            "one light strip per row"
+        );
+        for size in [16, 60] {
+            assert!(
+                html.contains(&format!("{size} px")),
+                "the size is under the icon"
+            );
+            assert!(
+                html.contains(&format!("width:{size}px;height:{size}px")),
+                "the css size is the real size"
+            );
+        }
+        assert!(html.contains(".icg-l{background:#fff"), "light ground css");
+        assert!(
+            html.contains(".icg-d{background:#14161a"),
+            "dark ground css"
+        );
+        assert!(html.contains("object-fit:contain"), "no scaling, no crop");
+        assert!(
+            html.contains("overflow-x:auto"),
+            "wide sizes scroll inside their strip"
+        );
+        assert!(
+            html.matches("<img src=\"../icons/app.png\"").count() == 4,
+            "icons go through img and are never inlined"
+        );
+        assert!(!html.contains("<svg"), "no inlined svg");
+        assert!(
+            !html.contains("Smaller than"),
+            "a 128 px raster is big enough at 60 px"
+        );
+        let key = html
+            .find("data-key=\"icon-app-icon-icons/app.png\"")
+            .expect("the row key comes from the file path");
+        let around = &html[key - 120..key];
+        assert!(
+            around.contains("data-l=\"*\""),
+            "icons belong to no language"
+        );
+        assert!(
+            around.contains("data-kinds=\"live board store ref\""),
+            "icons stay visible under each design type"
+        );
+    }
+
+    #[test]
+    fn icons_sets_have_ids_and_the_part_a_section_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        png_file(&root.join("icons/app.png"), 32, 32);
+        let html = design_with_icons(
+            root,
+            "    sets:\n      - title: App icon\n        files: icons/app.png\n      - title: Tab bar\n        files: icons/app.png\n",
+        );
+        assert!(
+            html.contains("<h2 class=\"g\" id=\"ic-app-icon\">App icon</h2>"),
+            "the set has an id"
+        );
+        assert!(
+            html.contains("<a href=\"#ic-app-icon\">App icon</a>"),
+            "the section list links it"
+        );
+        assert!(
+            html.contains("<a href=\"#ic-tab-bar\">Tab bar</a>"),
+            "the second set is linked"
+        );
+    }
+
+    #[test]
+    fn icons_smaller_raster_is_marked_only_when_both_sides_are_smaller() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        png_file(&root.join("icons/small.png"), 16, 16);
+        png_file(&root.join("icons/wide.png"), 100, 30);
+        write(&root.join("icons/vector.svg"), "<svg xmlns=\"x\"></svg>");
+        write(&root.join("icons/broken.png"), "not a png at all");
+        let html = design_with_icons(
+            root,
+            "    sizes: [60]\n    sets:\n      - title: T\n        files: icons/*\n",
+        );
+        let row = |name: &str| {
+            let at = html
+                .find(&format!("<h3>{name}</h3>"))
+                .unwrap_or_else(|| panic!("{name} row"));
+            let end = html[at + 1..]
+                .find("<div class=\"row icrow\"")
+                .map(|x| at + 1 + x)
+                .unwrap_or(html.len());
+            &html[at..end]
+        };
+        assert!(
+            row("small.png").contains("60 px · Smaller than 60 px"),
+            "16x16 at 60 px is marked"
+        );
+        assert!(
+            !row("wide.png").contains("Smaller than"),
+            "100x30 at 60 px is not enlarged: the larger side decides"
+        );
+        assert!(
+            !row("vector.svg").contains("Smaller than"),
+            "svg is never marked"
+        );
+        assert!(
+            !row("broken.png").contains("Smaller than"),
+            "an unreadable file shows without the mark"
+        );
+    }
+
+    #[test]
+    fn icons_set_sizes_win_over_the_part_sizes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        png_file(&root.join("icons/app.png"), 512, 512);
+        let html = design_with_icons(
+            root,
+            "    sizes: [16, 120]\n    sets:\n      - title: Small\n        sizes: [29]\n        files: icons/*.png\n",
+        );
+        assert!(html.contains("29 px"), "the set sizes win");
+        assert!(
+            !html.contains("16 px"),
+            "part sizes do not apply to the set"
+        );
+        assert!(
+            !html.contains("120 px"),
+            "part sizes do not apply to the set"
+        );
+    }
+
+    #[test]
+    fn icons_unmatched_entries_empty_sets_and_bad_sizes_are_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        png_file(&root.join("icons/app.png"), 32, 32);
+        let spec: Spec = serde_norway::from_str(
+            "app:\n  name: Demo\nparts:\n  icons:\n    sizes: [16, 0, 30.5]\n    sets:\n      - title: Mixed\n        files: [icons/app.png, icons/none-*.png]\n      - title: Empty\n        files: []\n",
+        )
+        .unwrap();
+        let report = build_report(&spec, root);
+        let html = fs::read_to_string(report.out.join("design.html")).unwrap();
+        for want in [
+            "parts.icons.sets.files: no match: icons/none-*.png",
+            "parts.icons.sets: no files in \"Empty\"",
+            "parts.icons.sizes: not a whole size from 1 to 1024: 0",
+            "parts.icons.sizes: not a whole size from 1 to 1024: 30.5",
+        ] {
+            assert!(
+                html.contains(&want.replace('"', "&#34;")),
+                "the book names: {want}"
+            );
+            assert!(
+                report.problems.iter().any(|x| x == want),
+                "the build problems carry: {want} — got {:?}",
+                report.problems
+            );
+        }
+        assert!(html.contains("16 px"), "valid sizes still apply");
+        assert!(
+            html.contains("<h3>app.png</h3>"),
+            "matching entries still render"
+        );
+        let bare: Spec =
+            serde_norway::from_str("app:\n  name: Demo\nparts:\n  icons: {}\n").unwrap();
+        let report = build_report(&bare, root);
+        let html = fs::read_to_string(report.out.join("design.html")).unwrap();
+        assert!(
+            html.contains("parts.icons.sets: no sets"),
+            "icons: {{}} gives one line"
+        );
+        assert!(report
+            .problems
+            .iter()
+            .any(|x| x == "parts.icons.sets: no sets"));
+    }
+
+    #[test]
+    fn icons_part_is_only_in_the_switch_when_the_yaml_has_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        png_file(&root.join("icons/app.png"), 32, 32);
+        let without: Spec = serde_norway::from_str("app:\n  name: Demo\n").unwrap();
+        let out = build(&without, root);
+        let plain = fs::read_to_string(out.join("design.html")).unwrap();
+        assert!(
+            !plain.contains("value=\"icons\""),
+            "no icons radio without parts.icons"
+        );
+        let html = design_with_icons(
+            root,
+            "    sets:\n      - title: T\n        files: icons/*.png\n",
+        );
+        assert!(
+            html.contains("value=\"icons\""),
+            "the radio is in the switch"
+        );
+        assert!(
+            html.contains("pi: \"icons\""),
+            "the part script knows the icons pane"
+        );
+    }
+
+    #[test]
+    fn icons_text_is_escaped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        png_file(&root.join("icons/app.png"), 32, 32);
+        let html = design_with_icons(
+            root,
+            "    sets:\n      - title: \"<script>alert(1)</script>\"\n        note: \"<b>note</b>\"\n        files: icons/*.png\n",
+        );
+        assert!(
+            !html.contains("<script>alert(1)</script>"),
+            "the title is escaped"
+        );
+        assert!(!html.contains("<b>note</b>"), "the note is escaped");
+        assert!(html.contains("&#60;script&#62;"), "escaped title present");
+    }
+
+    fn design_with_system(root: &Path, system_yaml: &str, extra: &str) -> String {
+        let yaml = if system_yaml.is_empty() {
+            format!("app:\n  name: Demo\n{extra}parts:\n  system: {{}}\n")
+        } else {
+            format!("app:\n  name: Demo\n{extra}parts:\n  system:\n{system_yaml}")
+        };
+        let spec: Spec = serde_norway::from_str(&yaml).unwrap();
+        let out = build(&spec, root);
+        fs::read_to_string(out.join("design.html")).unwrap()
+    }
+
+    #[test]
+    fn system_colours_show_light_and_dark_swatches_with_values_as_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let html = design_with_system(
+            root,
+            "    colours:\n      - {name: Background, light: \"#F7F6F2\", dark: \"#17191C\", note: Behind everything}\n      - {name: Accent, light: \"#1E6B3C\"}\n",
+            "",
+        );
+        assert!(
+            html.contains("background:#F7F6F2"),
+            "the light hex reaches the swatch style"
+        );
+        assert!(
+            html.contains("background:#17191C"),
+            "the dark hex reaches the swatch style"
+        );
+        assert!(html.contains(">#F7F6F2</div>"), "the light value is text");
+        assert!(html.contains(">#17191C</div>"), "the dark value is text");
+        assert!(html.contains("Behind everything"), "the note shows");
+        let accent = html.find(">Accent</h3>").expect("the accent row");
+        assert!(
+            html[accent..accent + 700].contains(">same</div>"),
+            "without a dark value the dark cell says same"
+        );
+    }
+
+    #[test]
+    fn system_colours_without_hex_are_text_without_a_swatch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let html = design_with_system(
+            root,
+            "    colours:\n      - {name: Odd, light: \"red;evil:1\"}\n",
+            "",
+        );
+        assert!(
+            !html.contains("background:red"),
+            "no style attribute for a non-hex"
+        );
+        assert!(html.contains("red;evil:1"), "the value is shown as text");
+        let row = html.find(">Odd</h3>").unwrap();
+        assert!(
+            !html[row..row + 400].contains("class=\"swatch\" style"),
+            "no swatch without a valid hex"
+        );
+    }
+
+    #[test]
+    fn system_text_colours_carry_the_wcag_contrast_ratio() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let html = design_with_system(
+            root,
+            "    colours:\n      - {name: Background, light: \"#FFFFFF\", dark: \"#000000\"}\n      - {name: Ink, light: \"#000000\", dark: \"#FFFFFF\"}\n      - {name: Accent, light: \"#1E6B3C\"}\n",
+            "",
+        );
+        let ink = html.find(">Ink</h3>").expect("the ink row");
+        let row = &html[ink..ink + 1500];
+        assert_eq!(
+            row.matches("21.0:1").count(),
+            2,
+            "black on white and white on black are 21.0"
+        );
+        let accent = html.find(">Accent</h3>").unwrap();
+        assert!(
+            !html[accent..accent + 700].contains(":1</div>"),
+            "colours without text or ink in the name carry no ratio"
+        );
+        let no_bg = design_with_system(
+            root,
+            "    colours:\n      - {name: Ink, light: \"#000000\"}\n",
+            "",
+        );
+        assert!(
+            !no_bg.contains(":1</div>"),
+            "no ratio without a background colour"
+        );
+    }
+
+    #[test]
+    fn system_type_styles_render_in_their_own_shape_with_values_as_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let html = design_with_system(
+            root,
+            "    type:\n      - {name: Title, family: Montserrat, size: 28, weight: 700, line: 1.2, sample: \"Snap a plate\"}\n",
+            "",
+        );
+        assert!(html.contains("font-size:28px"), "own size");
+        assert!(html.contains("font-weight:700"), "own weight");
+        assert!(html.contains("line-height:1.2"), "own line height");
+        assert!(
+            html.contains("font-family:&#39;Montserrat&#39;"),
+            "the family"
+        );
+        assert!(html.contains("Snap a plate"), "the sample");
+        assert!(
+            html.contains("Montserrat · 28 px · 700 · 1.2"),
+            "the values as text"
+        );
+        assert!(
+            !html.contains("fonts.googleapis"),
+            "no font is loaded from the network"
+        );
+    }
+
+    #[test]
+    fn system_empty_object_shows_the_direction_answers_unnamed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let html = design_with_system(
+            root,
+            "",
+            "direction:\n  colours: [\"#FFFFFF\", \"#EEEEEE\", \"#171717\"]\n  type: Montserrat\n",
+        );
+        assert!(
+            html.contains("background:#FFFFFF"),
+            "direction colours show"
+        );
+        assert!(!html.contains(">Background</h3>"), "they are unnamed");
+        assert!(
+            html.contains("font-family:&#39;Montserrat&#39;"),
+            "the direction type shows"
+        );
+        let bare: Spec = serde_norway::from_str("app:\n  name: Demo\n").unwrap();
+        let out = build(&bare, root);
+        let plain = fs::read_to_string(out.join("design.html")).unwrap();
+        assert!(
+            !plain.contains("value=\"system\""),
+            "no system radio without parts.system"
+        );
+        assert!(
+            html.contains("value=\"system\""),
+            "the radio is in the switch with parts.system"
+        );
+        assert!(
+            html.contains("ps: \"system\""),
+            "the part script knows the pane"
+        );
+    }
+
+    #[test]
+    fn system_text_is_escaped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let html = design_with_system(
+            root,
+            "    colours:\n      - {name: \"<script>x</script>\", light: \"#FFF\", note: \"<b>n</b>\"}\n",
+            "",
+        );
+        assert!(!html.contains("<script>x</script>"), "the name is escaped");
+        assert!(html.contains("&#60;script&#62;"), "escaped name present");
+    }
+
+    #[test]
+    fn system_contrast_only_for_whole_text_or_ink_words() {
+        for (name, want) in [
+            ("Text muted", true),
+            ("ink-2", true),
+            ("textMuted", true),
+            ("ink2", true),
+            ("Ink", true),
+            ("Pink", false),
+            ("Link", false),
+            ("Context", false),
+            ("Pink2", false),
+        ] {
+            assert_eq!(is_text_or_ink(name), want, "{name}");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let html = design_with_system(
+            root,
+            "    colours:\n      - {name: Background, light: \"#FFFFFF\"}\n      - {name: Pink, light: \"#000000\"}\n      - {name: Link, light: \"#000000\"}\n",
+            "",
+        );
+        assert!(!html.contains(":1</div>"), "Pink and Link carry no ratio");
+    }
+
+    #[test]
+    fn system_contrast_needs_opaque_hexes_and_is_cut_not_rounded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let html = design_with_system(
+            root,
+            "    colours:\n      - {name: Background, light: \"#FFFFFF\"}\n      - {name: Ink, light: \"#777777\"}\n      - {name: Text alpha, light: \"#000000FF\"}\n",
+            "",
+        );
+        let ink = html.find(">Ink</h3>").expect("ink row");
+        assert!(
+            html[ink..ink + 900].contains("4.4:1"),
+            "#777777 on white is 4.47, cut to 4.4, never rounded to 4.5"
+        );
+        assert!(
+            !html[ink..ink + 900].contains("4.5:1"),
+            "4.46 must not read as 4.5"
+        );
+        let alpha = html.find(">Text alpha</h3>").expect("alpha row");
+        assert!(
+            !html[alpha..alpha + 900].contains(":1</div>"),
+            "a colour with an alpha channel shows no ratio"
+        );
+    }
+
+    #[test]
+    fn system_font_lists_quote_each_name_but_generic_families() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let html = design_with_system(
+            root,
+            "    type:\n      - {name: Body, family: \"Inter, system-ui, sans-serif\", size: 16}\n",
+            "",
+        );
+        assert!(
+            html.contains("font-family:&#39;Inter&#39;, system-ui, sans-serif"),
+            "each name quoted, generics bare: {}",
+            &html[html.find("font-family").unwrap_or(0)
+                ..html.len().min(html.find("font-family").unwrap_or(0) + 120)]
+        );
+    }
+
+    #[test]
+    fn system_type_numbers_out_of_range_are_text_only_and_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let spec: Spec = serde_norway::from_str(
+            "app:\n  name: Demo\nparts:\n  system:\n    type:\n      - {name: Big, family: Inter, size: 500, weight: 0, line: 6}\n",
+        )
+        .unwrap();
+        let report = build_report(&spec, root);
+        let html = fs::read_to_string(report.out.join("design.html")).unwrap();
+        assert!(
+            !html.contains("font-size:500px"),
+            "no style for a size above 400"
+        );
+        assert!(!html.contains("font-weight:0"), "no style for weight 0");
+        assert!(
+            !html.contains("line-height:6"),
+            "no style for a line above 5"
+        );
+        assert!(html.contains("500 px"), "the value is still shown as text");
+        for want in [
+            "parts.system.type.size: not a number in range: 500",
+            "parts.system.type.weight: not a number in range: 0",
+            "parts.system.type.line: not a number in range: 6",
+        ] {
+            assert!(html.contains(want), "the book names: {want}");
+            assert!(
+                report.problems.iter().any(|x| x == want),
+                "the build problems carry: {want} — {:?}",
+                report.problems
+            );
+        }
+    }
+
+    #[test]
+    fn system_malformed_colours_and_type_are_named_and_keys_are_unique() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let spec: Spec = serde_norway::from_str(
+            "app:\n  name: Demo\nparts:\n  system:\n    colours:\n      - {name: Accent, light: \"#111111\"}\n      - {name: Accent, light: \"#222222\"}\n      - {name: Nolight}\n      - just a string\n    type:\n      - {name: T, family: Inter}\n      - {name: T, family: Inter}\n",
+        )
+        .unwrap();
+        let report = build_report(&spec, root);
+        let html = fs::read_to_string(report.out.join("design.html")).unwrap();
+        for want in [
+            "parts.system.colours: no light in \"Nolight\"",
+            "parts.system.colours: entry 4 is no mapping",
+        ] {
+            assert!(
+                html.contains(&want.replace('"', "&#34;")),
+                "the book names: {want}"
+            );
+            assert!(
+                report.problems.iter().any(|x| x == want),
+                "the build problems carry: {want} — {:?}",
+                report.problems
+            );
+        }
+        assert!(html.contains("system-colour-accent\""), "first key");
+        assert!(
+            html.contains("system-colour-accent-2\""),
+            "the duplicate gets a number"
+        );
+        assert!(html.contains("system-type-t\""), "first type key");
+        assert!(
+            html.contains("system-type-t-2\""),
+            "the duplicate type gets a number"
+        );
+        let notalist: Spec = serde_norway::from_str(
+            "app:\n  name: Demo\nparts:\n  system:\n    colours: nope\n    type: nope\n",
+        )
+        .unwrap();
+        let report = build_report(&notalist, root);
+        assert!(report
+            .problems
+            .iter()
+            .any(|x| x == "parts.system.colours: not a list"));
+        assert!(report
+            .problems
+            .iter()
+            .any(|x| x == "parts.system.type: not a list"));
+    }
+
+    #[test]
+    fn icons_sets_of_one_name_get_unique_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        png_file(&root.join("icons/app.png"), 32, 32);
+        let html = design_with_icons(
+            root,
+            "    sets:\n      - title: Same\n        files: icons/app.png\n      - title: Same\n        files: icons/app.png\n",
+        );
+        assert!(html.contains("id=\"ic-same\""), "first set id");
+        assert!(
+            html.contains("id=\"ic-same-2\""),
+            "the duplicate set gets a number"
+        );
+        assert!(
+            html.contains("href=\"#ic-same-2\""),
+            "the section list links both"
+        );
+    }
+
+    #[test]
+    fn system_tokens_read_custom_properties_for_light_and_dark() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(
+            &root.join("boards/board.css"),
+            "/* --fake: #000000; */\n:root{\n  --background: #F7F6F2;\n  --ink: #17191C;\n  --gutter: 24px;\n}\n@media (prefers-color-scheme: dark){\n  :root{\n    --background: #17191C;\n    --ink: #F7F6F2;\n  }\n}\n.x{content: \"}a--bad: #111111\"}\n",
+        );
+        let spec: Spec = serde_norway::from_str(
+            "app:\n  name: Demo\nparts:\n  system:\n    tokens: boards/board.css\n",
+        )
+        .unwrap();
+        let report = build_report(&spec, root);
+        let html = fs::read_to_string(report.out.join("design.html")).unwrap();
+        assert!(
+            html.contains("background:#F7F6F2"),
+            "the light token is a swatch"
+        );
+        assert!(
+            html.contains(">#17191C</div>"),
+            "the dark token value is text"
+        );
+        assert!(!html.contains("#000000"), "comments are not parsed");
+        assert!(!html.contains("#111111"), "strings are not parsed");
+        assert!(!html.contains("gutter"), "non-hex values are left out");
+        let line = "parts.system.tokens: 1 values skipped, no hex colour";
+        assert!(html.contains(line), "the count line shows");
+        assert!(
+            report.problems.iter().any(|x| x == line),
+            "the count is a build problem"
+        );
+        let missing: Spec = serde_norway::from_str(
+            "app:\n  name: Demo\nparts:\n  system:\n    tokens: boards/none.css\n",
+        )
+        .unwrap();
+        let report = build_report(&missing, root);
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|x| x == "parts.system.tokens: file not found: boards/none.css"),
+            "a missing file names the field: {:?}",
+            report.problems
+        );
+    }
+
+    #[test]
+    fn system_tokens_dark_variants_and_yaml_wins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(
+            &root.join("b.css"),
+            ":root{--accent:#111111;--brand:#555555;--ink:#777777}\n[data-theme=\"dark\"]{--brand:#666666}\n.dark{--ink:#333333}\nhtml{--surface:#444444}\n",
+        );
+        let spec: Spec = serde_norway::from_str(
+            "app:\n  name: Demo\nparts:\n  system:\n    tokens: b.css\n    colours:\n      - {name: Accent, light: \"#1E6B3C\", note: wins}\n",
+        )
+        .unwrap();
+        let report = build_report(&spec, root);
+        let html = fs::read_to_string(report.out.join("design.html")).unwrap();
+        assert!(
+            html.contains("background:#1E6B3C"),
+            "the yaml entry wins over the token"
+        );
+        assert!(
+            !html.contains("background:#111111"),
+            "the token does not override the entry"
+        );
+        assert!(html.contains("wins"), "the entry may add its note");
+        assert!(
+            html.contains(">#666666</div>"),
+            "a data-theme dark value pairs with the light token"
+        );
+        let ink = html
+            .find(">ink</h3>")
+            .or_else(|| html.find(">Ink</h3>"))
+            .expect("ink row");
+        assert!(
+            html[ink..ink + 700].contains(">#333333</div>"),
+            ".dark holds dark values"
+        );
+        assert!(
+            html.contains(">#444444</div>"),
+            "html selectors count as light"
+        );
+    }
+
+    #[test]
+    fn system_entry_on_a_dark_only_token_keeps_its_row() {
+        // point 1: reported and dropped only when no light AND nothing taken from a token
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(
+            &root.join("b.css"),
+            "@media (prefers-color-scheme: dark){:root{--onlydark:#333333}}\n",
+        );
+        let spec: Spec = serde_norway::from_str(
+            "app:\n  name: Demo\nparts:\n  system:\n    tokens: b.css\n    colours:\n      - {name: onlydark, note: \"for the dark side\"}\n",
+        )
+        .unwrap();
+        let report = build_report(&spec, root);
+        let html = fs::read_to_string(report.out.join("design.html")).unwrap();
+        assert!(
+            html.contains("system-colour-onlydark"),
+            "the inherited dark-only entry keeps its row"
+        );
+        assert!(html.contains("not set"), "its light side says not set");
+        assert!(html.contains("#333333"), "its dark value shows");
+        assert!(html.contains("for the dark side"), "its note shows");
+        assert!(
+            !report.problems.iter().any(|p| p.contains("no light")),
+            "an inherited entry is no problem: {:?}",
+            report.problems
+        );
+    }
+
+    #[test]
+    fn system_one_token_per_entry_exact_first_then_without_case() {
+        // point 2: both sides come from the one token the entry names;
+        // only that token's own row is hidden
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(
+            &root.join("b.css"),
+            ":root{--Brand:#111111}\n.dark{--brand:#222222}\n",
+        );
+        let spec: Spec = serde_norway::from_str(
+            "app:\n  name: Demo\nparts:\n  system:\n    tokens: b.css\n    colours:\n      - {name: brand}\n",
+        )
+        .unwrap();
+        let report = build_report(&spec, root);
+        let html = fs::read_to_string(report.out.join("design.html")).unwrap();
+        let start = html
+            .find("data-key=\"system-colour-brand\"")
+            .expect("the entry row");
+        let rest = &html[start..];
+        let end = rest[10..]
+            .find("<div class=\"row syscrow\"")
+            .map(|i| i + 10)
+            .unwrap_or(rest.len());
+        let row = &rest[..end];
+        assert!(
+            row.contains("not set"),
+            "the exact token is the dark-only one, its light is not set: {row}"
+        );
+        assert!(
+            row.contains("#222222"),
+            "both sides come from the one exact token: {row}"
+        );
+        assert!(
+            !row.contains("#111111"),
+            "the without-case token does not leak in: {row}"
+        );
+        assert!(
+            html.contains(">Brand</h3>"),
+            "only the claimed token's row is hidden, the other casing keeps its own"
+        );
+        assert!(
+            html.contains("#111111"),
+            "the without-case token still shows its value"
+        );
+    }
+
+    #[test]
+    fn contrast_ratio_follows_wcag_2() {
+        assert_eq!(
+            contrast_ratio("#000000", "#FFFFFF").map(|r| (r * 10.0).round() / 10.0),
+            Some(21.0)
+        );
+        assert_eq!(
+            contrast_ratio("#FFFFFF", "#FFFFFF").map(|r| (r * 10.0).round() / 10.0),
+            Some(1.0)
+        );
+        assert!(
+            contrast_ratio("red", "#FFFFFF").is_none(),
+            "non-hex gives nothing"
+        );
+        assert_eq!(
+            contrast_ratio("#000", "#FFF").map(|r| (r * 10.0).round() / 10.0),
+            Some(21.0),
+            "short hex works"
+        );
+    }
+
+    #[test]
+    fn raster_size_reads_png_jpg_and_ico_headers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        png_file(&root.join("a.png"), 120, 60);
+        assert_eq!(raster_size(&root.join("a.png")), Some((120, 60)));
+        let mut ico = vec![0u8, 0, 1, 0, 1, 0, 16, 32];
+        ico.extend_from_slice(&[0u8; 8]);
+        fs::write(root.join("a.ico"), &ico).unwrap();
+        assert_eq!(raster_size(&root.join("a.ico")), Some((16, 32)));
+        let mut zero_ico = vec![0u8, 0, 1, 0, 1, 0, 0, 0];
+        zero_ico.extend_from_slice(&[0u8; 8]);
+        fs::write(root.join("z.ico"), &zero_ico).unwrap();
+        assert_eq!(
+            raster_size(&root.join("z.ico")),
+            Some((256, 256)),
+            "zero means 256"
+        );
+        let mut multi = vec![0u8, 0, 1, 0, 2, 0];
+        multi.extend_from_slice(&[16, 16]);
+        multi.extend_from_slice(&[0u8; 14]);
+        multi.extend_from_slice(&[48, 48]);
+        multi.extend_from_slice(&[0u8; 14]);
+        fs::write(root.join("multi.ico"), &multi).unwrap();
+        assert_eq!(
+            raster_size(&root.join("multi.ico")),
+            Some((48, 48)),
+            "the largest entry of the directory counts"
+        );
+        assert_eq!(raster_size(&root.join("missing.png")), None);
+    }
+
+    #[test]
+    fn token_rule_theme_table() {
+        let (l, d, b, n) = ((true, false), (false, true), (true, true), (false, false));
+        let cases: &[(&[&str], (bool, bool))] = &[
+            (&[":root"], l),
+            (&["html"], l),
+            (&[":root, html"], l),
+            (&[".dark"], d),
+            (&[":root.dark"], d),
+            (&["[data-theme=dark]"], d),
+            (&["[data-theme=\"dark\"]"], d),
+            (&[":root[data-theme=dark]"], d),
+            (&["html[data-theme=dark]"], d),
+            (&["@media (prefers-color-scheme: dark)", ":root"], d),
+            (
+                &[
+                    "@media (prefers-color-scheme: dark)",
+                    ":root:not([data-theme=light])",
+                ],
+                d,
+            ),
+            (
+                &["@media (prefers-color-scheme: dark)", ":root:not(.light)"],
+                d,
+            ),
+            (&["@media (prefers-color-scheme: light)", ":root"], l),
+            (&["@media print", ":root"], n),
+            (&["@media (min-width: 500px)", ":root"], n),
+            (&["@media (prefers-contrast: more)", ":root"], n),
+            (
+                &[
+                    "@media (prefers-color-scheme: dark) and (min-width: 100px)",
+                    ":root",
+                ],
+                n,
+            ),
+            (&["@supports (display: grid)", ":root"], n),
+            (&["@layer tokens", ":root"], l),
+            (
+                &[
+                    "@layer tokens",
+                    "@media (prefers-color-scheme: dark)",
+                    ":root",
+                ],
+                d,
+            ),
+            (&[".dark .promo"], n),
+            (&[".promo"], n),
+            (&[".darkness"], n),
+            (&[":root:not([data-theme=light])"], n),
+            (&[":root:not([data-theme=\"dark\"])"], n),
+            (&["@media print", ".dark"], n),
+            // a list with both roots gives the value to both sides
+            (&[":root, .dark"], b),
+            (&["html, :root[data-theme=dark]"], b),
+            // a rule nested in another selector is not read
+            (&[".promo", ":root"], n),
+            (&[".promo", ".dark"], n),
+            (
+                &[".promo", "@media (prefers-color-scheme: dark)", ":root"],
+                n,
+            ),
+            // the at-rule nested in the root itself is read as its media says
+            (&[":root", "@media (prefers-color-scheme: dark)"], d),
+            (&[":root", "@media (prefers-color-scheme: light)"], l),
+            (&[":root", "@media print"], n),
+            // a refused at-rule stays refused whatever follows inside it
+            (
+                &[
+                    "@media print",
+                    "@media (prefers-color-scheme: dark)",
+                    ":root",
+                ],
+                n,
+            ),
+            (
+                &[
+                    "@supports (display: grid)",
+                    "@media (prefers-color-scheme: dark)",
+                    ":root",
+                ],
+                n,
+            ),
+            // light inside dark or dark inside light is a contradiction: not read
+            (
+                &[
+                    "@media (prefers-color-scheme: dark)",
+                    "@media (prefers-color-scheme: light)",
+                    ":root",
+                ],
+                n,
+            ),
+            (
+                &[
+                    "@media (prefers-color-scheme: light)",
+                    "@media (prefers-color-scheme: dark)",
+                    ":root",
+                ],
+                n,
+            ),
+        ];
+        for (chain, want) in cases {
+            let owned: Vec<String> = chain.iter().map(|x| x.to_string()).collect();
+            assert_eq!(rule_theme(&owned), *want, "chain {chain:?}");
+        }
+    }
+
+    #[test]
+    fn system_tokens_dark_only_shows_and_the_dark_column_is_honest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(
+            &root.join("b.css"),
+            ":root{--ink:#111111}\n@media (prefers-color-scheme: dark){:root{--onlydark:#333333}}\n",
+        );
+        let spec: Spec =
+            serde_norway::from_str("app:\n  name: Demo\nparts:\n  system:\n    tokens: b.css\n")
+                .unwrap();
+        let report = build_report(&spec, root);
+        let html = fs::read_to_string(report.out.join("design.html")).unwrap();
+        assert!(
+            html.contains("<h3>onlydark</h3>"),
+            "the dark-only token shows"
+        );
+        assert!(html.contains("not set"), "its light cell says not set");
+        assert!(html.contains("#333333"), "its dark value shows");
+        // a file with a dark rule: a token without own dark says same
+        assert!(
+            html.contains(">same</div>"),
+            "ink has a dark rule in the file"
+        );
+
+        write(&root.join("b.css"), ":root{--ink:#111111}\n");
+        let report = build_report(&spec, root);
+        let html = fs::read_to_string(report.out.join("design.html")).unwrap();
+        assert_eq!(
+            html.matches("no dark rule was read in this file").count(),
+            1,
+            "the dark column says it once"
+        );
+        assert!(
+            !html.contains(">same</div>"),
+            "without a dark rule nothing claims same"
+        );
+        assert!(
+            !html.contains("Contrast with background"),
+            "no contrast is computed for a missing dark side"
+        );
+    }
+
+    #[test]
+    fn system_colour_states_table() {
+        // one state per colour and side: css text in, light cell / dark cell / ratio out
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let spec: Spec =
+            serde_norway::from_str("app:\n  name: Demo\nparts:\n  system:\n    tokens: b.css\n")
+                .unwrap();
+        let build = |css: &str| {
+            write(&root.join("b.css"), css);
+            let report = build_report(&spec, root);
+            fs::read_to_string(report.out.join("design.html")).unwrap()
+        };
+        let cell_of = |html: &str, token: &str| -> (String, String) {
+            // the row of one token: both cells, in order
+            let key = format!("system-colour-{token}");
+            let start = html
+                .find(&format!("data-key=\"{key}\""))
+                .unwrap_or_else(|| {
+                    panic!("no row for {token}:\n{}", &html[..html.len().min(2000)])
+                });
+            let row = &html[start..start + 4000.min(html.len() - start)];
+            (row.to_string(), row.to_string())
+        };
+
+        // Hex: both sides hex, ratio on both sides
+        let html = build(":root{--background:#ffffff;--ink:#111111}\n@media (prefers-color-scheme: dark){:root{--background:#000000;--ink:#eeeeee}}\n");
+        assert_eq!(
+            html.matches("Contrast with background").count(),
+            2,
+            "only text or ink words carry a ratio, here on both sides"
+        );
+        assert!(!html.contains(">same</div>"));
+
+        // Text: a declared non-hex wins for its side, no swatch, no ratio there
+        let html = build(":root{--background:#ffffff;--ink:#111111}\n.dark{--ink:rgb(0 0 0)}\n");
+        let (row, _) = cell_of(&html, "ink");
+        assert!(
+            row.contains(">rgb(0 0 0)</div>"),
+            "the dark side shows the declared text"
+        );
+        let dark = row.split("sysl\">Dark").nth(1).unwrap_or("");
+        assert!(
+            !dark.contains("swatch"),
+            "a text side has no swatch: {dark}"
+        );
+        assert!(
+            !dark.contains("Contrast with background"),
+            "a text side has no ratio"
+        );
+        let light = row.split("sysl\">Light").nth(1).unwrap();
+        let light = light.split("sysl\">Dark").next().unwrap();
+        assert!(
+            light.contains("Contrast with background"),
+            "the hex light side keeps its ratio"
+        );
+
+        // Same: dark rules read but none declares ink; the ratio uses the light value
+        let html = build(":root{--background:#ffffff;--ink:#111111}\n@media (prefers-color-scheme: dark){:root{--background:#000000}}\n");
+        let (row, _) = cell_of(&html, "ink");
+        assert!(row.contains(">same</div>"), "the dark cell says same");
+        let dark = row.split("sysl\">Dark").nth(1).unwrap_or("");
+        assert!(
+            dark.contains("Contrast with background"),
+            "same still carries a ratio from the light value"
+        );
+        // luminance of #111111 against #000000 truncates to 1.1:1
+        assert!(
+            dark.contains("1.1:1"),
+            "the same-side ratio is light value against dark background: {dark}"
+        );
+
+        // Unknown: no dark rule read at all; the dark cell stays empty and carries no ratio
+        let html = build(":root{--background:#ffffff;--ink:#111111}\n");
+        assert!(
+            html.contains("no dark rule was read in this file"),
+            "the file says it once"
+        );
+        let (row, _) = cell_of(&html, "ink");
+        let dark = row.split("sysl\">Dark").nth(1).unwrap_or("");
+        assert!(
+            !dark.contains("same") && !dark.contains("swatch") && !dark.contains("#111111"),
+            "the unknown dark cell is empty: {dark}"
+        );
+        assert!(
+            !dark.contains("Contrast with background"),
+            "no ratio for an unknown side"
+        );
+
+        // NotSet: a dark-only token's light cell says not set
+        let html = build(":root{--background:#ffffff}\n@media (prefers-color-scheme: dark){:root{--onlydark:#333333}}\n");
+        let (row, _) = cell_of(&html, "onlydark");
+        assert!(
+            row.contains("not set"),
+            "the light cell of a dark-only token"
+        );
+
+        // both-roots list feeds both sides
+        let html = build(":root, .dark{--background:#ffffff;--ink:#111111}\n");
+        let (row, _) = cell_of(&html, "ink");
+        assert!(!row.contains(">same</div>"), "both sides are truly set");
+        let dark = row.split("sysl\">Dark").nth(1).unwrap_or("");
+        assert!(
+            dark.contains("#111111"),
+            "the dark side has its own value: {dark}"
+        );
+
+        // the dark media nested inside :root itself is read as dark
+        let html = build(":root{--background:#ffffff;--ink:#111111;@media (prefers-color-scheme: dark){--ink:#eeeeee}}\n");
+        let (row, _) = cell_of(&html, "ink");
+        let dark = row.split("sysl\">Dark").nth(1).unwrap_or("");
+        assert!(
+            dark.contains("#eeeeee"),
+            "the nested dark media declares the dark side: {dark}"
+        );
+
+        // a token nested in another selector is not read anywhere
+        let html = build(":root{--background:#ffffff}\n.promo{:root{--ink:#111111}}\n");
+        assert!(
+            !html.contains("system-colour-ink"),
+            "ink inside another selector never lands"
+        );
+    }
+
+    #[test]
+    fn system_tokens_counts_cover_read_rules_and_unread_hex() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(
+            &root.join("b.css"),
+            ":root{--ink:#111111;--pad:4px}\n.x{--y:4px;--z:#ff0000}\n@media print{:root{--p:#00ff00}}\n",
+        );
+        let spec: Spec =
+            serde_norway::from_str("app:\n  name: Demo\nparts:\n  system:\n    tokens: b.css\n")
+                .unwrap();
+        let report = build_report(&spec, root);
+        for line in [
+            "parts.system.tokens: 1 values skipped, no hex colour",
+            "parts.system.tokens: 2 hex values in rules that are not read",
+        ] {
+            assert!(
+                report.problems.iter().any(|x| x == line),
+                "the build problems carry: {line} — {:?}",
+                report.problems
+            );
+        }
+    }
+
+    #[test]
+    fn system_hex_colours_have_exactly_3_4_6_or_8_digits() {
+        for valid in ["#abc", "#abcd", "#a1b2c3", "#a1b2c3d4"] {
+            assert!(HEX_COLOR_RE.is_match(valid), "{valid} is a colour");
+        }
+        for invalid in ["#ab", "#abcde", "#a1b2c3d", "#abcdefg"] {
+            assert!(!HEX_COLOR_RE.is_match(invalid), "{invalid} is not");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let spec: Spec = serde_norway::from_str(
+            "app:\n  name: Demo\nparts:\n  system:\n    colours:\n      - {name: Bad, light: \"#12345\"}\n      - {name: Good, light: \"#123456\"}\n",
+        )
+        .unwrap();
+        let report = build_report(&spec, root);
+        let html = fs::read_to_string(report.out.join("design.html")).unwrap();
+        assert!(
+            !html.contains("style=\"background:#12345\""),
+            "a five-digit hex reaches no style"
+        );
+        assert!(
+            html.contains("background:#123456"),
+            "a six-digit hex is a swatch"
+        );
+    }
+
+    #[test]
+    fn icons_keys_hold_the_set_slug_and_the_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        png_file(&root.join("icons/app.png"), 32, 32);
+        let html = design_with_icons(
+            root,
+            "    sets:\n      - title: One\n        files: icons/app.png\n      - title: Two\n        files: icons/app.png\n",
+        );
+        assert!(
+            html.contains("data-key=\"icon-one-icons/app.png\""),
+            "the first set's row is linkable"
+        );
+        assert!(
+            html.contains("data-key=\"icon-two-icons/app.png\""),
+            "the same file in the second set has its own key"
+        );
+    }
+
+    #[test]
+    fn parts_of_the_wrong_shape_are_named_and_true_is_the_empty_object() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let list: Spec =
+            serde_norway::from_str("app:\n  name: Demo\nparts:\n  icons:\n    - a/one.svg\n")
+                .unwrap();
+        let report = build_report(&list, root);
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|x| x == "parts.icons: not a mapping"),
+            "a list shape is named: {:?}",
+            report.problems
+        );
+        let truthy: Spec =
+            serde_norway::from_str("app:\n  name: Demo\nparts:\n  system: true\n").unwrap();
+        let report = build_report(&truthy, root);
+        assert!(
+            !report
+                .problems
+                .iter()
+                .any(|x| x == "parts.system: not a mapping"),
+            "true is the empty object, no line"
+        );
+        let html = fs::read_to_string(report.out.join("design.html")).unwrap();
+        assert!(
+            html.contains("value=\"system\""),
+            "system: true renders the part like an empty object"
+        );
+        let negative: Spec =
+            serde_norway::from_str("app:\n  name: Demo\nparts:\n  system: false\n").unwrap();
+        let report = build_report(&negative, root);
+        assert!(
+            !report
+                .problems
+                .iter()
+                .any(|x| x.starts_with("parts.system")),
+            "false stays silent"
+        );
+        let html = fs::read_to_string(report.out.join("design.html")).unwrap();
+        assert!(!html.contains("value=\"system\""), "false renders no part");
+    }
+
+    #[test]
+    fn system_cells_are_named_and_the_ratio_speaks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let spec: Spec = serde_norway::from_str(
+            "app:\n  name: Demo\nparts:\n  system:\n    colours:\n      - {name: Background, light: \"#ffffff\"}\n      - {name: Ink, light: \"#111111\"}\n",
+        )
+        .unwrap();
+        let report = build_report(&spec, root);
+        let html = fs::read_to_string(report.out.join("design.html")).unwrap();
+        assert!(
+            html.contains("<div class=\"sysl\">Light</div>"),
+            "the light column is named"
+        );
+        assert!(
+            html.contains("<div class=\"sysl\">Dark</div>"),
+            "the dark column is named"
+        );
+        assert!(
+            html.contains("Contrast with background "),
+            "the ratio says what it is"
+        );
+    }
+
+    #[test]
+    fn system_family_lists_gain_a_generic_fallback_and_first_named_is_probed() {
+        assert_eq!(
+            css_family_list("Montserrat"),
+            "'Montserrat', system-ui, sans-serif"
+        );
+        assert_eq!(
+            css_family_list("Montserrat, sans-serif"),
+            "'Montserrat', sans-serif"
+        );
+        assert_eq!(css_family_list("system-ui"), "system-ui");
+        assert_eq!(
+            first_named_family("Montserrat, sans-serif").as_deref(),
+            Some("Montserrat")
+        );
+        assert_eq!(first_named_family("system-ui"), None);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let spec: Spec = serde_norway::from_str(
+            "app:\n  name: Demo\nparts:\n  system:\n    type:\n      - {name: T, family: Montserrat}\n      - {name: G, family: \"system-ui, sans-serif\"}\n",
+        )
+        .unwrap();
+        let report = build_report(&spec, root);
+        let html = fs::read_to_string(report.out.join("design.html")).unwrap();
+        assert!(
+            html.contains("data-font=\"Montserrat\""),
+            "a concrete first family is probed"
+        );
+        assert!(
+            !html.contains("data-font=\"system-ui\""),
+            "a generic first family is not"
+        );
+        assert!(
+            html.contains("font-family:&#39;Montserrat&#39;, system-ui, sans-serif"),
+            "the fallback closes the list"
+        );
+    }
+
+    #[test]
+    fn system_entry_without_light_inherits_token_values_and_adds_its_note() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(
+            &root.join("b.css"),
+            ":root{--muted:#666666}\n@media (prefers-color-scheme: dark){:root{--muted:#999999}}\n",
+        );
+        let spec: Spec = serde_norway::from_str(
+            "app:\n  name: Demo\nparts:\n  system:\n    tokens: b.css\n    colours:\n      - {name: muted, note: Secondary text}\n      - {name: unknown}\n",
+        )
+        .unwrap();
+        let report = build_report(&spec, root);
+        let html = fs::read_to_string(report.out.join("design.html")).unwrap();
+        assert!(
+            html.contains("#666666"),
+            "the entry inherits the light token"
+        );
+        assert!(
+            html.contains("#999999"),
+            "the entry inherits the dark token"
+        );
+        assert!(html.contains("Secondary text"), "and adds its note");
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|x| x == "parts.system.colours: no light in \"unknown\""),
+            "a name no token has is still a problem: {:?}",
+            report.problems
         );
     }
 }

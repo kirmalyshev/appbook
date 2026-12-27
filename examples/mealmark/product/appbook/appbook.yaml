@@ -176,3 +176,22 @@ parts:
       de: de-DE
     play: ["store-play/{locale}/*", store-play/shared.jpg]
   reference: {}
+  icons:
+    sets:
+      - title: App icon
+        files: [assets/icon.svg, assets/icon-dark.svg]
+        note: One plate, one mark. The light icon is the brand, the dark one carries it.
+      - title: Tab bar
+        files: assets/tabs/*.svg
+      - title: Legacy asset
+        files: assets/tab-small.png
+        sizes: [32, 60, 120]
+  system:
+    tokens: boards/board.css
+    colours:
+      - {name: Accent, light: "#1E6B3C", dark: "#4CA975", note: The Mealmark green, for actions and the plate ring}
+      - {name: muted, note: Secondary text, values come from the token file}
+    type:
+      - {name: Title, family: Montserrat, size: 30, weight: 700, line: 1.15, sample: "Snap a plate"}
+      - {name: Body, family: "Montserrat, system-ui, sans-serif", size: 16, weight: 500, line: 1.4, sample: "Lunch, logged in one tap"}
+      - {name: Caption, family: Montserrat, size: 12, weight: 500, line: 1.3, sample: "640 kcal · one plate"}

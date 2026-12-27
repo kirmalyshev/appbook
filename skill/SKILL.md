@@ -1,6 +1,6 @@
 ---
 name: appbook
-description: Grill the person about an App Store app (competitors and where to find info about them, the App Store market, the visual direction) into appbook.yaml, then build design.html (Landing, Mobile, Web, Desktop, Store, Compare with side panel, Reference). USE WHEN appbook, compare-book, design-book, competitor book, "research my competitors for the App Store", "build a design book for my app". NOT FOR writing the boards themselves or App Store listing copy.
+description: Grill the person about an App Store app (competitors and where to find info about them, the App Store market, the visual direction) into appbook.yaml, then build design.html (Landing, Mobile, Web, Desktop, Store, Compare with side panel, Reference, optional Icons and Design system). USE WHEN appbook, compare-book, design-book, competitor book, "research my competitors for the App Store", "build a design book for my app". NOT FOR writing the boards themselves or App Store listing copy.
 ---
 
 # appbook
@@ -82,6 +82,8 @@ The tree, each node with what to look up first and the recommended answer:
    - `desktop`: sections as `Section=glob; Section=glob`, the same shape as `mobile` (`steps`, `flows`), rendered wide for Mac and Windows screens; the glob/list may also name local jpg/png/webp images or http(s) image URLs, downloaded once into the book output.
    - `store`: a frame glob or list with `{locale}` (`store-frames/{locale}/*.jpg`), optional `large` phone frames and `play` assets in the same shape, `dirs` when folder names differ from locale codes, `unlisted` locales when frames exist before the store listing does. Patterns without `{locale}` are shared by every language.
    - `reference`: `yes` when `competitors[].captures` has `landing`, `store`, `onboarding` or `product` folders or `competitors[].url` has public pages to capture; the reserved `captures.beside` mapping (board path or stem → capture) places a competitor capture beside the board it informed; a capture inside that competitor's Reference folders also links both ways (Informed by / Used in), while one outside them simply stays beside the board.
+   - `icons`: optional, never a required question — when the person mentions app or tab icons, one `sizes` list (default 16/24/32/60/120 CSS px) and `sets` of title/files (glob or list: svg, png, jpg, webp, ico) with optional per-set `sizes` and `note`; the book shows every file at each size on a light and a dark ground and marks a raster smaller than its shown size.
+   - `system`: optional, never a required question — when the person names design-system colours or type styles, `colours` entries of name/light/optional dark/optional note (the book shows swatches and the WCAG contrast of text-on-background) and `type` entries of name/family/size/weight/line/sample; `system: {}` alone shows the `direction` answers; `tokens` may point at one project css file so colours are not typed twice.
    `-` skips a part. Legacy `screens:` still becomes the Mobile part when `parts.mobile` is absent.
 
 Never invent a price, a claim or an id. Known to be unknown is an empty value (`prices: []`, `app_store_id: ""`): it
