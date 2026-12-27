@@ -3805,6 +3805,130 @@ fn compare_panel_default_order_follows_primary_country_without_store_cards() {
 }
 
 #[test]
+fn store_frame_size_groups_keep_one_row_per_size_inside_the_window() {
+    let _guard = test_lock();
+    let dir = mk();
+    let root = dir.path();
+    let frames = root.join("store-frames/en-US");
+    for i in 3..=8 {
+        fs::copy(
+            frames.join("01-home.jpg"),
+            frames.join(format!("0{i}-extra.jpg")),
+        )
+        .unwrap();
+    }
+    fs::copy(
+        root.join("store-large/en-US/01-plate-large.jpg"),
+        frames.join("zz-large.jpg"),
+    )
+    .unwrap();
+    let s = load(&root.join("appbook.yaml"));
+    build(&s, root);
+
+    let mut br = Browser::launch();
+    let page = br.page(&format!(
+        "file://{}#part=store",
+        root.join("book/design.html").display()
+    ));
+    let facts_js = r##"(() => {
+      const en = [...document.querySelectorAll(".pa .sl")].find(b => b.querySelector("h2")?.textContent.trim().startsWith("English"));
+      const rect = x => { const r = x.getBoundingClientRect(); return { l: r.left, t: r.top, r: r.right, b: r.bottom, w: r.width }; };
+      const overlap = items => {
+        let n = 0;
+        for (let i = 0; i < items.length; i++) for (let j = i + 1; j < items.length; j++) {
+          const a = items[i], b = items[j];
+          if (a.l < b.r && b.l < a.r && a.t < b.b && b.t < a.b) n++;
+        }
+        return n;
+      };
+      const grids = [...en.querySelectorAll(".asf")].map(g => {
+        const items = [...g.children].map(rect);
+        const tops = items.map(x => x.t);
+        return {
+          cls: g.className,
+          cols: getComputedStyle(g).gridTemplateColumns.split(" ").filter(Boolean).length,
+          count: items.length,
+          overlap: overlap(items),
+          sameTop: items.length < 2 || Math.max(...tops) - Math.min(...tops) < 1,
+          minWidth: Math.min(...items.map(x => x.w)),
+        };
+      });
+      return {
+        heads: [...en.querySelectorAll("h4.sub")].map(h => h.textContent),
+        cmp: [...en.querySelectorAll("button.cmpb")].map(b => b.dataset.cmp),
+        grids,
+        overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      };
+    })()"##;
+
+    for (width, mobile, want_cols) in [(1440, false, 8), (1000, false, 8), (390, true, 3)] {
+        br.set_viewport(&page, width, 844, mobile);
+        let f = br.eval(&page, facts_js);
+        assert!(
+            f["heads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|x| x.as_str() == Some("Phone frames · 180×390")),
+            "first size heading at {width}: {f}"
+        );
+        assert!(
+            f["heads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|x| x.as_str() == Some("Phone frames · 430×932")),
+            "second size heading at {width}: {f}"
+        );
+        assert_eq!(
+            f["cmp"],
+            json!(["store-en-180x390", "store-en-430x932"]),
+            "one compare set per size at {width}"
+        );
+        assert!(
+            f["overflow"].as_i64().unwrap_or(1) <= 0,
+            "page is no wider than {width}px: {f}"
+        );
+        let first = &f["grids"][0];
+        assert_eq!(
+            first["count"],
+            json!(8),
+            "eight same-size frames at {width}: {first}"
+        );
+        assert_eq!(
+            first["cols"],
+            json!(want_cols),
+            "column count at {width}: {first}"
+        );
+        assert_eq!(first["overlap"], json!(0), "no overlap at {width}: {first}");
+        if width > 900 {
+            assert_eq!(
+                first["sameTop"],
+                json!(true),
+                "the group is one row at {width}: {first}"
+            );
+            assert!(
+                first["minWidth"].as_f64().unwrap_or(0.0) > 20.0,
+                "pictures have width at {width}: {first}"
+            );
+        }
+        let second = &f["grids"][1];
+        assert_eq!(
+            second["count"],
+            json!(1),
+            "second size group at {width}: {second}"
+        );
+        if width > 900 {
+            assert_eq!(
+                second["cols"],
+                json!(6),
+                "small groups keep six columns at {width}: {second}"
+            );
+        }
+    }
+}
+
+#[test]
 fn system_font_probe_claims_missing_fonts_and_cells_stay_bounded() {
     let _guard = test_lock();
     let dir = mk();
