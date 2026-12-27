@@ -142,7 +142,15 @@ pub struct SiteInventory {
     pub problems: Vec<String>,
 }
 
-fn newest_non_html_in(dir: &Path) -> u128 {
+fn skipped_site_dir(name: &str, path: &Path, book: &Option<PathBuf>) -> bool {
+    name.starts_with('.')
+        || name == "node_modules"
+        || book
+            .as_ref()
+            .is_some_and(|b| fs::canonicalize(path).ok().as_ref() == Some(b))
+}
+
+fn newest_non_html_in(dir: &Path, book: &Option<PathBuf>) -> u128 {
     let mut newest = 0;
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;
@@ -153,7 +161,11 @@ fn newest_non_html_in(dir: &Path) -> u128 {
             continue;
         };
         if kind.is_dir() {
-            newest = newest.max(newest_non_html_in(&path));
+            let name = entry.file_name().to_string_lossy().to_string();
+            if skipped_site_dir(&name, &path, book) {
+                continue;
+            }
+            newest = newest.max(newest_non_html_in(&path, book));
             continue;
         }
         if path
@@ -225,7 +237,9 @@ pub fn site_landing_inventory(landing: &Mapping, dir: &Path) -> SiteInventory {
     } else {
         requested
     };
-    let shared_ms = newest_non_html_in(&root);
+    let book = fs::canonicalize(book_dir(dir)).ok();
+    let shared_ms = newest_non_html_in(&root, &book);
+    let defaulted = !pages_value.is_some_and(|x| !x.is_null());
     for pattern in patterns {
         let pattern = pattern.trim();
         if pattern.is_empty() {
@@ -233,9 +247,15 @@ pub fn site_landing_inventory(landing: &Mapping, dir: &Path) -> SiteInventory {
         }
         let escaped_root = glob::Pattern::escape(&root.to_string_lossy());
         let glob_pattern = format!("{escaped_root}/{pattern}");
-        let matches = glob::glob(&glob_pattern)
-            .map(|xs| xs.flatten().collect::<Vec<_>>())
-            .unwrap_or_default();
+        let matches = match glob::glob(&glob_pattern) {
+            Ok(xs) => xs.flatten().collect::<Vec<_>>(),
+            Err(_) => {
+                out.problems
+                    .push(format!("parts.landing.pages: invalid pattern: {pattern}"));
+                continue;
+            }
+        };
+        let mut eligible = 0;
         for file in matches {
             if !file.is_file()
                 || !file
@@ -252,6 +272,14 @@ pub fn site_landing_inventory(landing: &Mapping, dir: &Path) -> SiteInventory {
             let Ok(rel_path) = canonical.strip_prefix(&root) else {
                 continue;
             };
+            if rel_path.components().any(|c| {
+                let name = c.as_os_str().to_string_lossy();
+                name.starts_with('.') || name == "node_modules"
+            }) || book.as_ref().is_some_and(|b| canonical.starts_with(b))
+            {
+                continue;
+            }
+            eligible += 1;
             let rel = slash_path(rel_path);
             if rel.is_empty() || out.pages.iter().any(|x| x.rel == rel) {
                 continue;
@@ -260,6 +288,10 @@ pub fn site_landing_inventory(landing: &Mapping, dir: &Path) -> SiteInventory {
                 input_ms: file_mtime_ms(&canonical).max(shared_ms),
                 rel,
             });
+        }
+        if eligible == 0 && !defaulted {
+            out.problems
+                .push(format!("parts.landing.pages: no match: {pattern}"));
         }
     }
     out.pages.sort_by(|a, b| a.rel.cmp(&b.rel));
@@ -3780,7 +3812,7 @@ fn without_app_name(title: &str, app: &str) -> Option<String> {
     if own.is_empty() {
         return None;
     }
-    let bare = own.trim_end_matches(['|', '-', '–', '—', '·', '•', ':']);
+    let bare = own.trim_end_matches(['|', '-', '\u{2013}', '\u{2014}', '\u{00b7}', '\u{2022}', ':']);
     // a hyphen with no space on either side joins one word
     let apart = own.ends_with('|') || own.len() < before.len() || bare.ends_with(' ');
     if bare.len() == own.len() || !apart {
@@ -7937,6 +7969,150 @@ parts:
             d.contains("data-key=\"site/index#1280\""),
             "the missing 1280 px capture has no figure"
         );
+    }
+
+    #[test]
+    #[test]
+    fn without_app_name_strips_the_name_at_start_and_end_but_not_inside_a_word() {
+        assert_eq!(
+            without_app_name("Mealmark — Pricing", "Mealmark"),
+            Some("Pricing".to_string())
+        );
+        assert_eq!(
+            without_app_name("Pricing — Mealmark", "Mealmark"),
+            Some("Pricing".to_string())
+        );
+        assert_eq!(
+            without_app_name("Mealmark | Pricing", "Mealmark"),
+            Some("Pricing".to_string())
+        );
+        assert_eq!(without_app_name("Mealmark", "Mealmark"), None);
+        assert_eq!(
+            without_app_name("Mealmarker Pro", "Mealmark"),
+            Some("Mealmarker Pro".to_string())
+        );
+        assert_eq!(
+            without_app_name("Mealmark-Pro", "Mealmark"),
+            Some("Mealmark-Pro".to_string())
+        );
+        assert_eq!(
+            without_app_name("Pricing", "Mealmark"),
+            Some("Pricing".to_string())
+        );
+    }
+
+    fn write_mtime(path: &std::path::Path, body: &str, ms: std::time::SystemTime) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(ms)
+            .unwrap();
+    }
+
+    #[test]
+    fn site_inventory_skips_the_book_output_node_modules_and_dot_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let new = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        // the site root is the yaml folder itself, so the book output sits inside it
+        write_mtime(&root.join("index.html"), "home", old);
+        write_mtime(&root.join("style.css"), "body{}", old);
+        write_mtime(&root.join("book/shots/x.jpg"), "jpg", new);
+        write_mtime(&root.join("book/design.html"), "<p>book</p>", new);
+        write_mtime(&root.join("node_modules/dep/index.js"), "js", new);
+        write_mtime(&root.join(".git/objects/pack"), "pack", new);
+        write_mtime(&root.join(".hidden/page.html"), "hidden", new);
+        let landing: serde_norway::Value = serde_norway::from_str("site: .\n").unwrap();
+        let inventory = site_landing_inventory(landing.as_mapping().unwrap(), root);
+        assert!(inventory.problems.is_empty(), "{:?}", inventory.problems);
+        let page = inventory
+            .pages
+            .iter()
+            .find(|x| x.rel == "index.html")
+            .expect("index.html missing");
+        let html_ms = file_mtime_ms(&root.join("index.html"));
+        assert_eq!(
+            page.input_ms,
+            html_ms.max(file_mtime_ms(&root.join("style.css"))),
+            "book/, node_modules and dot-folders fed the input time"
+        );
+        assert!(
+            !inventory
+                .pages
+                .iter()
+                .any(|x| x.rel.contains("design.html")),
+            "the book output became a site page: {:?}",
+            inventory.pages.iter().map(|x| &x.rel).collect::<Vec<_>>()
+        );
+        assert!(!inventory.pages.iter().any(|x| x.rel.starts_with(".hidden")));
+        assert!(!inventory
+            .pages
+            .iter()
+            .any(|x| x.rel.starts_with("node_modules")));
+    }
+
+    #[test]
+    fn site_inventory_names_each_pages_entry_without_a_match() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("site");
+        fs::create_dir_all(root.join("blog")).unwrap();
+        fs::write(root.join("index.html"), "home").unwrap();
+        fs::write(root.join("blog/post.html"), "post").unwrap();
+        let landing: serde_norway::Value = serde_norway::from_str(
+            "site: site
+pages:
+  - blog/post.html
+  - prcing/*.html
+  - 'index.html'
+",
+        )
+        .unwrap();
+        let inventory = site_landing_inventory(landing.as_mapping().unwrap(), tmp.path());
+        assert!(
+            inventory
+                .problems
+                .iter()
+                .any(|x| x == "parts.landing.pages: no match: prcing/*.html"),
+            "{:?}",
+            inventory.problems
+        );
+        assert_eq!(
+            inventory
+                .problems
+                .iter()
+                .filter(|x| x.contains("no match"))
+                .count(),
+            1,
+            "{:?}",
+            inventory.problems
+        );
+        assert!(
+            inventory.pages.iter().any(|x| x.rel == "blog/post.html"),
+            "matching pages are still captured: {:?}",
+            inventory.problems
+        );
+        let bad: serde_norway::Value = serde_norway::from_str(
+            "site: site
+pages:
+  - blog/post.html
+  - '[unclosed'
+",
+        )
+        .unwrap();
+        let inventory = site_landing_inventory(bad.as_mapping().unwrap(), tmp.path());
+        assert!(
+            inventory
+                .problems
+                .iter()
+                .any(|x| x == "parts.landing.pages: invalid pattern: [unclosed"),
+            "{:?}",
+            inventory.problems
+        );
+        assert!(inventory.pages.iter().any(|x| x.rel == "blog/post.html"));
     }
 
     #[test]
