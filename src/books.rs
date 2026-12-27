@@ -6039,9 +6039,151 @@ fn css_family_list(raw: &str) -> String {
         .join(", ")
 }
 
+/// Custom properties of one CSS file, without a CSS library. Light: declarations of
+/// `--name: <hex>` in `:root` or `html`. Dark: the same names in
+/// `@media (prefers-color-scheme: dark)` for `:root`, or in `[data-theme=dark]` or `.dark`.
+/// Comments and strings are stripped first, so they cannot break the parse.
+fn css_custom_properties(css: &str) -> (Vec<(String, String)>, Vec<(String, String)>, usize) {
+    let mut clean = String::with_capacity(css.len());
+    let mut chars = css.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '/' if chars.peek() == Some(&'*') => {
+                let mut prev = ' ';
+                for x in chars.by_ref() {
+                    if prev == '*' && x == '/' {
+                        break;
+                    }
+                    prev = x;
+                }
+            }
+            q @ ('\'' | '"') => {
+                clean.push(q);
+                let mut escaped = false;
+                while let Some(x) = chars.next() {
+                    if escaped {
+                        escaped = false;
+                        continue;
+                    }
+                    if x == '\\' {
+                        escaped = true;
+                        continue;
+                    }
+                    if x == q {
+                        clean.push(q);
+                        break;
+                    }
+                    clean.push(if matches!(x, '{' | '}' | ';' | ':') {
+                        ' '
+                    } else {
+                        x
+                    });
+                }
+            }
+            _ => clean.push(c),
+        }
+    }
+    struct Decl {
+        chain: Vec<String>,
+        name: String,
+        value: String,
+    }
+    let mut decls: Vec<Decl> = Vec::new();
+    let mut stack: Vec<String> = Vec::new();
+    let mut text = String::new();
+    let mut depth = String::new();
+    for c in clean.chars() {
+        match c {
+            '{' => {
+                stack.push(text.trim().to_string());
+                text.clear();
+                depth.push('{');
+            }
+            '}' => {
+                for part in text.split(';') {
+                    if let Some((n, v)) = part.split_once(':') {
+                        let n = n.trim();
+                        if n.starts_with("--") {
+                            decls.push(Decl {
+                                chain: stack.clone(),
+                                name: n.trim_start_matches('-').to_string(),
+                                value: v.trim().to_string(),
+                            });
+                        }
+                    }
+                }
+                text.clear();
+                stack.pop();
+                depth.pop();
+            }
+            ';' if stack.is_empty() => text.clear(),
+            ';' => {
+                for part in text.split(';').collect::<Vec<_>>() {
+                    if let Some((n, v)) = part.split_once(':') {
+                        let n = n.trim();
+                        if n.starts_with("--") {
+                            decls.push(Decl {
+                                chain: stack.clone(),
+                                name: n.trim_start_matches('-').to_string(),
+                                value: v.trim().to_string(),
+                            });
+                        }
+                    }
+                }
+                text.clear();
+            }
+            _ => text.push(c),
+        }
+    }
+    let _ = depth;
+    let hex_only = |v: &str| -> bool {
+        let v = v.trim();
+        v.starts_with('#') && HEX_COLOR_RE.is_match(v)
+    };
+    let is_rootish = |sel: &str| {
+        sel.split(',')
+            .map(str::trim)
+            .any(|x| x == ":root" || x == "html")
+    };
+    let is_dark_sel = |sel: &str| {
+        let l = sel.to_lowercase().replace(['\'', '"'], "");
+        sel.split(',').map(str::trim).any(|x| {
+            let x = x.to_lowercase().replace(['\'', '"'], "");
+            x.contains("[data-theme=dark]") || x == ".dark" || x.starts_with(".dark ")
+        }) || l.contains("[data-theme=dark]")
+    };
+    let mut light: Vec<(String, String)> = Vec::new();
+    let mut dark: Vec<(String, String)> = Vec::new();
+    let mut skipped = 0usize;
+    let push = |list: &mut Vec<(String, String)>, name: &str, value: &str| {
+        if let Some(x) = list.iter_mut().find(|(n, _)| n == name) {
+            x.1 = value.to_string();
+        } else {
+            list.push((name.to_string(), value.to_string()));
+        }
+    };
+    for d in &decls {
+        if !hex_only(&d.value) {
+            skipped += 1;
+            continue;
+        }
+        let innermost = d.chain.last().cloned().unwrap_or_default();
+        let in_dark_media = d.chain.iter().any(|x| {
+            let l = x.to_lowercase();
+            l.contains("prefers-color-scheme") && l.contains("dark")
+        });
+        if is_dark_sel(&innermost) || (in_dark_media && is_rootish(&innermost)) {
+            push(&mut dark, &d.name, &d.value);
+        } else if is_rootish(&innermost) {
+            push(&mut light, &d.name, &d.value);
+        }
+    }
+    (light, dark, skipped)
+}
+
 /// The Design system part: colours as a swatch table, type styles in their own shape.
 /// With `system: {}` the answers of `direction.colours` and `direction.type` show, unnamed.
-fn system_part(ctx: &BuildCache, s: &Spec, system: &Mapping) -> String {
+fn system_part(ctx: &BuildCache, s: &Spec, dir: &Path, system: &Mapping) -> String {
     let attrs = "data-l=\"*\" data-k=\"system\" data-kinds=\"live board store ref\"";
     let mut html = String::new();
     let mut problems: Vec<String> = Vec::new();
@@ -6105,6 +6247,44 @@ fn system_part(ctx: &BuildCache, s: &Spec, system: &Mapping) -> String {
     };
     let mut colours = colours_in;
     let direction_family = opt_string(get(s, "direction.type")).unwrap_or_default();
+    if let Some(tokens) = opt_string(system.get(yaml_key("tokens"))) {
+        match fs::read_to_string(dir.join(&tokens)) {
+            Ok(css) => {
+                let (light, dark, skipped) = css_custom_properties(&css);
+                if skipped > 0 {
+                    problems.push(format!(
+                        "parts.system.tokens: {skipped} values skipped, no hex colour"
+                    ));
+                }
+                for (name, lhex) in light {
+                    if colours.iter().any(|c| c.name.eq_ignore_ascii_case(&name)) {
+                        continue;
+                    }
+                    let dhex = dark
+                        .iter()
+                        .find(|(n, _)| *n == name)
+                        .map(|(_, v)| v.clone());
+                    colours.push(Colour {
+                        name,
+                        light: lhex,
+                        dark: dhex,
+                        note: None,
+                    });
+                }
+            }
+            Err(_) => problems.push(format!("parts.system.tokens: file not found: {tokens}")),
+        }
+    }
+    if colours.is_empty() {
+        for x in string_list(get(s, "direction.colours")) {
+            colours.push(Colour {
+                name: String::new(),
+                light: x,
+                dark: None,
+                note: None,
+            });
+        }
+    }
     ctx.note_site_problems(&problems);
     for line in &problems {
         html.push_str(&format!("<p class=\"note\">{}</p>", e(line)));
@@ -7719,7 +7899,7 @@ fn design_book_with_cache(s: &Spec, dir: &Path, ctx: &BuildCache) -> String {
         panes.insert("icons", icons_part(ctx, dir, &out, iconm));
     }
     if let Some(sysm) = system {
-        panes.insert("system", system_part(ctx, s, sysm));
+        panes.insert("system", system_part(ctx, s, dir, sysm));
     }
     let order: Vec<(&str, &str, &str)> = [
         ("landing", "Landing", "pl"),
@@ -10974,6 +11154,93 @@ parts:
         assert!(
             html.contains("href=\"#ic-same-2\""),
             "the section list links both"
+        );
+    }
+
+    #[test]
+    fn system_tokens_read_custom_properties_for_light_and_dark() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(
+            &root.join("boards/board.css"),
+            "/* --fake: #000000; */\n:root{\n  --background: #F7F6F2;\n  --ink: #17191C;\n  --gutter: 24px;\n}\n@media (prefers-color-scheme: dark){\n  :root{\n    --background: #17191C;\n    --ink: #F7F6F2;\n  }\n}\n.x{content: \"}a--bad: #111111\"}\n",
+        );
+        let spec: Spec = serde_norway::from_str(
+            "app:\n  name: Demo\nparts:\n  system:\n    tokens: boards/board.css\n",
+        )
+        .unwrap();
+        let report = build_report(&spec, root);
+        let html = fs::read_to_string(report.out.join("design.html")).unwrap();
+        assert!(
+            html.contains("background:#F7F6F2"),
+            "the light token is a swatch"
+        );
+        assert!(
+            html.contains(">#17191C</div>"),
+            "the dark token value is text"
+        );
+        assert!(!html.contains("#000000"), "comments are not parsed");
+        assert!(!html.contains("#111111"), "strings are not parsed");
+        assert!(!html.contains("gutter"), "non-hex values are left out");
+        let line = "parts.system.tokens: 1 values skipped, no hex colour";
+        assert!(html.contains(line), "the count line shows");
+        assert!(
+            report.problems.iter().any(|x| x == line),
+            "the count is a build problem"
+        );
+        let missing: Spec = serde_norway::from_str(
+            "app:\n  name: Demo\nparts:\n  system:\n    tokens: boards/none.css\n",
+        )
+        .unwrap();
+        let report = build_report(&missing, root);
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|x| x == "parts.system.tokens: file not found: boards/none.css"),
+            "a missing file names the field: {:?}",
+            report.problems
+        );
+    }
+
+    #[test]
+    fn system_tokens_dark_variants_and_yaml_wins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(
+            &root.join("b.css"),
+            ":root{--accent:#111111;--brand:#555555;--ink:#777777}\n[data-theme=\"dark\"]{--brand:#666666}\n.dark{--ink:#333333}\nhtml{--surface:#444444}\n",
+        );
+        let spec: Spec = serde_norway::from_str(
+            "app:\n  name: Demo\nparts:\n  system:\n    tokens: b.css\n    colours:\n      - {name: Accent, light: \"#1E6B3C\", note: wins}\n",
+        )
+        .unwrap();
+        let report = build_report(&spec, root);
+        let html = fs::read_to_string(report.out.join("design.html")).unwrap();
+        assert!(
+            html.contains("background:#1E6B3C"),
+            "the yaml entry wins over the token"
+        );
+        assert!(
+            !html.contains("background:#111111"),
+            "the token does not override the entry"
+        );
+        assert!(html.contains("wins"), "the entry may add its note");
+        assert!(
+            html.contains(">#666666</div>"),
+            "a data-theme dark value pairs with the light token"
+        );
+        let ink = html
+            .find(">ink</h3>")
+            .or_else(|| html.find(">Ink</h3>"))
+            .expect("ink row");
+        assert!(
+            html[ink..ink + 700].contains(">#333333</div>"),
+            ".dark holds dark values"
+        );
+        assert!(
+            html.contains(">#444444</div>"),
+            "html selectors count as light"
         );
     }
 
