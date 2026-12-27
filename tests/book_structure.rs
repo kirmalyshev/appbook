@@ -608,7 +608,16 @@ fn design_parts_kinds_locales_tagged_figures_and_collapse() {
     let facts = br.eval(&page, DESIGN_FACTS_JS);
     assert_eq!(
         facts["parts"],
-        json!(["landing", "mobile", "web", "store", "compare", "reference"])
+        json!([
+            "landing",
+            "mobile",
+            "web",
+            "store",
+            "compare",
+            "reference",
+            "icons",
+            "system"
+        ])
     );
     assert_eq!(facts["locales"], json!(["en", "de", "all"]));
     assert_eq!(
@@ -645,7 +654,7 @@ fn design_parts_kinds_locales_tagged_figures_and_collapse() {
         "collapse count {}",
         facts["collapse"]
     );
-    assert_eq!(facts["expanders"], json!(12));
+    assert_eq!(facts["expanders"], json!(16));
 }
 
 fn set_mtime(path: &Path, secs: u64) {
@@ -1866,7 +1875,9 @@ fn design_desktop_radio_shows_its_wide_pane() {
             "desktop",
             "store",
             "compare",
-            "reference"
+            "reference",
+            "icons",
+            "system"
         ])
     );
     assert_matches(
@@ -2233,7 +2244,7 @@ fn skipped_part_renders_neither_radio_nor_pane() {
     let facts = br.eval(&page, DESIGN_FACTS_JS);
     assert_eq!(
         facts["parts"],
-        json!(["landing", "web", "compare", "reference"])
+        json!(["landing", "web", "compare", "reference", "icons", "system"])
     );
     assert!(facts["panes"]["pm"].is_null(), "pm pane should be absent");
     assert!(facts["panes"]["pa"].is_null(), "pa pane should be absent");
@@ -2259,7 +2270,7 @@ fn one_country_one_locale_no_compare_filter_design_still_filters() {
         &d,
         r#"document.querySelectorAll('input[name="part"]').length"#,
     );
-    assert_eq!(parts, json!(6), "part radio count");
+    assert_eq!(parts, json!(8), "part radio count");
     let types = br.eval(
         &d,
         r#"document.querySelectorAll('input[name="type"]').length"#,
