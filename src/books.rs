@@ -6514,7 +6514,7 @@ fn system_part(ctx: &BuildCache, s: &Spec, dir: &Path, system: &Mapping) -> Stri
         });
     if !colours.is_empty() {
         html.push_str("<h2 class=\"g\" id=\"sy-colours\">Colours</h2>");
-        if tokens_dark_rules == false && colours.iter().any(|c| c.token_values) {
+        if !tokens_dark_rules && colours.iter().any(|c| c.token_values) {
             html.push_str("<p class=\"note\">no dark theme in this file</p>");
         }
         html.push_str("<div class=\"sysgrid\">");
