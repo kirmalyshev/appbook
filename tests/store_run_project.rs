@@ -678,6 +678,19 @@ fn fetch_reviews_per_country_cache_torn_refresh() {
 
 // ---- no subcommand: a fully answered appbook.yaml runs fetch, thumbs, build in order ----
 
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for e in fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let dst = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &dst);
+        } else {
+            fs::copy(e.path(), &dst).unwrap();
+        }
+    }
+}
+
 #[test]
 fn bare_run_order_with_mealmark_fixture() {
     let t = tmp();
@@ -686,6 +699,10 @@ fn bare_run_order_with_mealmark_fixture() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("examples/mealmark/product/appbook/appbook.yaml");
     fs::copy(&fixture, &yaml_path).unwrap();
+    copy_dir(
+        &fixture.with_file_name("landing-site"),
+        &dir.join("landing-site"),
+    );
     let asked = RefCell::new(Vec::<String>::new());
     let urls = RefCell::new(Vec::<String>::new());
     let lines = RefCell::new(Vec::<String>::new());

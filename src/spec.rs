@@ -32,7 +32,7 @@ pub const QUESTIONS: &[Question] = &[
     Question { key: "direction.colours", ask: "Colours as hex, background first, accent last (e.g. #FFFFFF #171717 #404040)", kind: Some("colours") },
     Question { key: "direction.type", ask: "Typeface (e.g. Montserrat)", kind: None },
     Question { key: "direction.avoid", ask: "What to avoid (e.g. gradients; stock photos; gamification)", kind: Some("list") },
-    Question { key: "parts.landing", ask: "Landing part: a shots glob or landing URLs, separated by ; (- skips the part)", kind: None },
+    Question { key: "parts.landing", ask: "Landing part: a shots glob, site=<folder>, or landing URLs, separated by ; (- skips the part)", kind: None },
     Question { key: "parts.mobile", ask: "Mobile app part: sections as Section=board glob, separated by ; (- skips the part)", kind: None },
     Question { key: "parts.web", ask: "Web application part: sections as Section=board glob, or map=<web-map.json> (- skips the part)", kind: None },
     Question { key: "parts.desktop", ask: "Desktop app part: sections as Section=board or image glob/URL, separated by ; (- skips the part)", kind: None },
@@ -280,19 +280,42 @@ pub fn parse_part(key: &str, raw: &str) -> Option<Value> {
     }
     let part = key.split('.').nth(1)?;
     if part == "landing" {
-        let urls: Vec<&str> = v
+        let entries: Vec<&str> = v
             .split([';', '\n'])
             .map(str::trim)
             .filter(|x| !x.is_empty())
             .collect();
-        if !urls.is_empty() && urls.iter().all(|u| http_url(u)) {
-            return Some(if urls.len() == 1 {
-                Value::Mapping(small_map(&[("url", Value::String(urls[0].to_string()))]))
+        let is_site = |x: &&&str| x.get(..5).is_some_and(|y| y.eq_ignore_ascii_case("site="));
+        let sites: Vec<&&str> = entries.iter().filter(|x| is_site(x)).collect();
+        if sites.len() > 1 {
+            return None;
+        }
+        if let Some(site) = sites.first() {
+            let folder = site[5..].trim();
+            let urls: Vec<&&str> = entries.iter().filter(|x| !is_site(x)).collect();
+            if folder.is_empty() || !urls.iter().all(|u| http_url(u)) {
+                return None;
+            }
+            let mut map = small_map(&[("site", Value::String(folder.to_string()))]);
+            if urls.len() == 1 {
+                map.insert(yaml_key("url"), Value::String(urls[0].to_string()));
+            } else if urls.len() > 1 {
+                map.insert(
+                    yaml_key("url"),
+                    Value::Sequence(urls.iter().map(|x| Value::String(x.to_string())).collect()),
+                );
+            }
+            return Some(Value::Mapping(map));
+        }
+        if !entries.is_empty() && entries.iter().all(|u| http_url(u)) {
+            return Some(if entries.len() == 1 {
+                Value::Mapping(small_map(&[("url", Value::String(entries[0].to_string()))]))
             } else {
                 Value::Mapping(small_map(&[(
                     "url",
                     Value::Sequence(
-                        urls.into_iter()
+                        entries
+                            .into_iter()
                             .map(|x| Value::String(x.to_string()))
                             .collect(),
                     ),

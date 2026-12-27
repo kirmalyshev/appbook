@@ -240,6 +240,57 @@ fn interview_store_cards_question_records_pairs_none_and_stays_optional() {
 }
 
 #[test]
+fn interview_store_cards_skips_duplicates_and_names_open_owners() {
+    let mut s = yaml("app:\n  name: Demo\ncompetitors:\n  - name: Rival\n  - name: Other\n");
+    let answers = RefCell::new(vec![
+        "header=cards/own.png; Rival search=cards/rival.png",
+        "header=cards/own.png; Rival search=cards/rival.png; Other header=cards/other.png",
+    ]);
+    let asked = RefCell::new(Vec::<String>::new());
+    for _ in 0..2 {
+        let mut ask = |q: &str| {
+            if q.starts_with("App Store header or search-card pictures?") {
+                asked.borrow_mut().push(q.to_string());
+                Some(answers.borrow_mut().remove(0).to_string())
+            } else {
+                Some(String::new())
+            }
+        };
+        interview(&mut s, &mut ask, |_| {}, None);
+    }
+    assert_eq!(asked.borrow().len(), 2);
+    assert_eq!(
+        asked.borrow()[0],
+        "App Store header or search-card pictures? none, or header=x.png; Rival search=y.png"
+    );
+    assert!(
+        asked.borrow()[1].contains("(still open: Other)"),
+        "partly answered prompt must name the open owner: {}",
+        asked.borrow()[1]
+    );
+    assert_eq!(
+        appbook::spec::get(&s, "app.store.cards")
+            .and_then(Value::as_sequence)
+            .map(|xs| xs.len()),
+        Some(1),
+        "the same app card must not be added twice"
+    );
+    assert_eq!(
+        appbook::spec::get(&s, "competitors.0.store_cards")
+            .and_then(Value::as_sequence)
+            .map(|xs| xs.len()),
+        Some(1),
+        "the same competitor card must not be added twice"
+    );
+    assert_eq!(
+        appbook::spec::get(&s, "competitors.1.store_cards")
+            .and_then(Value::as_sequence)
+            .map(|xs| xs.len()),
+        Some(1)
+    );
+}
+
+#[test]
 fn interview_colours_reask_once_with_example_and_keep_case() {
     let mut s = yaml("app:\n  name: Demo\n");
     let colour_answers = RefCell::new(vec!["bright primaries on white", "#fFf, #000"]);
@@ -399,6 +450,35 @@ fn ids_and_part_answers_parse() {
         .and_then(|v| v.as_str()),
         Some("landing/*.jpg")
     );
+    assert_eq!(
+        appbook::spec::get(
+            &parse_part("parts.landing", "site=dist/client").unwrap(),
+            "site"
+        )
+        .and_then(|v| v.as_str()),
+        Some("dist/client")
+    );
+    let both = parse_part(
+        "parts.landing",
+        "site=dist/client; https://example.com; https://example.com/help",
+    )
+    .unwrap();
+    assert_eq!(
+        appbook::spec::get(&both, "site").and_then(|v| v.as_str()),
+        Some("dist/client")
+    );
+    assert_eq!(
+        appbook::spec::get(&both, "url.1").and_then(|v| v.as_str()),
+        Some("https://example.com/help")
+    );
+    let one_url = parse_part("parts.landing", "https://example.com; site=dist").unwrap();
+    assert_eq!(
+        appbook::spec::get(&one_url, "url").and_then(|v| v.as_str()),
+        Some("https://example.com")
+    );
+    assert!(parse_part("parts.landing", "site=a; site=b").is_none());
+    assert!(parse_part("parts.landing", "site=dist; landing/*.jpg").is_none());
+    assert!(parse_part("parts.landing", "site=").is_none());
     let desktop = parse_part(
         "parts.desktop",
         "Editor=desktop/editor.html; Settings=desktop/settings.html",

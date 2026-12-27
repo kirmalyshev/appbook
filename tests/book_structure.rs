@@ -800,7 +800,7 @@ fn freshness_marks_stale_board_captures_and_uses_the_shared_threshold() {
     assert!(cli.status.success(), "build failed: {cli:?}");
     let stdout = String::from_utf8_lossy(&cli.stdout);
     assert_eq!(
-        stdout.matches("3 pictures older than their board").count(),
+        stdout.matches("3 pictures older than their source").count(),
         1,
         "{stdout}"
     );
@@ -1102,16 +1102,14 @@ fn jump_links_clear_only_hiding_filter_keep_hash_and_back() {
             }})()"#,
             ),
         );
-        if late["loaded"] == json!(true) {
-            assert!(
-                (late["top"].as_f64().unwrap_or(-1000.0) - before_slow).abs() <= 2.0,
-                "late image moved the copied-link target: before {before_slow}, after {late}"
-            );
+        if late["loaded"] == json!(true)
+            && (late["top"].as_f64().unwrap_or(-1000.0) - before_slow).abs() <= 2.0
+        {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "slow image did not load within 5s: {late}"
+            "slow image did not load and settle on the copied-link target within 5s:              before {before_slow}, after {late}"
         );
         sleep(Duration::from_millis(30));
     }
@@ -1202,6 +1200,41 @@ fn jump_links_clear_only_hiding_filter_keep_hash_and_back() {
         sleep(Duration::from_millis(30));
     }
 
+    let farther_y = br
+        .eval(
+            &fresh,
+            r#"(() => {
+          window.dispatchEvent(new WheelEvent("wheel"));
+          const y = Math.min(1200, document.documentElement.scrollHeight - innerHeight);
+          scrollTo(0, y);
+          return scrollY;
+        })()"#,
+        )
+        .as_f64()
+        .unwrap();
+    assert!(
+        farther_y > start_y + 100.0,
+        "mobile page could not scroll farther: {farther_y} from {start_y}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let state_y = br.eval(
+            &fresh,
+            r#"(() => typeof history.state?.y === "number" ? history.state.y : null)()"#,
+        );
+        if state_y
+            .as_f64()
+            .is_some_and(|y| (y - farther_y).abs() <= 4.0)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "settled reader scroll was not stored in history state: {state_y}, want {farther_y}"
+        );
+        sleep(Duration::from_millis(30));
+    }
+
     br.eval(&fresh, "history.forward(); true");
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -1226,6 +1259,55 @@ fn jump_links_clear_only_hiding_filter_keep_hash_and_back() {
         );
         sleep(Duration::from_millis(30));
     }
+    br.eval(&fresh, "history.back(); true");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let back = br.eval(
+            &fresh,
+            r#"(() => ({
+          part: document.querySelector('input[name="part"]:checked')?.value,
+          hash: location.hash,
+          y: scrollY,
+        }))()"#,
+        );
+        if back["part"] == json!("mobile")
+            && back["hash"].as_str().unwrap_or("x").is_empty()
+            && (back["y"].as_f64().unwrap_or(-1000.0) - farther_y).abs() <= 4.0
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Back after Forward did not restore the settled scroll place: {back}, want y {farther_y}"
+        );
+        sleep(Duration::from_millis(30));
+    }
+
+    br.eval(&fresh, "history.forward(); true");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let forward = br.eval(
+            &fresh,
+            &format!(
+                r#"(() => {{
+              const t = [...document.querySelectorAll("[data-key]")].find((a) => a.dataset.key === {ref_target:?});
+              return {{
+                part: document.querySelector('input[name="part"]:checked')?.value,
+                visible: t?.checkVisibility(),
+              }};
+            }})()"#
+            ),
+        );
+        if forward["part"] == json!("reference") && forward["visible"] == json!(true) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "second Forward did not reopen the reference target within 5s: {forward}"
+        );
+        sleep(Duration::from_millis(30));
+    }
+
     let moved = br.eval(
         &fresh,
         r#"(() => {
@@ -1378,7 +1460,7 @@ fn back_inside_one_part_does_not_keep_scrolling_to_the_old_target() {
         sleep(Duration::from_millis(30));
     }
 
-    br.eval(
+    let added = br.eval(
         &page,
         r#"(() => {
           const img = new Image();
@@ -1387,8 +1469,9 @@ fn back_inside_one_part_does_not_keep_scrolling_to_the_old_target() {
           img.src = '../assets/favicon.png';
           img.dispatchEvent(new Event('load'));
           return img.isConnected;
-        })"#,
+        })()"#,
     );
+    assert_eq!(added, json!(true), "late picture was not added");
     let y = br.eval(&page, "scrollY").as_f64().unwrap_or(-1000.0);
     assert!(
         (y - 20.0).abs() <= 4.0,

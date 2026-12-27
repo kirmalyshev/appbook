@@ -129,6 +129,189 @@ pub fn capture_is_older(board_ms: u128, capture_ms: u128, grace_ms: u128) -> boo
     capture_ms != 0 && board_ms > capture_ms && board_ms - capture_ms >= grace_ms
 }
 
+#[derive(Clone, Debug)]
+pub struct SitePage {
+    pub rel: String,
+    pub input_ms: u128,
+}
+
+#[derive(Default)]
+pub struct SiteInventory {
+    pub root: Option<PathBuf>,
+    pub pages: Vec<SitePage>,
+    pub problems: Vec<String>,
+}
+
+fn skipped_site_dir(name: &str, path: &Path, book: &Option<PathBuf>) -> bool {
+    name.starts_with('.')
+        || name == "node_modules"
+        || book
+            .as_ref()
+            .is_some_and(|b| fs::canonicalize(path).ok().as_ref() == Some(b))
+}
+
+#[derive(Default)]
+struct SiteWalk {
+    html_files: Vec<PathBuf>,
+    newest_other_ms: u128,
+}
+
+fn walk_site_tree(dir: &Path, book: &Option<PathBuf>, out: &mut SiteWalk) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if skipped_site_dir(&name, &path, book) {
+                continue;
+            }
+            walk_site_tree(&path, book, out);
+            continue;
+        }
+        if path
+            .extension()
+            .and_then(|x| x.to_str())
+            .map(|x| x.eq_ignore_ascii_case("html"))
+            .unwrap_or(false)
+        {
+            out.html_files.push(path);
+            continue;
+        }
+        let meta = if kind.is_symlink() {
+            fs::metadata(&path).ok()
+        } else {
+            entry.metadata().ok()
+        };
+        if meta.as_ref().is_some_and(|x| x.is_file()) {
+            out.newest_other_ms = out.newest_other_ms.max(file_mtime_ms(&path));
+        }
+    }
+}
+
+fn slash_path(path: &Path) -> String {
+    path.components()
+        .map(|x| x.as_os_str().to_string_lossy().to_string())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+pub fn site_shot_stem(rel: &str) -> String {
+    if let Some(prefix) = rel.strip_suffix("/index.html") {
+        prefix.trim_matches('/').to_string()
+    } else {
+        rel.to_string()
+    }
+}
+
+pub fn site_shot_path(out: &Path, rel: &str, w: u32) -> PathBuf {
+    out.join("shots")
+        .join("site")
+        .join(format!("{}-{w}.jpg", site_shot_stem(rel)))
+}
+
+pub fn site_landing_inventory(landing: &Mapping, dir: &Path) -> SiteInventory {
+    let mut out = SiteInventory::default();
+    let Some(raw) = opt_string(landing.get(yaml_key("site"))) else {
+        return out;
+    };
+    if raw.trim().is_empty() {
+        out.problems
+            .push("parts.landing.site: folder not found: (empty)".into());
+        return out;
+    }
+    let root = dir.join(&raw);
+    if !root.is_dir() {
+        out.problems
+            .push(format!("parts.landing.site: folder not found: {raw}"));
+        return out;
+    }
+    let Ok(root) = fs::canonicalize(&root) else {
+        out.problems
+            .push(format!("parts.landing.site: folder cannot be read: {raw}"));
+        return out;
+    };
+    let pages_value = landing.get(yaml_key("pages"));
+    let requested = string_list(pages_value);
+    let patterns = if !pages_value.is_some_and(|x| !x.is_null()) {
+        vec!["*.html".to_string(), "**/*.html".to_string()]
+    } else {
+        requested
+    };
+    let book = fs::canonicalize(book_dir(dir)).ok();
+    let mut walk = SiteWalk::default();
+    walk_site_tree(&root, &book, &mut walk);
+    let shared_ms = walk.newest_other_ms;
+    let defaulted = !pages_value.is_some_and(|x| !x.is_null());
+    let walked: Vec<(String, PathBuf)> = walk
+        .html_files
+        .iter()
+        .filter_map(|f| {
+            f.strip_prefix(&root)
+                .ok()
+                .map(|r| (slash_path(r), f.clone()))
+        })
+        .collect();
+    for pattern in patterns {
+        let pattern = pattern.trim();
+        if pattern.is_empty() {
+            continue;
+        }
+        let Ok(glob) = glob::Pattern::new(pattern) else {
+            out.problems
+                .push(format!("parts.landing.pages: invalid pattern: {pattern}"));
+            continue;
+        };
+        let mut eligible = 0;
+        let options = glob::MatchOptions {
+            require_literal_separator: true,
+            ..Default::default()
+        };
+        for (rel_walked, file) in &walked {
+            if !glob.matches_with(rel_walked, options) {
+                continue;
+            }
+            let Ok(canonical) = fs::canonicalize(file) else {
+                continue;
+            };
+            let Ok(rel_path) = canonical.strip_prefix(&root) else {
+                continue;
+            };
+            if rel_path.components().any(|c| {
+                let name = c.as_os_str().to_string_lossy();
+                name.starts_with('.') || name == "node_modules"
+            }) || book.as_ref().is_some_and(|b| canonical.starts_with(b))
+            {
+                continue;
+            }
+            eligible += 1;
+            let rel = slash_path(rel_path);
+            if rel.is_empty() || out.pages.iter().any(|x| x.rel == rel) {
+                continue;
+            }
+            out.pages.push(SitePage {
+                input_ms: file_mtime_ms(&canonical).max(shared_ms),
+                rel,
+            });
+        }
+        if eligible == 0 && !defaulted {
+            out.problems
+                .push(format!("parts.landing.pages: no match: {pattern}"));
+        }
+    }
+    out.pages.sort_by(|a, b| a.rel.cmp(&b.rel));
+    if out.pages.is_empty() {
+        out.problems
+            .push(format!("parts.landing.pages: no matching page in {raw}"));
+    }
+    out.root = Some(root);
+    out
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Board {
     pub section: String,
@@ -3630,21 +3813,52 @@ fn html_text(raw: &str) -> Option<String> {
 
 /// `title` without the app's name at its end, which counts as the app's only behind a separator: `Goal | Meal`, not
 /// `PreMeal`, not `Order a Meal`. None when nothing else is left.
-fn without_app_name(title: &str, app: &str) -> Option<String> {
-    let Some(before) = title.strip_suffix(app).filter(|_| !app.is_empty()) else {
-        return Some(title.to_string());
-    };
+const NAME_SEPARATORS: [char; 7] = ['|', '-', '–', '—', '·', '•', ':'];
+
+fn app_name_at_end(title: &str, app: &str) -> Option<String> {
+    let before = title.strip_suffix(app)?;
     let own = before.trim_end();
     if own.is_empty() {
-        return None;
+        return Some(String::new());
     }
-    let bare = own.trim_end_matches(['|', '-', '–', '—', '·', '•', ':']);
+    let bare = own.trim_end_matches(NAME_SEPARATORS);
     // a hyphen with no space on either side joins one word
     let apart = own.ends_with('|') || own.len() < before.len() || bare.ends_with(' ');
     if bare.len() == own.len() || !apart {
+        return None;
+    }
+    Some(bare.trim_end().to_string())
+}
+
+fn app_name_at_start(title: &str, app: &str) -> Option<String> {
+    let after = title.strip_prefix(app)?;
+    let rest = after.trim_start();
+    if rest.is_empty() {
+        return Some(String::new());
+    }
+    let bare = rest.trim_start_matches(NAME_SEPARATORS);
+    let apart = rest.starts_with('|') || rest.len() < after.len() || bare.starts_with(' ');
+    if bare.len() == rest.len() || !apart {
+        return None;
+    }
+    Some(bare.trim_start().to_string())
+}
+
+fn without_app_name(title: &str, app: &str) -> Option<String> {
+    if app.is_empty() {
         return Some(title.to_string());
     }
-    Some(bare.trim_end().to_string()).filter(|t| !t.is_empty())
+    let mut t = title.to_string();
+    if let Some(stripped) = app_name_at_start(title, app) {
+        t = stripped;
+    }
+    if let Some(stripped) = app_name_at_end(&t, app) {
+        t = stripped;
+    }
+    if t == title {
+        return Some(title.to_string());
+    }
+    Some(t).filter(|x| !x.is_empty())
 }
 
 /// What a board says about itself: its `<title>` without the app's name, and its `<meta name="description">`. Only the
@@ -5259,16 +5473,164 @@ fn urlencoding_decode(x: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
+fn older_than_page_mark(age: CaptureAge) -> String {
+    let title = format!(
+        "Page files: {} · capture: {}",
+        epoch_ms_text(age.board_ms),
+        epoch_ms_text(age.capture_ms)
+    );
+    format!(
+        " <span class=\"old\" title=\"{}\">Older than its page</span>",
+        e(title)
+    )
+}
+
+fn landing_site_rows(
+    ctx: &BuildCache,
+    s: &Spec,
+    dir: &Path,
+    out: &Path,
+    landing: &Mapping,
+) -> String {
+    let inventory = site_landing_inventory(landing, dir);
+    if inventory.pages.is_empty() {
+        return String::new();
+    }
+    let Some(root) = inventory.root.as_ref() else {
+        return String::new();
+    };
+    let locales = string_list(get(s, "market.locales"));
+    let dflt = first_locale(s);
+    let app = opt_string(get(s, "app.name")).unwrap_or_default();
+
+    #[derive(Clone)]
+    struct Variant {
+        page: SitePage,
+        file: PathBuf,
+        locale: String,
+    }
+    #[derive(Default)]
+    struct Row {
+        title: String,
+        note: Option<String>,
+        variants: Vec<Variant>,
+    }
+
+    let mut rows = BTreeMap::<String, Row>::new();
+    for page in inventory.pages {
+        let file = root.join(&page.rel);
+        let logical = logical_key(ctx, root, &file, &locales);
+        let locale = path_locale(ctx, root, &file, &locales).unwrap_or_else(|| dflt.clone());
+        rows.entry(format!("site/{logical}"))
+            .or_default()
+            .variants
+            .push(Variant { page, file, locale });
+    }
+
+    let mut used = HashMap::<String, usize>::new();
+    let said: Vec<_> = rows
+        .values()
+        .map(|row| {
+            let own = row
+                .variants
+                .iter()
+                .find(|x| x.locale == dflt)
+                .or(row.variants.first());
+            let says = own
+                .map(|x| ctx.board_says(&x.file, &app))
+                .unwrap_or_default();
+            if let Some(t) = &says.0 {
+                *used.entry(t.to_lowercase()).or_default() += 1;
+            }
+            (says, own.map(|x| x.page.rel.clone()).unwrap_or_default())
+        })
+        .collect();
+    for (row, ((title, note), fallback)) in rows.values_mut().zip(said) {
+        row.note = note;
+        row.title = title
+            .filter(|t| used[&t.to_lowercase()] == 1)
+            .unwrap_or(fallback);
+    }
+
+    rows.iter()
+        .map(|(logical, row)| {
+            let fs = row
+                .variants
+                .iter()
+                .flat_map(|x| {
+                    [(390u32, 844u32), (1280u32, 800u32)]
+                        .into_iter()
+                        .map(|(w, _h)| {
+                            let shot = site_shot_path(out, &x.page.rel, w);
+                            let wide = w > 500;
+                            let (bw, bh) = if wide { (448, 280) } else { (179, 388) };
+                            let r = e(ctx.rel_media(out, &shot));
+                            let capture_ms = ctx.file_mtime_ms(&shot);
+                            let captured = capture_ms != 0
+                                && fs::metadata(&shot).map(|m| m.len() > 0).unwrap_or(false);
+                            let older = if captured
+                                && capture_is_older(x.page.input_ms, capture_ms, 0)
+                            {
+                                ctx.note_stale_mark(&shot);
+                                older_than_page_mark(CaptureAge {
+                                    board_ms: x.page.input_ms,
+                                    capture_ms,
+                                })
+                            } else {
+                                String::new()
+                            };
+                            let open = if captured {
+                                format!(" · <a href=\"{r}\" target=\"_blank\">open</a>")
+                            } else {
+                                String::new()
+                            };
+                            let name = e(&row.title);
+                            let key = format!("{}#{}", logical, w);
+                            let reason = if captured {
+                                String::new()
+                            } else {
+                                read_capture_error(&shot)
+                                    .unwrap_or_else(|| "not rendered yet: appbook thumbs".into())
+                            };
+                            fig(
+                                "lv",
+                                &x.locale,
+                                "live",
+                                &["live"],
+                                &key,
+                                format!("<div class=\"tn\" style=\"width:{bw}px;aspect-ratio:{bw}/{bh}\"><span class=\"nc\" aria-hidden=\"true\">{name}<br>{}</span><img src=\"{r}\" width=\"{w}\" loading=\"lazy\" alt=\"{name}\" onerror=\"this.remove()\"><a href=\"{r}\" target=\"_blank\" aria-label=\"Open {name}\"></a></div><figcaption>{w} px{open}{older}</figcaption>", e(&reason)),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .join("");
+            let note = row
+                .note
+                .as_ref()
+                .map(|n| format!("<p>{}</p>", e(n)))
+                .unwrap_or_default();
+            format!(
+                "<div class=\"row prow\"><h3>{}</h3>{note}<div class=\"fs\">{fs}</div></div>",
+                e(&row.title)
+            )
+        })
+        .join("")
+}
+
 fn landing_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, landing: &Mapping) -> String {
     let locales = string_list(get(s, "market.locales"));
     let dflt = first_locale(s);
-    let mut files = ctx.scan_files(dir, landing.get(yaml_key("shots")), true);
-    if files.is_empty() && landing.get(yaml_key("url")).is_some() {
-        files = (*ctx.tree(&out.join("shots").join("landing"), true)).clone();
-    }
+    let manual_files = ctx.scan_files(dir, landing.get(yaml_key("shots")), true);
+    let generated_urls = manual_files.is_empty() && landing.get(yaml_key("url")).is_some();
+    let files = if generated_urls {
+        (*ctx.tree(&out.join("shots").join("landing"), true)).clone()
+    } else {
+        manual_files
+    };
     #[derive(Default)]
     struct Group {
         title: String,
+        live: bool,
         files: Vec<(PathBuf, u32, String)>,
     }
     let mut groups = BTreeMap::<String, Group>::new();
@@ -5295,6 +5657,7 @@ fn landing_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, landing: &Ma
         };
         let g = groups.entry(logical).or_insert_with(|| Group {
             title,
+            live: generated_urls && landing.get(yaml_key("site")).is_some(),
             files: vec![],
         });
         g.files.push((f, w, locale));
@@ -5321,9 +5684,18 @@ fn landing_part(ctx: &BuildCache, s: &Spec, dir: &Path, out: &Path, landing: &Ma
                     )
                 })
                 .join("");
-            format!("<div class=\"row prow\"><h3>{}</h3><div class=\"fs\">{fs}</div></div>", e(&g.title))
+            let live = if g.live {
+                " <span class=\"tag\">Live</span>"
+            } else {
+                ""
+            };
+            format!("<div class=\"row prow\"><h3>{}{live}</h3><div class=\"fs\">{fs}</div></div>", e(&g.title))
         })
         .join("");
+    let page_rows = format!(
+        "{page_rows}{}",
+        landing_site_rows(ctx, s, dir, out, landing)
+    );
     let assets = ctx
         .scan_files(dir, landing.get(yaml_key("assets")), true)
         .iter()
@@ -6264,15 +6636,21 @@ const DESIGN_SCRIPT: &str = r##"
   };
   // many sections open at once, many pictures load at once: one run per frame
   let frame = 0;
-  const soon = () => { frame ||= requestAnimationFrame(() => { frame = 0; level(); }); };
+  const soon = () => { frame ||= requestAnimationFrame(() => { frame = 0; level(); keepTo(); }); };
   addEventListener("resize", soon);
   document.addEventListener("toggle", soon, true);
   let keepTarget = null;
+  let readerMoveAt = 0, selfScrollAt = 0;
+  const markSelfScroll = () => { selfScrollAt = performance.now(); };
+  const selfScrolling = () => selfScrollAt > readerMoveAt && performance.now() - selfScrollAt < 250;
   const keepOn = t => { keepTarget = t; };
   const keepTo = () => {
-    if (keepTarget?.checkVisibility()) keepTarget.scrollIntoView({ block: "start" });
+    if (keepTarget?.checkVisibility()) {
+      markSelfScroll();
+      keepTarget.scrollIntoView({ block: "start" });
+    }
   };
-  for (const n of ["wheel", "touchstart", "keydown", "mousedown"]) addEventListener(n, () => { keepTarget = null; }, { passive: true, capture: true });
+  for (const n of ["wheel", "touchstart", "keydown", "mousedown"]) addEventListener(n, () => { keepTarget = null; readerMoveAt = performance.now(); }, { passive: true, capture: true });
   document.addEventListener("load", () => { soon(); keepTo(); }, true);
   document.fonts?.ready.then(() => { soon(); keepTo(); });
   const hashParams = () => new URLSearchParams(location.hash.includes("=") ? location.hash.slice(1) : "");
@@ -6291,6 +6669,16 @@ const DESIGN_SCRIPT: &str = r##"
       history.replaceState(history.state, "", next);
     }
   };
+  let scrollWrite = 0;
+  addEventListener("scroll", () => {
+    if (selfScrolling()) return;
+    clearTimeout(scrollWrite);
+    const href = location.href;
+    scrollWrite = setTimeout(() => {
+      if (location.href !== href || selfScrolling()) return;
+      history.replaceState({ ...(history.state || {}), y: scrollY }, "");
+    }, 150);
+  }, { passive: true });
   const targets = raw => {
     const byId = raw && document.getElementById(raw);
     if (byId) return [byId];
@@ -6336,6 +6724,7 @@ const DESIGN_SCRIPT: &str = r##"
     for (const t of xs) openDetails(t);
     level();
     const target = shown(xs) || xs[0];
+    markSelfScroll();
     target.scrollIntoView({ block: "start" });
     flash(target);
     if (keep) keepOn(target);
@@ -6360,7 +6749,7 @@ const DESIGN_SCRIPT: &str = r##"
     apply();
     const y = typeof history.state?.y === "number" ? history.state.y : null;
     if (target && y == null && jump(target, true)) writeHash(target, false);
-    else if (y != null) scrollTo(0, y);
+    else if (y != null) { markSelfScroll(); scrollTo(0, y); }
   };
   document.querySelector(".fb").addEventListener("change", () => {
     apply();
@@ -6379,7 +6768,7 @@ input[type=radio]{position:absolute;opacity:0}.fb{position:sticky;top:0;z-index:
 .fb .f{display:flex;flex-wrap:wrap;gap:6px;align-items:center}.fb .f>span{width:100px;font-size:12px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}.fb label{padding:6px 14px;border-radius:10px;font-weight:600;font-size:13px;color:var(--muted);cursor:pointer;border:1px solid var(--hair)}.fb label:has(:checked){background:var(--ink);color:var(--bg);border-color:var(--ink)}.fb label:has(:focus-visible){outline:2px solid var(--accent)}
 .pane{display:none}body:has([name=part][value=landing]:checked) .pl,body:has([name=part][value=mobile]:checked) .pm,body:has([name=part][value=web]:checked) .pw,body:has([name=part][value=desktop]:checked) .pd,body:has([name=part][value=store]:checked) .pa,body:has([name=part][value=reference]:checked) .pr{display:block}.wrap [hidden]{display:none!important}h2.g,h3.rs,h4.sub,.row,[data-key]{scroll-margin-top:160px}
 .nav{display:flex;flex-wrap:wrap;gap:6px 16px;margin:14px 0 4px;font-size:13px;font-weight:600}.nav a{color:var(--accent);text-decoration:none}h2.g{font-size:22px;margin:40px 0 4px;padding-top:8px;border-top:1px solid var(--hair)}.grp{display:flex;flex-wrap:wrap;gap:28px 24px;align-items:flex-start;margin-top:16px}.grp .row{margin:0;max-width:100%}.row{margin-top:22px}.row h3{font-size:14px;margin:0;line-height:1.3}.row p{margin:4px 0 0;color:var(--muted);font-size:12px;line-height:1.4;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}.grp .row>:is(h3,p){width:0;min-width:100%}
-.fs{display:flex;gap:16px;flex-wrap:wrap;margin-top:12px;align-items:flex-start}figure{margin:0;position:relative}[data-k]{position:relative}.fl{display:none;unicode-bidi:isolate;position:absolute;z-index:4;top:5px;left:5px;padding:2px 6px;border-radius:6px;background:var(--ink);color:var(--bg);font:700 10px/1.2 system-ui,sans-serif;letter-spacing:.04em}.en-fallback>.fl{display:block}.old{display:inline-block;margin-left:6px;padding:1px 5px;border:1px solid var(--hair);border-radius:5px;background:var(--surface);color:var(--muted);font-size:9px;font-weight:700;line-height:1.3;vertical-align:1px}
+.fs{display:flex;gap:16px;flex-wrap:wrap;margin-top:12px;align-items:flex-start}figure{margin:0;position:relative}[data-k]{position:relative}.fl{display:none;unicode-bidi:isolate;position:absolute;z-index:4;top:5px;left:5px;padding:2px 6px;border-radius:6px;background:var(--ink);color:var(--bg);font:700 10px/1.2 system-ui,sans-serif;letter-spacing:.04em}.en-fallback>.fl{display:block}.old,h3 .tag{display:inline-block;margin-left:6px;padding:1px 5px;border:1px solid var(--hair);border-radius:5px;background:var(--surface);color:var(--muted);font-size:9px;font-weight:700;line-height:1.3;vertical-align:1px}
 .b .tn{position:relative;width:calc(390px*var(--s));height:calc(844px*var(--s));overflow:hidden;border-radius:14px;border:1px solid var(--hair);background:#fff}.tn img{display:block;max-width:none;position:relative}.tn:has(> img) .nc{visibility:hidden}.tn .nc{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:10px;font-size:12px;color:var(--muted);background:var(--surface)}.b .tn img{transform:scale(var(--s));transform-origin:0 0}.b .tn a{position:absolute;inset:0}.tn a.cap{position:absolute;inset:0;z-index:1;background:#fff}.tn a.cap img{width:100%;height:100%;object-fit:cover;object-position:top;transform:none;margin:0;left:0}.tn a.cap.fit img{object-fit:contain;background:var(--surface)}figure.c:not(:has(a.cap)) figcaption b::after{content:" · board"}.b .tn:hover{outline:2px solid var(--accent)}
 .tl{margin-top:4px;font-size:11px;line-height:1.4;color:var(--muted);max-width:min(448px,42vw)}.b .tl{max-width:calc(390px*var(--s))}h3.rs{font-size:17px;margin:26px 0 0}h4.sub,.row h4{font-size:13px;margin:16px 0 0;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}.pr .s.n .sh{width:150px;max-height:325px}.pr .s.w .sh{width:340px;max-height:260px}.pr .s.w figcaption{max-width:340px}.lv .tn{position:relative;overflow:hidden;border-radius:12px;border:1px solid var(--hair);background:#fff}.lv,.lv .tn{max-width:100%}.lv .tn img[width]{width:100%;height:auto}.lv .tn a{position:absolute;inset:0}.lv figcaption a{color:var(--accent)}figcaption{margin-top:6px;font-size:12px;color:var(--muted);max-width:calc(390px*var(--s))}.xref{margin:4px 0 0;color:var(--muted);font-size:12px;line-height:1.4;overflow-wrap:anywhere}.row>p.xref{display:block;-webkit-line-clamp:unset;overflow:visible}.xref a{color:var(--accent);text-decoration:none}
 .s .sh{border-radius:12px;border:1px solid var(--hair);overflow:hidden;background:#fff}.s.n .sh{width:200px;max-height:440px;overflow-y:auto}.s.w .sh{width:min(560px,100%);max-height:380px;overflow-y:auto}.s img{display:block;width:100%}.s figcaption{max-width:min(560px,100%)}.s.n figcaption{max-width:200px}.s .xref{max-width:min(560px,100%)}.s.n .xref{max-width:200px}.s span{color:var(--muted)}
@@ -6491,6 +6880,7 @@ fn design_book_with_cache(s: &Spec, dir: &Path, ctx: &BuildCache) -> String {
         .map(|x| {
             x.get(yaml_key("url")).is_some()
                 || x.get(yaml_key("shots")).is_some()
+                || x.get(yaml_key("site")).is_some()
                 || x.get(yaml_key("assets")).is_some()
         })
         .unwrap_or(false);
@@ -6799,9 +7189,9 @@ pub struct BuildReport {
 
 pub fn older_than_board_line(count: usize) -> String {
     if count == 1 {
-        "1 picture older than its board".into()
+        "1 picture older than its source".into()
     } else {
-        format!("{count} pictures older than their board")
+        format!("{count} pictures older than their source")
     }
 }
 
@@ -7537,6 +7927,300 @@ parts:
         assert_eq!(d.matches("data-key=\"landing/it-works#1280\"").count(), 1);
         assert_eq!(d.matches("data-key=\"landing/home#1280\"").count(), 2);
         assert_eq!(d.matches("data-l=\"it\" data-k=\"live\"").count(), 1);
+    }
+
+    #[test]
+    fn landing_site_pages_use_titles_languages_and_both_widths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(
+            &root.join("site/index.html"),
+            "<!doctype html><title>Home sweet | Demo</title><meta name=\"description\" content=\"The front door.\"><p>home</p>",
+        );
+        write(
+            &root.join("site/pricing/index.html"),
+            "<!doctype html><title>Pricing | Demo</title><meta name=\"description\" content=\"What it costs.\"><p>pricing</p>",
+        );
+        write(
+            &root.join("site/de/pricing/index.html"),
+            "<!doctype html><title>Preise | Demo</title><p>preise</p>",
+        );
+        write(&root.join("site/plain/index.html"), "<p>plain</p>");
+        write(&root.join("site/assets/site.css"), "body{}");
+        for rel in [
+            "index.html",
+            "pricing/index.html",
+            "de/pricing/index.html",
+            "plain/index.html",
+        ] {
+            for w in [390, 1280] {
+                write(&site_shot_path(&root.join("book"), rel, w), "jpg");
+            }
+        }
+        let spec: Spec = serde_norway::from_str(
+            "app:\n  name: Demo\nmarket:\n  locales: [en, de]\nparts:\n  landing:\n    site: site\n",
+        )
+        .unwrap();
+        let d = design_book_with_cache(&spec, root, &BuildCache::new());
+        assert!(
+            d.contains("<h3>Home sweet</h3><p>The front door.</p>"),
+            "home title/note missing"
+        );
+        assert!(
+            d.contains("<h3>Pricing</h3><p>What it costs.</p>"),
+            "pricing title/note missing"
+        );
+        assert!(
+            d.contains("<h3>plain/index.html</h3>"),
+            "path fallback missing"
+        );
+        assert_eq!(d.matches("data-key=\"site/pricing/index#390\"").count(), 2);
+        assert_eq!(d.matches("data-key=\"site/pricing/index#1280\"").count(), 2);
+        assert!(d.contains(
+            "data-l=\"de\" data-k=\"live\" data-kinds=\"live\" data-key=\"site/pricing/index#390\""
+        ));
+        assert!(d.contains("src=\"./shots/site/pricing-390.jpg\""));
+        assert!(d.contains("src=\"./shots/site/de/pricing-1280.jpg\""));
+        assert!(d.contains("src=\"./shots/site/index.html-390.jpg\""));
+    }
+
+    #[test]
+    fn landing_site_captures_say_when_they_are_missing_or_old() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(
+            &root.join("site/index.html"),
+            "<title>Home</title><p>home</p>",
+        );
+        write(&root.join("site/assets/site.css"), "body{}");
+        write(
+            &site_shot_path(&root.join("book"), "index.html", 390),
+            "jpg",
+        );
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(root.join("site/assets/site.css"))
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        let spec: Spec = serde_norway::from_str(
+            "market:\n  locales: [en]\nparts:\n  landing:\n    site: site\n",
+        )
+        .unwrap();
+        let d = design_book_with_cache(&spec, root, &BuildCache::new());
+        assert!(d.contains("Older than its page"), "stale mark missing");
+        assert!(d.contains("Page files:"), "stale mark times missing");
+        assert!(
+            d.contains("data-key=\"site/index#1280\""),
+            "the missing 1280 px capture has no figure"
+        );
+    }
+
+    #[test]
+    fn without_app_name_strips_the_name_at_start_and_end_but_not_inside_a_word() {
+        assert_eq!(
+            without_app_name("Mealmark — Pricing", "Mealmark"),
+            Some("Pricing".to_string())
+        );
+        assert_eq!(
+            without_app_name("Pricing — Mealmark", "Mealmark"),
+            Some("Pricing".to_string())
+        );
+        assert_eq!(
+            without_app_name("Mealmark | Pricing", "Mealmark"),
+            Some("Pricing".to_string())
+        );
+        assert_eq!(
+            without_app_name("Mealmark: Pricing", "Mealmark"),
+            Some("Pricing".to_string())
+        );
+        assert_eq!(
+            without_app_name("Pricing: Mealmark", "Mealmark"),
+            Some("Pricing".to_string())
+        );
+        assert_eq!(without_app_name("Mealmark", "Mealmark"), None);
+        assert_eq!(
+            without_app_name("Mealmarker Pro", "Mealmark"),
+            Some("Mealmarker Pro".to_string())
+        );
+        assert_eq!(
+            without_app_name("Mealmark-Pro", "Mealmark"),
+            Some("Mealmark-Pro".to_string())
+        );
+        assert_eq!(
+            without_app_name("Pricing", "Mealmark"),
+            Some("Pricing".to_string())
+        );
+    }
+
+    fn write_mtime(path: &std::path::Path, body: &str, ms: std::time::SystemTime) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(ms)
+            .unwrap();
+    }
+
+    #[test]
+    fn site_inventory_skips_the_book_output_node_modules_and_dot_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let new = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        // the site root is the yaml folder itself, so the book output sits inside it
+        write_mtime(&root.join("index.html"), "home", old);
+        write_mtime(&root.join("style.css"), "body{}", old);
+        write_mtime(&root.join("book/shots/x.jpg"), "jpg", new);
+        write_mtime(&root.join("book/design.html"), "<p>book</p>", new);
+        write_mtime(&root.join("node_modules/dep/index.js"), "js", new);
+        write_mtime(&root.join(".git/objects/pack"), "pack", new);
+        write_mtime(&root.join(".hidden/page.html"), "hidden", new);
+        let landing: serde_norway::Value = serde_norway::from_str("site: .\n").unwrap();
+        let inventory = site_landing_inventory(landing.as_mapping().unwrap(), root);
+        assert!(inventory.problems.is_empty(), "{:?}", inventory.problems);
+        let page = inventory
+            .pages
+            .iter()
+            .find(|x| x.rel == "index.html")
+            .expect("index.html missing");
+        let html_ms = file_mtime_ms(&root.join("index.html"));
+        assert_eq!(
+            page.input_ms,
+            html_ms.max(file_mtime_ms(&root.join("style.css"))),
+            "book/, node_modules and dot-folders fed the input time"
+        );
+        assert!(
+            !inventory
+                .pages
+                .iter()
+                .any(|x| x.rel.contains("design.html")),
+            "the book output became a site page: {:?}",
+            inventory.pages.iter().map(|x| &x.rel).collect::<Vec<_>>()
+        );
+        assert!(!inventory.pages.iter().any(|x| x.rel.starts_with(".hidden")));
+        assert!(!inventory
+            .pages
+            .iter()
+            .any(|x| x.rel.starts_with("node_modules")));
+    }
+
+    #[test]
+    fn site_inventory_names_each_pages_entry_without_a_match() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("site");
+        fs::create_dir_all(root.join("blog")).unwrap();
+        fs::write(root.join("index.html"), "home").unwrap();
+        fs::write(root.join("blog/post.html"), "post").unwrap();
+        let landing: serde_norway::Value = serde_norway::from_str(
+            "site: site
+pages:
+  - blog/post.html
+  - prcing/*.html
+  - 'index.html'
+",
+        )
+        .unwrap();
+        let inventory = site_landing_inventory(landing.as_mapping().unwrap(), tmp.path());
+        assert!(
+            inventory
+                .problems
+                .iter()
+                .any(|x| x == "parts.landing.pages: no match: prcing/*.html"),
+            "{:?}",
+            inventory.problems
+        );
+        assert_eq!(
+            inventory
+                .problems
+                .iter()
+                .filter(|x| x.contains("no match"))
+                .count(),
+            1,
+            "{:?}",
+            inventory.problems
+        );
+        assert!(
+            inventory.pages.iter().any(|x| x.rel == "blog/post.html"),
+            "matching pages are still captured: {:?}",
+            inventory.problems
+        );
+        let bad: serde_norway::Value = serde_norway::from_str(
+            "site: site
+pages:
+  - blog/post.html
+  - '[unclosed'
+",
+        )
+        .unwrap();
+        let inventory = site_landing_inventory(bad.as_mapping().unwrap(), tmp.path());
+        assert!(
+            inventory
+                .problems
+                .iter()
+                .any(|x| x == "parts.landing.pages: invalid pattern: [unclosed"),
+            "{:?}",
+            inventory.problems
+        );
+        assert!(inventory.pages.iter().any(|x| x.rel == "blog/post.html"));
+    }
+
+    #[test]
+    fn landing_site_and_url_are_both_shown_and_the_public_page_is_live() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(
+            &root.join("site/index.html"),
+            "<!doctype html><title>Built page | Demo</title><p>built</p>",
+        );
+        write(
+            &site_shot_path(&root.join("book"), "index.html", 390),
+            "jpg",
+        );
+        write(&root.join("book/shots/landing/pricing-390.jpg"), "jpg");
+        write(&root.join("book/shots/landing/pricing-1280.jpg"), "jpg");
+        let spec: Spec = serde_norway::from_str(
+            "app:\n  name: Demo\nmarket:\n  locales: [en]\nparts:\n  landing:\n    url: https://example.com/pricing\n    site: site\n",
+        )
+        .unwrap();
+        let d = design_book_with_cache(&spec, root, &BuildCache::new());
+        assert!(d.contains("<h3>Built page</h3>"), "site row missing");
+        assert!(
+            d.contains("<h3>pricing <span class=\"tag\">Live</span></h3>"),
+            "live row missing: {d}"
+        );
+        assert!(d.contains("src=\"./shots/site/index.html-390.jpg\""));
+        assert!(d.contains("src=\"./shots/landing/pricing-390.jpg\""));
+    }
+
+    #[test]
+    fn a_missing_site_capture_shows_the_reason_thumbs_left() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(
+            &root.join("site/index.html"),
+            "<!doctype html><title>Built page | Demo</title><p>built</p>",
+        );
+        for w in [390, 1280] {
+            let shot = site_shot_path(&root.join("book"), "index.html", w);
+            write(&capture_error_path(&shot), "page did not finish in 20s");
+        }
+        let spec: Spec = serde_norway::from_str(
+            "app:\n  name: Demo\nmarket:\n  locales: [en]\nparts:\n  landing:\n    site: site\n",
+        )
+        .unwrap();
+        let d = design_book_with_cache(&spec, root, &BuildCache::new());
+        assert!(
+            d.contains("page did not finish in 20s"),
+            "the tile does not say why: {d}"
+        );
+        assert!(
+            !d.contains("not rendered yet: appbook thumbs"),
+            "the stale hint stays when a reason exists"
+        );
     }
 
     #[test]

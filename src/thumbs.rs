@@ -1,6 +1,6 @@
 use crate::books::{
     board_source_files, boards, book_dir, capture_error_path, capture_is_older, desktop_images,
-    file_mtime_ms, Board,
+    file_mtime_ms, site_landing_inventory, site_shot_path, Board, SiteInventory,
 };
 use crate::detect::HttpGet;
 use crate::spec::{get, http_url, slug, string_list, Spec};
@@ -8,12 +8,13 @@ use base64::Engine;
 use serde_json::json;
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tungstenite::{client, Message, WebSocket};
 
@@ -1577,6 +1578,225 @@ fn capture_board(browser: &mut CdpBrowser, b: &Board, out: &Path) -> Result<(), 
     result
 }
 
+fn percent_decode_path(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hex = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                }
+            };
+            out.push(hex(bytes[i + 1])? * 16 + hex(bytes[i + 2])?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn url_path_encode(raw: &str) -> String {
+    let mut out = String::new();
+    for b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'.' | b'_' | b'~') {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn canonical_inside(root: &Path, path: &Path) -> Option<PathBuf> {
+    let root = fs::canonicalize(root).ok()?;
+    let path = fs::canonicalize(path).ok()?;
+    path.starts_with(root).then_some(path)
+}
+
+fn resolve_site_file(root: &Path, request_path: &str) -> Option<PathBuf> {
+    let raw = request_path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(request_path);
+    let decoded = percent_decode_path(raw)?;
+    if decoded.contains('\\') || decoded.contains('\0') {
+        return None;
+    }
+    let mut candidate = root.to_path_buf();
+    for part in decoded.trim_start_matches('/').split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return None;
+        }
+        candidate.push(part);
+    }
+    if candidate.is_dir() {
+        let index = candidate.join("index.html");
+        if let Some(file) = canonical_inside(root, &index).filter(|x| x.is_file()) {
+            return Some(file);
+        }
+    }
+    if candidate.is_file() {
+        return canonical_inside(root, &candidate).filter(|x| x.is_file());
+    }
+    let mut appended = candidate.as_os_str().to_os_string();
+    appended.push(".html");
+    let html = PathBuf::from(appended);
+    if html.is_file() {
+        return canonical_inside(root, &html).filter(|x| x.is_file());
+    }
+    None
+}
+
+fn site_content_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|x| x.to_str())
+        .map(|x| x.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("js" | "mjs") => "text/javascript; charset=utf-8",
+        Some("json" | "map") => "application/json",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("ico") => "image/x-icon",
+        Some("woff") => "font/woff",
+        Some("woff2") => "font/woff2",
+        Some("txt") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+fn serve_site_connection(mut stream: TcpStream, root: &Path) {
+    if stream.set_nonblocking(false).is_err() {
+        return;
+    }
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => return,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|x| x == b"\r\n\r\n") {
+                    break;
+                }
+                if buf.len() > 65536 {
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+    let head = String::from_utf8_lossy(&buf);
+    let Some(line) = head.lines().next() else {
+        return;
+    };
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("/");
+    if !matches!(method, "GET" | "HEAD") {
+        let body = b"method not allowed";
+        let _ = stream.write_all(
+            format!(
+                "HTTP/1.1 405 Method Not Allowed\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        );
+        if method != "HEAD" {
+            let _ = stream.write_all(body);
+        }
+        return;
+    }
+    let resolved = resolve_site_file(root, path);
+    let (status, content_type, body) =
+        match resolved.and_then(|file| fs::read(&file).ok().map(|body| (file, body))) {
+            Some((file, body)) => (200u16, site_content_type(&file), body),
+            None => (404u16, "text/plain; charset=utf-8", b"not found".to_vec()),
+        };
+    let reason = if status == 200 { "OK" } else { "Not Found" };
+    let _ = stream.write_all(
+        format!(
+            "HTTP/1.1 {status} {reason}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        )
+        .as_bytes(),
+    );
+    if method == "GET" {
+        let _ = stream.write_all(&body);
+    }
+}
+
+struct SiteServer {
+    addr: std::net::SocketAddr,
+    shutdown: std::sync::Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl SiteServer {
+    fn start(root: &Path) -> Result<Self, String> {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let root = root.to_path_buf();
+        let shutdown = std::sync::Arc::new(AtomicBool::new(false));
+        let stop = shutdown.clone();
+        let thread = std::thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let root = root.clone();
+                        std::thread::spawn(move || serve_site_connection(stream, &root));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+        Ok(Self {
+            addr,
+            shutdown,
+            thread: Some(thread),
+        })
+    }
+
+    fn page_url(&self, rel: &str) -> String {
+        format!("http://{}/{}", self.addr, url_path_encode(rel))
+    }
+}
+
+impl Drop for SiteServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct LandingCapture {
     pub w: u32,
@@ -1585,6 +1805,8 @@ pub struct LandingCapture {
     pub page: String,
     pub shot: PathBuf,
     pub competitor: Option<String>,
+    pub site_rel: Option<String>,
+    pub strict_input_ms: Option<u128>,
 }
 
 pub fn landing_page_name(raw: &str) -> String {
@@ -1601,6 +1823,8 @@ fn captures_for(url: &str, _out: &Path, base: PathBuf) -> Vec<LandingCapture> {
             page: landing_page_name(url),
             shot: base.join(format!("{}-{w}.jpg", landing_page_name(url))),
             competitor: None,
+            site_rel: None,
+            strict_input_ms: None,
         })
         .collect()
 }
@@ -1615,6 +1839,25 @@ pub fn landing_captures(landing: &serde_norway::Mapping, out: &Path) -> Vec<Land
     urls.into_iter()
         .flat_map(|u| captures_for(&u, out, out.join("shots").join("landing")))
         .collect()
+}
+
+fn site_captures(inventory: &SiteInventory, out: &Path) -> Vec<LandingCapture> {
+    let mut captures = Vec::new();
+    for page in &inventory.pages {
+        for (w, h) in [(390, 844), (1280, 800)] {
+            captures.push(LandingCapture {
+                w,
+                h,
+                url: String::new(),
+                page: page.rel.clone(),
+                shot: site_shot_path(out, &page.rel, w),
+                competitor: None,
+                site_rel: Some(page.rel.clone()),
+                strict_input_ms: Some(page.input_ms),
+            });
+        }
+    }
+    captures
 }
 
 pub fn reference_captures(s: &Spec, out: &Path) -> Vec<LandingCapture> {
@@ -1805,18 +2048,28 @@ fn thumbs_inner(
     let out = book_dir(dir);
     let all = boards(s, dir);
     let todo: Vec<_> = all.iter().filter(|b| stale(b, &out)).cloned().collect();
+    let mut site_inventory = SiteInventory::default();
     let wanted = {
         let mut v = vec![];
         if let Some(serde_norway::Value::Mapping(landing)) = get(s, "parts.landing") {
+            site_inventory = site_landing_inventory(landing, dir);
             v.extend(landing_captures(landing, &out));
+            v.extend(site_captures(&site_inventory, &out));
         }
         v.extend(reference_captures(s, &out));
         v
     };
     let stamp = out.join("shots").join("landing").join(".fullpage-v2");
-    let pages: Vec<_> = wanted
+    let mut pages: Vec<_> = wanted
         .iter()
-        .filter(|x| !stamp.exists() || !nonempty_file(&x.shot))
+        .filter(|x| {
+            if let Some(input_ms) = x.strict_input_ms {
+                let shot_ms = file_mtime_ms(&x.shot);
+                shot_ms == 0 || !nonempty_file(&x.shot) || capture_is_older(input_ms, shot_ms, 0)
+            } else {
+                !stamp.exists() || !nonempty_file(&x.shot)
+            }
+        })
         .cloned()
         .collect();
     let downloads: Vec<_> = desktop_images(s, dir, Some(&out))
@@ -1835,7 +2088,7 @@ fn thumbs_inner(
             if downloads.len() == 1 { "" } else { "s" }
         ));
     }
-    let mut failed = Vec::<String>::new();
+    let mut failed = site_inventory.problems.clone();
     for x in downloads {
         let remote = x.remote.clone().unwrap_or_default();
         match http.get(&remote) {
@@ -1858,6 +2111,31 @@ fn thumbs_inner(
     if todo.is_empty() && pages.is_empty() {
         return failed;
     }
+    let _site_server = if pages.iter().any(|x| x.site_rel.is_some()) {
+        match site_inventory.root.as_deref().map(SiteServer::start) {
+            Some(Ok(server)) => {
+                for x in &mut pages {
+                    if let Some(rel) = &x.site_rel {
+                        x.url = server.page_url(rel);
+                    }
+                }
+                Some(server)
+            }
+            Some(Err(e)) => {
+                failed.push(format!(
+                    "parts.landing.site: loopback server did not start: {e}"
+                ));
+                pages.retain(|x| x.site_rel.is_none());
+                None
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    if todo.is_empty() && pages.is_empty() {
+        return failed;
+    }
     let _signal_mask = match browser_signals::SignalMask::enter() {
         Ok(mask) => mask,
         Err(e) => {
@@ -1872,7 +2150,7 @@ fn thumbs_inner(
             return failed;
         }
     };
-    let mut landing_failed = Vec::<String>::new();
+    let mut landing_stamp_failed = false;
     let mut reference_logged = std::collections::HashSet::new();
     for x in &pages {
         let mut errs = Vec::new();
@@ -1898,13 +2176,18 @@ fn thumbs_inner(
                 let _ = fs::create_dir_all(parent);
             }
             let _ = fs::write(&err_path, short_capture_reason(&errs));
+            let target = x
+                .site_rel
+                .as_ref()
+                .map(|rel| format!("parts.landing.site/{rel}"))
+                .unwrap_or_else(|| x.url.clone());
             let line = format!(
                 "{}{} ({}px): {}",
                 x.competitor
                     .as_ref()
                     .map(|c| format!("{c}: "))
                     .unwrap_or_default(),
-                x.url,
+                target,
                 x.w,
                 dedup_errors(errs).join(", then ")
             );
@@ -1913,8 +2196,8 @@ fn thumbs_inner(
                     log(&line);
                 }
             } else {
-                if !landing_failed.iter().any(|x| x == &line) {
-                    landing_failed.push(line.clone());
+                if x.strict_input_ms.is_none() {
+                    landing_stamp_failed = true;
                 }
                 if !failed.iter().any(|x| x == &line) {
                     failed.push(line);
@@ -1924,7 +2207,7 @@ fn thumbs_inner(
             let _ = fs::remove_file(capture_error_path(&x.shot));
         }
     }
-    if !wanted.is_empty() && landing_failed.is_empty() {
+    if !wanted.is_empty() && !landing_stamp_failed {
         park_if_browser_shutdown();
         if let Some(parent) = stamp.parent() {
             let _ = fs::create_dir_all(parent);
@@ -2012,6 +2295,379 @@ mod tests {
                 ws: test_ws(),
             },
         }
+    }
+
+    #[test]
+    fn site_resolution_serves_index_extensionless_and_refuses_escape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("site");
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::write(root.join("index.html"), "home").unwrap();
+        fs::write(root.join("pricing.html"), "pricing").unwrap();
+        fs::write(root.join("docs/index.html"), "docs").unwrap();
+        assert_eq!(
+            resolve_site_file(&root, "/").unwrap(),
+            fs::canonicalize(root.join("index.html")).unwrap()
+        );
+        assert_eq!(
+            resolve_site_file(&root, "/pricing").unwrap(),
+            fs::canonicalize(root.join("pricing.html")).unwrap()
+        );
+        assert_eq!(
+            resolve_site_file(&root, "/pricing.html").unwrap(),
+            fs::canonicalize(root.join("pricing.html")).unwrap()
+        );
+        assert_eq!(
+            resolve_site_file(&root, "/docs/").unwrap(),
+            fs::canonicalize(root.join("docs/index.html")).unwrap()
+        );
+        assert!(resolve_site_file(&root, "/../index.html").is_none());
+        assert!(resolve_site_file(&root, "/%2e%2e/index.html").is_none());
+        assert!(resolve_site_file(&root, "/%2E%2E/index.html").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn site_resolution_refuses_a_symlink_outside_the_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("site");
+        let outside = tmp.path().join("outside.html");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&outside, "outside").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("linked.html")).unwrap();
+        assert!(resolve_site_file(&root, "/linked.html").is_none());
+    }
+
+    #[test]
+    fn site_inventory_defaults_to_html_pages_and_nested_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("site");
+        fs::create_dir_all(root.join("pricing")).unwrap();
+        fs::write(root.join("index.html"), "home").unwrap();
+        fs::write(root.join("pricing/index.html"), "pricing").unwrap();
+        fs::write(root.join("pricing/table.html"), "table").unwrap();
+        fs::write(root.join("asset.css"), "css").unwrap();
+        let landing: serde_norway::Value = serde_norway::from_str("site: site\n").unwrap();
+        let inventory = site_landing_inventory(landing.as_mapping().unwrap(), tmp.path());
+        assert!(inventory.problems.is_empty(), "{:?}", inventory.problems);
+        assert_eq!(
+            inventory
+                .pages
+                .iter()
+                .map(|x| x.rel.as_str())
+                .collect::<Vec<_>>(),
+            vec!["index.html", "pricing/index.html", "pricing/table.html"]
+        );
+        let captures = site_captures(&inventory, &tmp.path().join("book"));
+        assert!(captures
+            .iter()
+            .any(|x| x.shot.ends_with("shots/site/index.html-390.jpg")));
+        assert!(captures
+            .iter()
+            .any(|x| x.shot.ends_with("shots/site/pricing-1280.jpg")));
+        assert!(captures
+            .iter()
+            .any(|x| x.shot.ends_with("shots/site/pricing/table.html-390.jpg")));
+    }
+
+    #[test]
+    fn site_pages_with_index_names_have_distinct_shots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("site");
+        fs::create_dir_all(root.join("home")).unwrap();
+        fs::write(root.join("index.html"), "root").unwrap();
+        fs::write(root.join("home/index.html"), "folder").unwrap();
+        fs::write(root.join("home.html"), "file").unwrap();
+        let landing: serde_norway::Value = serde_norway::from_str("site: site\n").unwrap();
+        let inventory = site_landing_inventory(landing.as_mapping().unwrap(), tmp.path());
+        let captures = site_captures(&inventory, &tmp.path().join("book"));
+        for w in [390, 1280] {
+            let mut shots = captures
+                .iter()
+                .filter(|x| x.w == w)
+                .map(|x| x.shot.clone())
+                .collect::<Vec<_>>();
+            shots.sort();
+            shots.dedup();
+            assert_eq!(shots.len(), 3, "width {w}: {shots:?}");
+            for stem in ["index.html", "home", "home.html"] {
+                assert!(
+                    shots
+                        .iter()
+                        .any(|x| x.ends_with(format!("shots/site/{stem}-{w}.jpg"))),
+                    "missing {stem}-{w}.jpg in {shots:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn site_inventory_escapes_glob_characters_in_the_folder_name() {
+        for folder in ["[client] site", "a*b"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join(folder);
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join("index.html"), "home").unwrap();
+            let landing: serde_norway::Value =
+                serde_norway::from_str(&format!("site: '{folder}'\n")).unwrap();
+            let inventory = site_landing_inventory(landing.as_mapping().unwrap(), tmp.path());
+            assert!(
+                inventory.problems.is_empty(),
+                "{folder}: {:?}",
+                inventory.problems
+            );
+            assert_eq!(
+                inventory
+                    .pages
+                    .iter()
+                    .map(|x| x.rel.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["index.html"],
+                "{folder}"
+            );
+        }
+    }
+
+    #[test]
+    fn site_inventory_honors_pages_globs_and_deduplicates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("site");
+        fs::create_dir_all(root.join("pricing")).unwrap();
+        fs::write(root.join("index.html"), "home").unwrap();
+        fs::write(root.join("pricing/index.html"), "pricing").unwrap();
+        fs::write(root.join("pricing/table.html"), "table").unwrap();
+        let landing: serde_norway::Value = serde_norway::from_str(
+            "site: site\npages:\n  - pricing/*.html\n  - pricing/index.html\n",
+        )
+        .unwrap();
+        let inventory = site_landing_inventory(landing.as_mapping().unwrap(), tmp.path());
+        assert!(inventory.problems.is_empty(), "{:?}", inventory.problems);
+        assert_eq!(
+            inventory
+                .pages
+                .iter()
+                .map(|x| x.rel.as_str())
+                .collect::<Vec<_>>(),
+            vec!["pricing/index.html", "pricing/table.html"]
+        );
+        let empty: serde_norway::Value = serde_norway::from_str("site: site\npages: []\n").unwrap();
+        let inventory = site_landing_inventory(empty.as_mapping().unwrap(), tmp.path());
+        assert!(inventory.pages.is_empty());
+        assert!(inventory
+            .problems
+            .iter()
+            .any(|x| x.contains("parts.landing.pages")));
+    }
+
+    #[test]
+    fn site_urls_roundtrip_odd_file_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("site");
+        fs::create_dir_all(&root).unwrap();
+        let rel = "odd names/100% ä=.html";
+        fs::create_dir_all(root.join("odd names")).unwrap();
+        fs::write(root.join(rel), "odd").unwrap();
+        let server = SiteServer::start(&root).unwrap();
+        let url = server.page_url(rel);
+        let path = url::Url::parse(&url).unwrap().path().to_string();
+        assert_eq!(
+            resolve_site_file(&root, &path).unwrap(),
+            fs::canonicalize(root.join(rel)).unwrap()
+        );
+    }
+
+    #[test]
+    fn site_server_answers_get_head_and_refuses_post() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("site");
+        fs::create_dir_all(root.join("assets")).unwrap();
+        fs::write(root.join("index.html"), "home").unwrap();
+        fs::write(root.join("assets/site.css"), "body{}").unwrap();
+        let server = SiteServer::start(&root).unwrap();
+        let request = |head: &str| {
+            let mut stream = TcpStream::connect(server.addr).unwrap();
+            stream.write_all(head.as_bytes()).unwrap();
+            let mut out = String::new();
+            stream.read_to_string(&mut out).unwrap();
+            out
+        };
+        let get = request("GET /assets/site.css HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(get.starts_with("HTTP/1.1 200 OK\r\n"), "{get}");
+        assert!(get.contains("content-type: text/css"), "{get}");
+        assert!(get.ends_with("body{}"), "{get}");
+        let head = request("HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+        assert!(head.contains("content-type: text/html"), "{head}");
+        assert!(!head.ends_with("home"), "HEAD sent a body: {head}");
+        let post = request("POST / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(
+            post.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
+            "{post}"
+        );
+    }
+
+    #[test]
+    fn site_server_waits_for_a_slow_client_and_serves_a_large_file_slowly_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("site");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("index.html"), "home").unwrap();
+        let big = vec![b'x'; 4 * 1024 * 1024];
+        fs::write(root.join("big.bin"), &big).unwrap();
+        let server = SiteServer::start(&root).unwrap();
+
+        // a client that connects but sends its request only after 100 ms
+        let mut slow = TcpStream::connect(server.addr).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        slow.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut out = String::new();
+        slow.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 200 OK\r\n"), "{out}");
+        assert!(out.ends_with("home"), "{out}");
+
+        // a large answer read in small pieces with pauses
+        let mut stream = TcpStream::connect(server.addr).unwrap();
+        stream
+            .write_all(b"GET /big.bin HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut got = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    got.extend_from_slice(&chunk[..n]);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => panic!("read failed: {e}"),
+            }
+        }
+        let text = String::from_utf8_lossy(&got);
+        assert!(
+            text.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{}",
+            &text[..text.len().min(80)]
+        );
+        let body_at = got.windows(4).position(|x| x == b"\r\n\r\n").unwrap() + 4;
+        assert_eq!(
+            got.len() - body_at,
+            big.len(),
+            "body cut off: {} of {}",
+            got.len() - body_at,
+            big.len()
+        );
+    }
+
+    #[test]
+    fn site_server_finds_the_html_file_beside_a_folder_without_index() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("site");
+        fs::create_dir_all(root.join("blog")).unwrap();
+        fs::write(root.join("blog.html"), "blog list").unwrap();
+        fs::write(root.join("blog/post.html"), "post").unwrap();
+        assert_eq!(
+            resolve_site_file(&root, "/blog").unwrap(),
+            fs::canonicalize(root.join("blog.html")).unwrap()
+        );
+        assert_eq!(
+            resolve_site_file(&root, "/blog/post.html").unwrap(),
+            fs::canonicalize(root.join("blog/post.html")).unwrap()
+        );
+        // a folder with its own index still wins
+        fs::write(root.join("blog/index.html"), "index").unwrap();
+        assert_eq!(
+            resolve_site_file(&root, "/blog").unwrap(),
+            fs::canonicalize(root.join("blog/index.html")).unwrap()
+        );
+    }
+
+    #[test]
+    fn site_server_appends_html_to_the_whole_last_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("site");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("v1.2.html"), "changelog").unwrap();
+        assert_eq!(
+            resolve_site_file(&root, "/v1.2").unwrap(),
+            fs::canonicalize(root.join("v1.2.html")).unwrap(),
+            "the dot inside the name must not eat the .html fallback"
+        );
+    }
+
+    #[test]
+    fn site_inventory_matches_pages_against_walked_paths_and_keeps_inside_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("site");
+        fs::create_dir_all(root.join("pricing/deep")).unwrap();
+        fs::write(root.join("index.html"), "home").unwrap();
+        fs::write(root.join("pricing/table.html"), "table").unwrap();
+        fs::write(root.join("pricing/deep/extra.html"), "extra").unwrap();
+        // a link to a file inside the folder stays a page; one pointing outside does not
+        let outside = tmp.path().join("outside.html");
+        fs::write(&outside, "outside").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("pricing/table.html"), root.join("link.html"))
+                .unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("out.html")).unwrap();
+        }
+        let landing: serde_norway::Value = serde_norway::from_str(
+            "site: site
+pages:
+  - pricing/*.html
+",
+        )
+        .unwrap();
+        let inventory = site_landing_inventory(landing.as_mapping().unwrap(), tmp.path());
+        assert!(
+            inventory
+                .pages
+                .iter()
+                .any(|x| x.rel == "pricing/table.html"),
+            "{:?}",
+            inventory.pages.iter().map(|x| &x.rel).collect::<Vec<_>>()
+        );
+        assert!(
+            !inventory
+                .pages
+                .iter()
+                .any(|x| x.rel == "pricing/deep/extra.html"),
+            "* must not cross /: {:?}",
+            inventory.pages.iter().map(|x| &x.rel).collect::<Vec<_>>()
+        );
+        let all: serde_norway::Value = serde_norway::from_str(
+            "site: site
+",
+        )
+        .unwrap();
+        let inventory = site_landing_inventory(all.as_mapping().unwrap(), tmp.path());
+        let rels: Vec<_> = inventory.pages.iter().map(|x| x.rel.as_str()).collect();
+        assert!(
+            !rels.iter().any(|x| x.contains("outside")),
+            "a link pointing outside is no page: {rels:?}"
+        );
+        assert!(
+            rels.contains(&"pricing/deep/extra.html"),
+            "** crosses /: {rels:?}"
+        );
+        assert!(rels.contains(&"index.html"), "root page: {rels:?}");
+        assert!(
+            rels.iter().filter(|x| **x == "pricing/table.html").count() == 1,
+            "the link does not double the page: {rels:?}"
+        );
+    }
+
+    #[test]
+    fn site_server_stops_when_dropped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("site");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("index.html"), "home").unwrap();
+        let server = SiteServer::start(&root).unwrap();
+        let addr = server.addr;
+        drop(server);
+        assert!(TcpStream::connect(addr).is_err());
     }
 
     fn browser_start_event(phase: BrowserStartPhase, attempt: u64) -> BrowserStartEvent {
